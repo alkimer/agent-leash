@@ -1,0 +1,20 @@
+# C02 — Transaction Engine, Chain Adapter y Signer Local
+
+> Hereda las reglas de [`AGENTS.md`](../../AGENTS.md). Consume `blueprint/plutus.json`, `.env` y contratos de `off-chain/src/shared/`.
+
+## Responsabilidad y alcance (P0)
+- **Propiedad:** `off-chain/src/chain/` (`provider.ts`, `codec.ts`, `discovery.ts`, `builder.ts`, `signer.ts`, `inspect.ts`, `settlement.ts`).
+- **Proveedores de red (`ChainPort`):**
+  - `devnet`: Yaci DevKit local (variables pobladas en `.env` por `devnet/`).
+  - `preprod`: **Demeter** (`demeter.run` — Blockfrost API / Ogmios / Kupo / UTxO RPC, patrocinador del hackathon).
+- **Motor de transacciones:** Construcción explícita de `CreateRoot`, `Pay`, `Delegate` (1–4 hijos) y `Close` con MeshJS, inline datum V3, evaluación de ex-units, coin selection restringida y sponsor separado para fees/collateral.
+
+## Reglas de seguridad y firmas
+- Owner firma exclusivamente vía witness parcial CIP-30 (o llaves fixture en DevNet); el backend nunca guarda su seed.
+- Agentes y sponsor firman localmente desde archivos fuera de Git (`AGENT_KEY_DIRECTORY`, `SPONSOR_KEY_FILE`).
+- Verificar body hash idéntico tras combinar testigos; no reconstruir otra tx automáticamente ante timeout ambiguo (`UNKNOWN` + reconciliación).
+- En flujo x402: devolver bytes firmados al gateway (`C05`) **sin enviar a la cadena a la vez**.
+
+## Fronteras (trabajo en paralelo)
+- Sin UI, sin rutas HTTP de negocio ni acceso directo a SQLite (`C03`).
+- Degradar limpiamente si `blueprint/plutus.json` aún no existe.
