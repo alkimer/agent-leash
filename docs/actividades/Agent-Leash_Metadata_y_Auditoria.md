@@ -33,19 +33,19 @@ Las prioridades son relativas a esta mejora: no deben desplazar los requisitos o
 
 Reutilizar el esquema Zod y los tipos compartidos existentes. Los siguientes nombres son una propuesta de API interna de Agent-Leash, no campos normativos de CIP-20 o x402.
 
-| Campo | Tipo | Reglas propuestas | Ejemplo |
+| Campo | Tipo | Reglas implementadas | Ejemplo |
 |---|---|---|---|
 | `description` | string | Obligatorio para PAY nuevo; 1–240 bytes UTF-8 luego de trim | Análisis de imágenes satelitales |
-| `category` | string opcional | 1–48 bytes | Data Processing |
-| `reference` | string opcional | 1–64 bytes | TASK-0042 |
-| `provider` | string opcional | 1–80 bytes | Satellite API |
-| `invoiceId` | string opcional | 1–64 bytes | INV-2026-001 |
+| `category` | string opcional | 1–48 bytes UTF-8 | Data Processing |
+| `reference` | string opcional | 1–64 bytes UTF-8 (máx. 54 bytes si `publishOnChain=true`) | TASK-0042 |
+| `provider` | string opcional | 1–80 bytes UTF-8 (máx. 55 bytes si `publishOnChain=true`) | Satellite API |
+| `invoiceId` | string opcional | 1–64 bytes UTF-8 (máx. 54 bytes si `publishOnChain=true`) | INV-2026-001 |
 | `publishOnChain` | boolean | Opcional; default false | false |
 | `publicDescription` | string opcional | Máximo 52 bytes UTF-8 (más prefijo `description:` = 64); requerido si se solicita publicación | Análisis satelital |
 
 Todos los límites son de aplicación, excepto el máximo de 64 bytes por elemento de metadata de Cardano. Medir bytes con `Buffer.byteLength(text, 'utf8')` en backend, no `string.length`. Rechazar controles, CR/LF y texto vacío tras trim; aceptar acentos y Unicode válidos. No truncar silenciosamente ni romper caracteres multibyte. No asumir que una factura o referencia es única globalmente. No aceptar HTML como contenido ejecutable.
 
-**Separación público/privado:** `description`, `category`, `reference`, `provider`, `invoiceId` son privados por defecto. `publicDescription` es un texto separado que el cliente puede redactar expresamente para publicación. No copiar automáticamente todos los datos privados a la blockchain. El dashboard puede sugerir un texto a partir de la descripción, pero requiere revisión y consentimiento antes de publicar. No publicar nombres personales, secretos, API keys, tokens, URLs con credenciales, identificadores de facturas o datos sensibles. La comprobación de patrones de secretos es defensa adicional, no garantía de anonimato. El propietario de la organización debe habilitar expresamente la capacidad de publicar; una petición MCP por sí sola no concede esa capacidad.
+**Privacidad por defecto y publicación explícita (actualizado 11/12/2026):** `description`, `category`, `reference`, `provider` e `invoiceId` son privados por defecto (`publishOnChain=false`: no se escribe metadata `674` en Cardano). Cuando el usuario marca `Publish details on-chain (CIP-20)` (`publishOnChain=true`), **todos los campos ingresados** (`publicDescription`/`description`, `category`, `reference`, `provider`, `invoiceId`) se transfieren a la blockchain en la etiqueta CIP-20 `674` respetando el tope de 64 bytes UTF-8 por línea. En el dashboard se utiliza un **único** campo `Description` (privado hasta 240 bytes; al tildar publicación on-chain pasa a validarse en 52 bytes y enviarse como `description` y `publicDescription`); en REST/MCP sigue admitiéndose `publicDescription` separado para integraciones automatizadas. No publicar nombres personales, secretos, API keys o tokens; la organización debe tener `allow_onchain_metadata` habilitado.
 
 ### 3.1. Ejemplo REST/MCP
 
@@ -86,16 +86,20 @@ Ejemplo de metadata cuando se habilitó la publicación:
     "msg": [
       "Agent-Leash",
       "operation:550e8400-e29b-41d4-a716-446655440000",
-      "type:Pay",
-      "description:Análisis satelital"
+      "type:PAY",
+      "description:Análisis satelital",
+      "category:Data Processing",
+      "reference:TASK-0042",
+      "provider:Satellite API",
+      "invoiceId:INV-2026-001"
     ]
   }
 }
 ```
 
-- Publicar únicamente estas cuatro cadenas como alcance inicial; los otros campos quedan en la base de datos. Si más adelante se permite publicar categoría o referencia, debe existir selección explícita de cada campo y validación de su longitud.
+- Cuando `publishOnChain=true`, se incluyen las líneas base (`Agent-Leash`, `operation:<uuid>`, `type:<CREATE_ROOT|PAY|DELEGATE|CLOSE>`, `description:<publicDescription>`) seguidas de cada campo opcional completado (`category:`, `reference:`, `provider:`, `invoiceId:`), validando cada string ≤ 64 bytes UTF-8.
 - Si `publishOnChain=false`, no añadir metadata descriptiva Agent-Leash, ni siquiera el UUID. Mantener intacta cualquier metadata requerida por otro componente legítimo. Nunca borrar ni sobrescribir una etiqueta 674 existente sin coordinar su composición; una etiqueta tiene una sola entrada. Si existe una colisión no compatible, devolver un error explícito antes de firmar.
-- Validar límite por cadena y tamaño de transacción antes de construir/firmar; usar un límite interno conservador de cuatro mensajes para esta versión.
+- Validar límite por cadena y tamaño de transacción antes de construir/firmar.
 - La metadata incrementa el tamaño de la transacción y puede aumentar el network fee. Calcularlo nuevamente con parámetros de red vigentes.
 - El identificador de operación permite correlación, pero no demuestra identidad comercial, autenticidad del proveedor, cumplimiento de una factura ni entrega del servicio. Los metadatos son visibles públicamente y no se pueden editar después de confirmados. Una transacción confirmada no implica una prestación satisfactoria.
 - No guardar amount, fee, txHash o saldo en metadata: están disponibles en la transacción o ledger; el hash definitivo depende del cuerpo construido, incluida la vinculación de auxiliary data.
@@ -107,17 +111,15 @@ Inspeccionar el `package.json`, lockfile y constructor actual de transacciones. 
 Para un flujo existente basado en `MeshTxBuilder`:
 
 ```typescript
-// Ejemplo del patrón documentado; integrar antes de complete()/firma.
-const msg = [
-  'Agent-Leash',
-  `operation:${operationId}`,
-  'type:Pay',
-  `description:${publicDescription}`,
-];
-if (msg.some(s => Buffer.byteLength(s, 'utf8') > 64)) {
-  throw new Error('Invalid CIP-20 message length');
-}
-txBuilder.metadataValue(674, { msg });
+// Ejemplo del patrón implementado en off-chain/src/chain/mesh-builder.ts (antes de complete()):
+const cip20 = buildCip20Metadata(
+  operationId,
+  'PAY',
+  publicDescription,
+  { category, reference, provider, invoiceId },
+);
+if (!cip20.ok) return cip20;
+tx.metadataValue('674', cip20.data['674']);
 ```
 
 Para `TxBuilder` nuevo, usar las partes `message` o `metadata` según el API documentado de la versión fijada, preservando el arreglo de mensajes. No combinar ambas para la misma etiqueta. No implementar serialización CBOR ni hashing de auxiliary data manualmente; delegar en SDK.
@@ -156,8 +158,8 @@ Los campos privados deben respetar autorización por organización en lectura, l
 
 Mantener los campos actuales de misión, destinatario y monto. Agregar sección **Payment details**:
 
-- Description (requerido), Category, Reference, Provider, Invoice ID (opcionales).
-- Checkbox **Publish description on-chain**, desactivado por defecto. Si se activa, mostrar Public description, contador de bytes UTF-8, advertencia «Público y permanente» y preview de los mensajes CIP-20 exactos.
+- `Description` único (requerido, privado por defecto), más sección expandible **+ Optional fields** con `Category`, `Reference`, `Provider` e `Invoice ID`.
+- Checkbox **Publish details on-chain (CIP-20)**, desactivado por defecto. Al activarlo, muestra contador de bytes UTF-8 (`X / 52 bytes`) sobre `Description`, valida los límites on-chain de todos los campos completados, muestra advertencia «Público y permanente en Cardano» y envía todo en label `674`.
 - Mostrar costo estimado de red cuando el flujo existente lo permita, distinguiéndolo del fee confirmado. No agregar comisión comercial por tx.
 - Mostrar errores de validación y de permisos sin perder texto ingresado. Escapar todo texto al renderizar. Si falla la publicación solicitada antes de enviar, no enviar silenciosamente una tx sin ella; pedir corrección o consentimiento para una intención diferente.
 
@@ -216,7 +218,7 @@ Entregar código, migración, pruebas, README con ejemplo REST/MCP válido, inst
 | MD-T07 | Publicación omitida o false | No agrega metadata Agent-Leash; privado por defecto |
 | MD-T08 | Publicación true sin permiso de organización | Rechazo antes de construir/firmar |
 | MD-T09 | Publicación true sin texto público válido | Rechazo antes de firmar |
-| MD-T10 | Texto privado contiene factura y proveedor | Ninguno aparece en CIP-20 sin autorización específica |
+| MD-T10 | Publicación true con opcionales (`category`, `reference`, `provider`, `invoiceId`) | Se publican junto con `publicDescription`; `description` interna distinta no se filtra |
 | MD-T11 | Etiqueta 674 ya presente | No sobrescribir; conflicto explícito si no hay composición segura |
 | MD-T12 | PAY con metadata, inspección de CBOR | Etiqueta 674 y `msg` correctos, fee recalculado |
 | MD-T13 | Intento de modificar metadata tras firma | No aceptar testigos obsoletos; no emitir tx modificada |
@@ -231,7 +233,7 @@ Entregar código, migración, pruebas, README con ejemplo REST/MCP válido, inst
 | MD-T22 | Acceso cruzado entre organizaciones | Denegación de lista/detalle/datos privados |
 | MD-T23 | Descripción con HTML, controles o contenido malicioso | Validación y renderizado seguro; sin ejecución |
 | MD-T24 | Registro legado sin detalles | Migración conserva operación; UI Sin descripción |
-| MD-T25 | Dashboard con publicación deshabilitada/habilitada | Preview, advertencia y errores correctos |
+| MD-T25 | Dashboard con publicación deshabilitada/habilitada | Contador UTF-8, advertencia y validaciones correctos |
 | MD-T26 | Fee real vs estimado y pérdida de collateral | Mostrar conceptos separados; no cobrar recargo nuevo |
 | MD-T27 | CLOSE de emergencia sin detalles o sponsor | Recuperación no bloqueada por esta funcionalidad |
 | MD-T28 | Rollback de una tx con metadata | Reconciliar estado financiero y publicación |

@@ -3,7 +3,7 @@
 > Hereda las reglas de [`AGENTS.md`](../../AGENTS.md). Consume `blueprint/plutus.json`, `.env` y contratos de `off-chain/src/shared/`.
 
 ## Responsabilidad y alcance (P0)
-- **Propiedad:** `off-chain/src/chain/` (`provider.ts`, `codec.ts`, `discovery.ts`, `builder.ts`, `signer.ts`, `inspect.ts`, `settlement.ts`).
+- **Propiedad:** `off-chain/src/chain/` (`provider.ts`, `codec.ts`, `discovery.ts`, `builder.ts`, `mesh-codec.ts`, `mesh-builder.ts`, `mesh-wallet.ts`, `custody.ts`, `cip20.ts`, `signer.ts`, `sponsor-hd.ts`, `settlement.ts`).
 - **Proveedores de red (`ChainPort`):**
   - `devnet`: Yaci DevKit local (variables pobladas en `.env` por `devnet/`).
   - `preprod`: **Demeter** (`demeter.run` — Blockfrost API / Ogmios / Kupo / UTxO RPC, patrocinador del hackathon).

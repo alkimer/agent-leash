@@ -111,3 +111,14 @@ Any other script purpose fails.
 Limitation: INV-07 only detects the agent's *own key*. An agent controlling a
 second, unrelated key cannot be detected on-chain; the owner must only allow
 known recipients.
+
+## Off-chain metadata (CIP-20)
+
+Transaction metadata is never inspected by the Aiken validator, but off-chain
+builders attach optional [CIP-20](https://cips.cardano.org/cip/CIP-20) label
+`674` metadata (`{ "674": { "msg": [...] } }`) **only** when the caller sets
+`details.publishOnChain = true` (private by default otherwise):
+
+- Mandatory lines: `"Agent-Leash"`, `"operation:<operationId>"`, `"type:<CREATE_ROOT|PAY|DELEGATE|CLOSE>"`, `"description:<publicDescription>"` (`publicDescription` ≤ 52 UTF-8 bytes).
+- Optional detail lines included when present: `"category:<category>"` (≤ 48 B), `"reference:<reference>"` (≤ 54 B), `"provider:<provider>"` (≤ 55 B), `"invoiceId:<invoiceId>"` (≤ 54 B).
+- Every `msg` entry is strictly bounded to ≤ 64 UTF-8 bytes with no control characters. Both the API UI and direct REST/MCP callers reconcile the confirmed on-chain `674.msg` array against this exact structure (`VERIFIED` vs `MISMATCH`).
