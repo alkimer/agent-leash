@@ -40,6 +40,10 @@ import {
   type ChainMode,
   type Cip20Metadata,
   type LocalKeyRegistry,
+  CUSTODY_ROOT_REFS,
+  DemeterBlockfrostProvider,
+  type CustodialKeyring,
+  isCustodyRootRef,
 } from '../chain/index.js';
 import {
   CloseRequestSchema,
@@ -53,6 +57,7 @@ import {
   createApiError,
   errCode,
   ok,
+  resolveTopUpSplit,
   type Address,
   type ApiError,
   type ChainPort,
@@ -72,6 +77,7 @@ import {
 import type { MissionTreeNode, SqliteMissionStore } from '../storage/index.js';
 import { createAccessMiddleware, getPrincipal, type Principal } from './access.js';
 import { deriveSimulatedAgentKey, registerOrgRoutes } from './orgs.js';
+import { registerRealChainRoutes } from './real-engine.js';
 
 export interface ApiDependencies {
   network: Network;
@@ -96,6 +102,8 @@ export interface ApiDependencies {
   publicApiUrl?: string;
   /** Absolute path of the built MCP stdio entrypoint shown in agent MCP configs. */
   mcpEntryPath?: string;
+  /** Real custodial HD keys (ADR-001 D3). Required to run the real engine on preprod. */
+  keyring?: CustodialKeyring;
 }
 
 /** Keep only visible missions; visible descendants of hidden nodes are lifted to the top level. */
@@ -143,6 +151,7 @@ function errorStatusCode(code: string): number {
       return 404;
     case ErrorCodes.ORG_CONFLICT:
     case ErrorCodes.ORG_ARCHIVE_BLOCKED:
+    case ErrorCodes.ORG_KEYS_SIMULATED:
       return 409;
     case ErrorCodes.ORG_ARCHIVED:
       return 403;
@@ -301,11 +310,20 @@ export function createApp(deps: ApiDependencies): Express {
   };
 
   const ensureOrgSponsorWallet = async (orgId: string) => {
+    const keyring = deps.keyring;
     const wallet = await deps.store.ensureSponsorWallet({
       orgId,
       network: deps.network,
-      rootRef: DEFAULT_SPONSOR_ROOT_REF,
+      rootRef: keyring ? CUSTODY_ROOT_REFS.sponsor : DEFAULT_SPONSOR_ROOT_REF,
       deriveFn: (accountIndex) => {
+        if (keyring) {
+          const acc = keyring.account('sponsor', accountIndex);
+          return {
+            sponsorAddress: acc.address,
+            sponsorPkh: acc.keyHash,
+            derivationPath: acc.derivationPath,
+          };
+        }
         const acc = sponsorManager.derivePublicAccount(
           deps.network,
           DEFAULT_SPONSOR_ROOT_REF,
@@ -326,20 +344,53 @@ export function createApp(deps: ApiDependencies): Express {
    * Missions visible to the caller: undefined = everything (admin); otherwise the ids of the
    * owner's organization missions, or of the missions assigned to the agent.
    */
-  const visibleMissionIds = async (principal: Principal): Promise<Set<string> | undefined> => {
-    if (principal.kind !== 'owner' && principal.kind !== 'agent') return undefined;
+  /**
+   * On a real network nothing simulated is shown (user decision 11/12/2026): only organizations
+   * whose Treasury and Sponsor come from real HD roots, and their missions/operations/agents.
+   */
+  const realNetwork = deps.mode === 'preprod';
+  const isRealOrg = (orgId: string | null | undefined): boolean => {
+    if (!orgId) return false;
+    const treasury = deps.store.getTreasuryWallet(orgId, deps.network);
+    const sponsor = deps.store.getSponsorWalletSync(orgId, deps.network);
+    return isCustodyRootRef(treasury?.rootRef) && isCustodyRootRef(sponsor?.rootRef);
+  };
+  const missionOrgId = (m: MissionView): string | null =>
+    deps.store.findOrgIdForMission(deps.network, m.ownerReturnAddress, m.sponsorAddress);
+
+  const visibleMissionIds = async (
+    principal: Principal,
+    orgFilter?: string,
+  ): Promise<Set<string> | undefined> => {
+    const base = await scopedMissionIds(principal, orgFilter);
+    if (!realNetwork) return base;
     const all = await deps.store.listMissions();
-    if (principal.kind === 'owner') {
+    return new Set(
+      all.filter((m) => (!base || base.has(m.id)) && isRealOrg(missionOrgId(m))).map((m) => m.id),
+    );
+  };
+
+  const scopedMissionIds = async (
+    principal: Principal,
+    orgFilter?: string,
+  ): Promise<Set<string> | undefined> => {
+    // Admins see everything unless they pick an organization (?orgId=, e.g. the dashboard selector).
+    const scopedOrg =
+      principal.kind === 'owner' ? principal.orgId : principal.kind === 'agent' ? undefined : orgFilter;
+    if (principal.kind !== 'agent' && !scopedOrg) return undefined;
+    const all = await deps.store.listMissions();
+    if (scopedOrg) {
       return new Set(
         all
           .filter(
             (m) =>
               deps.store.findOrgIdForMission(deps.network, m.ownerReturnAddress, m.sponsorAddress) ===
-              principal.orgId,
+              scopedOrg,
           )
           .map((m) => m.id),
       );
     }
+    if (principal.kind !== 'agent') return undefined;
     const agent = deps.store.getAgent(principal.agentId);
     return new Set(all.filter((m) => agent && m.agentPkh === agent.keyHash).map((m) => m.id));
   };
@@ -501,6 +552,7 @@ export function createApp(deps: ApiDependencies): Express {
     computeBalance: (address) =>
       computeWalletBalanceView(address, new Set(deps.store.listLockedUtxoKeys())),
     deriveAgentKey: deriveSimulatedAgentKey,
+    ...(deps.keyring ? { keyring: deps.keyring } : {}),
     ...(deps.publicApiUrl ? { publicApiUrl: deps.publicApiUrl } : {}),
     ...(deps.mcpEntryPath ? { mcpEntryPath: deps.mcpEntryPath } : {}),
   });
@@ -594,6 +646,25 @@ export function createApp(deps: ApiDependencies): Express {
     };
   };
 
+  // ADR-001 D4/D5: on a real network every chain-writing route is served by the real engine
+  // (MeshJS + custodial keys). The simulated handlers below are only reachable in memory/devnet.
+  if (deps.mode === 'preprod') {
+    if (!deps.keyring || !(deps.chain instanceof DemeterBlockfrostProvider)) {
+      throw new Error('preprod mode needs a CustodialKeyring and a Demeter chain provider');
+    }
+    registerRealChainRoutes(app, {
+      network: deps.network,
+      store: deps.store,
+      chain: deps.chain,
+      keyring: deps.keyring,
+      makeInitialOperation,
+      checkPublication: checkOnChainPublicationPolicy,
+      reconcile: reconcileOperationMetadata,
+      runtimeSetting: getRuntimeSetting,
+      statusCode: errorStatusCode,
+    });
+  }
+
   app.get('/api/config', (_req: Request, res: Response) => {
     sendResult(res, ok(deps.store.listRuntimeConfig()));
   });
@@ -677,6 +748,15 @@ export function createApp(deps: ApiDependencies): Express {
 
   app.get('/api/agents', (_req: Request, res: Response) => {
     const principal = getPrincipal(res);
+    if (realNetwork) {
+      // Only custodial HD agents of real organizations (no fixtures, no simulated keys).
+      const real = deps.store
+        .listAgents(principal.kind === 'owner' ? principal.orgId : undefined)
+        .filter((a) => isCustodyRootRef(a.rootRef) && isRealOrg(a.orgId))
+        .map((a) => ({ agentId: a.agentId, keyHash: a.keyHash, address: a.address, orgId: a.orgId }));
+      sendResult(res, ok(real));
+      return;
+    }
     const orgAgentIds =
       principal.kind === 'owner'
         ? new Set(deps.store.listAgents(principal.orgId).map((a) => a.agentId))
@@ -762,7 +842,7 @@ export function createApp(deps: ApiDependencies): Express {
       const [allMissions, fullTree, visible] = await Promise.all([
         deps.store.listMissions({ rootId, status }),
         deps.store.getMissionTree(rootId),
-        visibleMissionIds(getPrincipal(res)),
+        visibleMissionIds(getPrincipal(res), queryString(req.query.orgId)),
       ]);
       const missions = visible ? allMissions.filter((m) => visible.has(m.id)) : allMissions;
       const tree = visible ? pruneMissionTree(fullTree, visible) : fullTree;
@@ -776,7 +856,7 @@ export function createApp(deps: ApiDependencies): Express {
     try {
       const id = paramString(req.params.id);
       const mission = await deps.store.getMission(id);
-      if (!mission) {
+      if (!mission || (realNetwork && !isRealOrg(missionOrgId(mission)))) {
         sendResult(res, errCode(ErrorCodes.MISSION_NOT_FOUND, `Mission '${id}' not found`));
         return;
       }
@@ -1888,7 +1968,7 @@ export function createApp(deps: ApiDependencies): Express {
   app.get('/api/exposure', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const agentIdFilter = queryString(req.query.agentId);
-      const visible = await visibleMissionIds(getPrincipal(res));
+      const visible = await visibleMissionIds(getPrincipal(res), queryString(req.query.orgId));
       const summary = await deps.store.getRiskExposureSummary(deps.network, visible);
       const byAgent = summary.byAgent
         .filter((a) => !agentIdFilter || a.agentId === agentIdFilter)
@@ -1924,8 +2004,20 @@ export function createApp(deps: ApiDependencies): Express {
         Object.keys(filter).length > 0 ? filter : undefined,
       );
       if (principal.kind === 'agent') {
-        const visible = (await visibleMissionIds(principal)) ?? new Set<string>();
+        const visible = (await visibleMissionIds(principal, queryString(req.query.orgId))) ?? new Set<string>();
         sendResult(res, ok(ops.filter((op) => op.missionId && visible.has(op.missionId))));
+        return;
+      }
+      if (realNetwork) {
+        const visible = (await visibleMissionIds(principal, orgId)) ?? new Set<string>();
+        sendResult(
+          res,
+          ok(
+            ops.filter((op) =>
+              op.orgId ? isRealOrg(op.orgId) : !!op.missionId && visible.has(op.missionId),
+            ),
+          ),
+        );
         return;
       }
       sendResult(res, ok(ops));
@@ -1945,7 +2037,7 @@ export function createApp(deps: ApiDependencies): Express {
         if (op && (principal.kind === 'owner' || principal.kind === 'agent')) {
           hidden = op.orgId !== principal.orgId;
           if (!hidden && principal.kind === 'agent') {
-            const visible = (await visibleMissionIds(principal)) ?? new Set<string>();
+            const visible = (await visibleMissionIds(principal, queryString(req.query.orgId))) ?? new Set<string>();
             hidden = !op.missionId || !visible.has(op.missionId);
           }
         }
@@ -2174,7 +2266,13 @@ export function createApp(deps: ApiDependencies): Express {
         );
         return;
       }
-      const payload = parsed.data;
+      const payload = {
+        ...parsed.data,
+        ...resolveTopUpSplit(
+          parsed.data,
+          Number(getRuntimeSetting('topup_sponsor_share_bps', '1000')),
+        ),
+      };
       const treasuryBig = BigInt(payload.treasuryLovelace);
       const sponsorBig = BigInt(payload.sponsorLovelace);
 

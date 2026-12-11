@@ -207,8 +207,6 @@ export type ExposureResponse = {
   observedAt?: string;
 };
 
-export type OwnerMode = 'demo' | 'cip30';
-
 export type BalanceFreshness = 'LIVE' | 'STALE' | 'UNKNOWN';
 
 export type WalletBalanceView = {
@@ -246,6 +244,9 @@ export type TopUpRecord = {
   simulatedMarkupCents: number;
   txHash?: string;
   status: PaymentState;
+  /** Raw record fields as listed by GET /api/owner/topups. */
+  amount?: Lovelace;
+  state?: PaymentState;
   createdAt: string;
   updatedAt: string;
 };
@@ -253,8 +254,20 @@ export type TopUpRecord = {
 export type TopUpRequest = {
   topupId: string;
   orgId: string;
-  treasuryLovelace: Lovelace;
-  sponsorLovelace: Lovelace;
+  /** Total; the server splits it Treasury/Sponsor (default 90/10, `topup_sponsor_share_bps`). */
+  totalLovelace?: Lovelace;
+  treasuryLovelace?: Lovelace;
+  sponsorLovelace?: Lovelace;
+};
+
+export type DistributorView = {
+  address: string;
+  derivationPath: string;
+  rootRef: string;
+  confirmedLovelace: Lovelace;
+  utxoCount: number;
+  sponsorShareBps: number;
+  network: Network;
 };
 
 export type FeeCostType = 'NETWORK_FEE' | 'COLLATERAL_LOSS' | 'SOVEREIGN_FEE';
@@ -304,6 +317,8 @@ export interface OrgSummary {
   createdAt: string;
   updatedAt: string;
   custody: 'custodial' | 'linked' | 'none';
+  /** Treasury and Sponsor come from real HD roots (can operate on preprod). */
+  realKeys?: boolean;
   treasuryAddress: string | null;
   sponsorAddress: string | null;
   agentCount: number;
@@ -393,3 +408,27 @@ export interface OrgDebugView {
     neverShared: string[];
   };
 }
+
+/** One real wallet (seed kept by Agent-Leash) from GET /api/admin/wallets. Never includes seeds. */
+export type CustodyWallet = {
+  network: Network;
+  holder: 'agent-leash' | 'client';
+  orgId: string | null;
+  role: string;
+  walletRef: string;
+  rootRef: string;
+  accountIndex: number;
+  derivationPath: string;
+  addressKind: 'enterprise' | 'base';
+  address: string;
+  keyHash: string;
+  createdAt: string;
+  confirmedLovelace: Lovelace | null;
+  utxoCount: number | null;
+};
+
+export type CustodyWalletsView = {
+  network: Network;
+  wallets: CustodyWallet[];
+  observedAt: string;
+};

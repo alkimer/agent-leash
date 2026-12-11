@@ -3,8 +3,8 @@
  * Listens on 127.0.0.1:3001 by default.
  */
 
-import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -22,6 +22,7 @@ import {
   InMemoryChainProvider,
   LocalKeyRegistry,
   TEST_DISTRIBUTOR,
+  CustodialKeyring,
   createChainProvider,
   encodeMissionDatum,
   loadBlueprint,
@@ -209,7 +210,21 @@ export async function startServer(): Promise<void> {
   const host = process.env.HOST?.trim() || '127.0.0.1';
   const port = Number.parseInt(process.env.PORT ?? '3001', 10);
   const dbPath = process.env.DB_PATH?.trim() || ':memory:';
-  const authToken = process.env.API_AUTH_TOKEN?.trim() || undefined;
+  let authToken = process.env.API_AUTH_TOKEN?.trim() || undefined;
+
+  // ADR-001 D4: on a real network the API signs with custodial keys, so it never runs open.
+  // Without API_AUTH_TOKEN an admin token is generated once into data/private/<network>/ (gitignored)
+  // and the operator pastes it in the dashboard. The token itself is never logged.
+  if (mode === 'preprod' && !authToken) {
+    const tokenFile = resolve(__dirname, '../../../data/private', network, 'admin-api-token');
+    if (!existsSync(tokenFile)) {
+      mkdirSync(dirname(tokenFile), { recursive: true });
+      writeFileSync(tokenFile, `al_adm_${randomBytes(24).toString('hex')}\n`, { mode: 0o600 });
+    }
+    chmodSync(tokenFile, 0o600);
+    authToken = readFileSync(tokenFile, 'utf8').trim();
+    console.log(`[agent-leash-api] admin auth required; token file: ${tokenFile}`);
+  }
 
   const registry = new LocalKeyRegistry();
   registerTestActorFixtures(registry);
@@ -228,7 +243,30 @@ export async function startServer(): Promise<void> {
   }
 
   const store = new SqliteMissionStore(dbPath);
-  await seedMultiOrgActors(memChain, store, registry, sponsorManager, network);
+  let keyring: CustodialKeyring | undefined;
+  if (mode === 'preprod') {
+    // Real custodial keys (ADR-001 D3). CRUCIAL PENDING: roots live in SQLite → KMS/HSM.
+    keyring = await CustodialKeyring.create(store, network);
+    const distributor = keyring.distributor();
+    store.upsertHouseWallet({
+      network,
+      walletId: 'distributor',
+      role: 'distributor',
+      rootRef: distributor.rootRef,
+      accountIndex: distributor.accountIndex,
+      addressKind: 'enterprise',
+      derivationPath: distributor.derivationPath,
+      address: distributor.address,
+      keyHash: distributor.keyHash,
+      description: 'Stock de tADA de Agent-Leash para recargas de clientes',
+    });
+    console.log(
+      `[agent-leash-api] custodial keyring ready; distributor ${keyring.distributor().address}`,
+    );
+  } else {
+    // Simulated demo organizations only make sense on the in-memory chain.
+    await seedMultiOrgActors(memChain, store, registry, sponsorManager, network);
+  }
 
   const app = createApp({
     network,
@@ -242,6 +280,7 @@ export async function startServer(): Promise<void> {
     defaultOrgId: 'org-a',
     publicApiUrl: process.env.PUBLIC_API_URL?.trim() || `http://${host}:${port}/api`,
     mcpEntryPath: resolve(process.cwd(), 'dist', 'mcp', 'index.js'),
+    ...(keyring ? { keyring } : {}),
   });
 
   const server = app.listen(port, host, () => {

@@ -1,17 +1,22 @@
 /**
  * C09 Recovery CLI (ADR-001 D7) — close mission UTxOs straight on chain,
- * independent of the API and SQLite. It only needs the blueprint, the chain
- * provider from `.env` (Demeter on preprod) and the owner/sponsor key files.
+ * independent of the API process. Missions are discovered on chain (not in SQLite).
+ *
+ * Keys, two sources:
+ *   --org <orgId>   custodial model: the org's Treasury + Sponsor accounts derived from the
+ *                   HD roots kept in SQLite (DB_PATH, default data/agent-leash.sqlite).
+ *   (no --org)      legacy smoke keys: --owner-key / --sponsor-key mnemonic files.
  *
  * Usage (from off-chain/):
- *   npx tsx src/cli/close-mission.ts --list                 # open missions owned by the owner key
- *   npx tsx src/cli/close-mission.ts <txHash#index> [...]   # dry run: build + evaluate only
- *   npx tsx src/cli/close-mission.ts <txHash#index> --yes   # build, sign and submit
- *   npx tsx src/cli/close-mission.ts --all --yes            # close every open mission of the owner
+ *   npx tsx src/cli/close-mission.ts --org fravega --list        # open missions of that client
+ *   npx tsx src/cli/close-mission.ts --org fravega <txHash#i>    # dry run: build + evaluate only
+ *   npx tsx src/cli/close-mission.ts --org fravega --all --yes   # close all of them (signs + submits)
  *
  * Options:
- *   --owner-key <file>    owner mnemonic   (default: data/private/preprod/owner.mnemonic)
- *   --sponsor-key <file>  sponsor mnemonic (default: data/private/preprod/sponsor.mnemonic)
+ *   --org <orgId>         custodial organization (keys from the DB keyring)
+ *   --db <file>           SQLite path (default: $DB_PATH or data/agent-leash.sqlite)
+ *   --owner-key <file>    legacy owner mnemonic   (default: data/private/preprod/owner.mnemonic)
+ *   --sponsor-key <file>  legacy sponsor mnemonic (default: data/private/preprod/sponsor.mnemonic)
  *
  * Every mission's lovelace returns to the `owner_return_address` in its datum;
  * the validator enforces that, the owner signature and the token burn. The
@@ -21,11 +26,12 @@
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deserializeDatum, serializeAddressObj } from '@meshsdk/core';
 import dotenv from 'dotenv';
 import {
   buildMeshCloseTx,
+  CustodialKeyring,
   createChainProvider,
+  decodeOnChainMissionDatum,
   DemeterBlockfrostProvider,
   DemeterMeshProvider,
   getAppliedMissionScript,
@@ -35,6 +41,7 @@ import {
   type MissionDatum,
 } from '../chain/index.js';
 import type { ChainUtxo, Lovelace, MissionView } from '../shared/index.js';
+import { SqliteMissionStore } from '../storage/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '../../..');
@@ -43,47 +50,62 @@ if (existsSync(rootEnvPath)) {
   dotenv.config({ path: rootEnvPath });
 }
 
-type PlutusData =
-  | { bytes: string }
-  | { int: number | bigint }
-  | { list: PlutusData[] }
-  | { constructor: number | bigint; fields: PlutusData[] };
-
 interface OpenMission {
   utxo: ChainUtxo;
   missionId: string;
   datum: MissionDatum;
 }
 
-const bytes = (d: PlutusData): string => (d as { bytes: string }).bytes;
-const int = (d: PlutusData): bigint => BigInt((d as { int: number | bigint }).int);
-const constr = (d: PlutusData) => d as { constructor: number | bigint; fields: PlutusData[] };
-const bool = (d: PlutusData): boolean => Number(constr(d).constructor) === 1;
-const address = (d: PlutusData): string =>
-  serializeAddressObj(d as unknown as Parameters<typeof serializeAddressObj>[0], 0);
+interface CloseKeys {
+  owner: { address: string; keyHash: string };
+  sponsor: { address: string };
+  sign: (txHex: string) => Promise<string>;
+  close: () => void;
+}
 
-/** Decode the on-chain `MissionDatum` (15 fields, see spec/mission.md). */
-function decodeOnChainDatum(cbor: string): MissionDatum {
-  const f = constr(deserializeDatum(cbor) as PlutusData).fields;
-  const parent = constr(f[3]);
-  return {
-    version: 1,
-    missionId: bytes(f[1]),
-    rootId: bytes(f[2]),
-    parentId: Number(parent.constructor) === 0 ? bytes(parent.fields[0]) : null,
-    ownerPkh: bytes(f[4]),
-    ownerReturnAddress: address(f[5]),
-    sponsorAddress: address(f[6]),
-    agentPkh: bytes(f[7]),
-    policy: {
-      maxPayment: int(f[9]).toString() as Lovelace,
-      recipients: (f[10] as { list: PlutusData[] }).list.map(address),
-      expiryMs: Number(int(f[11])),
-      mayDelegate: bool(f[12]),
-      maxDepth: Number(int(f[14])),
+/** Custodial keys of an organization, from the DB keyring (never creates roots or accounts). */
+async function orgKeys(orgId: string, dbPath: string): Promise<CloseKeys> {
+  if (!existsSync(dbPath)) throw new Error(`Database not found: ${dbPath}`);
+  const store = new SqliteMissionStore(dbPath);
+  const treasury = store.getTreasuryWallet(orgId, 'preprod');
+  const sponsor = store.getSponsorWalletSync(orgId, 'preprod');
+  if (!treasury || !sponsor) throw new Error(`Organization '${orgId}' has no custodial wallets on preprod`);
+  const keyring = await CustodialKeyring.create(
+    {
+      ensureKeyRoot: (network, rootRef) => {
+        const mnemonic = store.getKeyRoot(network, rootRef);
+        if (!mnemonic) throw new Error(`Key root '${rootRef}' is missing in ${dbPath}`);
+        return mnemonic;
+      },
     },
-    depth: Number(int(f[13])),
-    asset: 'lovelace',
+    'preprod',
+  );
+  const t = keyring.account('treasury', treasury.accountIndex);
+  const sp = keyring.account('sponsor', sponsor.accountIndex);
+  if (t.address !== treasury.treasuryAddress || sp.address !== sponsor.sponsorAddress) {
+    throw new Error(`Keyring does not derive the addresses stored for '${orgId}' (simulated org?)`);
+  }
+  return {
+    owner: { address: t.address, keyHash: t.keyHash },
+    sponsor: { address: sp.address },
+    sign: async (txHex) =>
+      keyring.signTx(txHex, [
+        { root: 'treasury', accountIndex: treasury.accountIndex },
+        { root: 'sponsor', accountIndex: sponsor.accountIndex },
+      ]),
+    close: () => store.close(),
+  };
+}
+
+/** Legacy smoke-test keys from mnemonic files. */
+async function fileKeys(ownerKey: string, sponsorKey: string): Promise<CloseKeys> {
+  const owner = await loadOrCreateMnemonicWallet(ownerKey);
+  const sponsor = await loadOrCreateMnemonicWallet(sponsorKey);
+  return {
+    owner: { address: owner.address, keyHash: owner.keyHash },
+    sponsor: { address: sponsor.address },
+    sign: (txHex) => signMeshTxPartially(txHex, [owner.wallet, sponsor.wallet]),
+    close: () => {},
   };
 }
 
@@ -94,6 +116,8 @@ function parseArgs(argv: string[]) {
     yes: false,
     ownerKey: resolve(ROOT, 'data/private/preprod/owner.mnemonic'),
     sponsorKey: resolve(ROOT, 'data/private/preprod/sponsor.mnemonic'),
+    org: undefined as string | undefined,
+    db: resolve(ROOT, 'off-chain', process.env.DB_PATH?.trim() || 'data/agent-leash.sqlite'),
     refs: [] as string[],
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -103,6 +127,8 @@ function parseArgs(argv: string[]) {
     else if (a === '--yes') opts.yes = true;
     else if (a === '--owner-key') opts.ownerKey = resolve(argv[++i]);
     else if (a === '--sponsor-key') opts.sponsorKey = resolve(argv[++i]);
+    else if (a === '--org') opts.org = argv[++i];
+    else if (a === '--db') opts.db = resolve(argv[++i]);
     else if (/^[0-9a-f]{64}#\d+$/i.test(a)) opts.refs.push(a.toLowerCase());
     else throw new Error(`Unknown argument '${a}'. See the usage at the top of close-mission.ts`);
   }
@@ -125,14 +151,15 @@ async function main(): Promise<void> {
   const meshProvider = new DemeterMeshProvider(chain);
 
   // Never create keys here: a recovery tool must use the existing ones.
-  const owner = await loadOrCreateMnemonicWallet(opts.ownerKey);
+  const keys = opts.org ? await orgKeys(opts.org, opts.db) : await fileKeys(opts.ownerKey, opts.sponsorKey);
+  const owner = keys.owner;
 
   const open: OpenMission[] = [];
   for (const utxo of await chain.listAddressUtxos(script.scriptAddress)) {
     const tokenUnit = Object.keys(utxo.assets).find((u) => u.startsWith(script.policyId));
     if (!tokenUnit || !utxo.inlineDatumCbor) continue;
     try {
-      const datum = decodeOnChainDatum(utxo.inlineDatumCbor);
+      const datum = decodeOnChainMissionDatum(utxo.inlineDatumCbor);
       const missionId = tokenUnit.slice(script.policyId.length);
       if (datum.ownerPkh === owner.keyHash && datum.missionId === missionId) {
         open.push({ utxo, missionId, datum });
@@ -164,7 +191,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const sponsor = await loadOrCreateMnemonicWallet(opts.sponsorKey);
+  const sponsor = keys.sponsor;
   if (!opts.yes) {
     console.log('\nDRY RUN: building and evaluating only. Re-run with --yes to sign and submit.');
   }
@@ -210,7 +237,7 @@ async function main(): Promise<void> {
       console.log(`✓ ${ref}: Close builds and evaluates OK (${Number(BigInt(m.utxo.lovelace)) / 1e6} tADA → owner)`);
       continue;
     }
-    const signed = await signMeshTxPartially(built.data.txHex, [owner.wallet, sponsor.wallet]);
+    const signed = await keys.sign(built.data.txHex);
     const res = await submitAndConfirm(chain, signed, {
       evaluateFirst: false,
       maxAttempts: 60,

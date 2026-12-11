@@ -45,6 +45,18 @@ export async function loadOrCreateMnemonicWallet(
     throw new Error(`Mnemonic file not found: ${resolved}`);
   }
 
+  return loadMnemonicWallet(words, networkId);
+}
+
+/**
+ * Load a MeshWallet (account 0, base address) straight from mnemonic words, e.g. a wallet whose
+ * seed is kept in the `key_roots` table instead of a file.
+ */
+export async function loadMnemonicWallet(
+  words: string[],
+  networkId: 0 | 1 = 0,
+): Promise<LoadedMeshWallet> {
+  if (words.length < 12) throw new Error('Invalid mnemonic: expected at least 12 words');
   const wallet = new MeshWallet({
     networkId,
     key: {

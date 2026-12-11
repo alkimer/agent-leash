@@ -12,3 +12,4 @@ export * from './cip20.js';
 export * from './mesh-codec.js';
 export * from './mesh-builder.js';
 export * from './mesh-wallet.js';
+export * from './custody.js';

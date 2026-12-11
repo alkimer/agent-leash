@@ -9,9 +9,10 @@
  *   POST /api/orgs/:orgId/agents/:agentId/credential   rotate an agent token
  *   GET  /api/orgs/:orgId/debug                 wallets, agents, credentials & handoff (debug)
  *
- * PHASE 1 LIMITATION: wallet keys are *simulated* (deterministic HMAC derivation, like the
- * existing HD sponsor). The addresses are well-formed but have no real private key behind them:
- * they must never receive real funds. Responses carry `simulatedKeys: true` to make that explicit.
+ * Keys: with a `CustodialKeyring` (preprod, ADR-001 D2/D3) the Treasury, Sponsor and agents are
+ * real BIP-39/CIP-1852 accounts derived from separate roots. Without it (memory/devnet tests) they
+ * are *simulated* (HMAC derivation, no private key behind the address) and responses carry
+ * `simulatedKeys: true`: such wallets must never receive real funds.
  */
 
 import { createHash } from 'node:crypto';
@@ -19,8 +20,11 @@ import path from 'node:path';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import {
+  CUSTODY_ROOT_REFS,
   encodeEnterpriseTestnetAddress,
+  isCustodyRootRef,
   type ChainMode,
+  type CustodialKeyring,
   type HdSponsorManager,
   type LocalKeyRegistry,
 } from '../chain/index.js';
@@ -54,6 +58,8 @@ export interface OrgRoutesContext {
   deriveAgentKey: (agentId: string) => { keyHash: string; address: Address };
   publicApiUrl?: string;
   mcpEntryPath?: string;
+  /** Real custodial keys (preprod). Absent → simulated keys. */
+  keyring?: CustodialKeyring;
 }
 
 const OrgIdSchema = z
@@ -112,6 +118,12 @@ function sumLovelace(...values: string[]): bigint {
 }
 
 export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
+  /** True when the org's Treasury and Sponsor were derived from real custodial roots. */
+  const orgHasRealKeys = (orgId: string): boolean => {
+    const t = ctx.store.getTreasuryWallet(orgId, ctx.network);
+    const sp = ctx.store.getSponsorWalletSync(orgId, ctx.network);
+    return isCustodyRootRef(t?.rootRef) && isCustodyRootRef(sp?.rootRef);
+  };
   const { store, network, registry } = ctx;
   const mcpEntryPath =
     ctx.mcpEntryPath ?? path.resolve(process.cwd(), 'dist', 'mcp', 'index.js');
@@ -175,6 +187,7 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
     return {
       ...org,
       custody: treasury ? 'custodial' : ownerWallet ? 'linked' : 'none',
+      realKeys: orgHasRealKeys(org.orgId),
       treasuryAddress: treasury?.treasuryAddress ?? ownerWallet?.returnAddress ?? null,
       sponsorAddress: sponsor?.sponsorAddress ?? null,
       agentCount: agents.length,
@@ -185,6 +198,10 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
 
   const loadOrg = (orgId: string): Result<OrganizationRecord> => {
     const org = store.getOrganization(orgId);
+    // On a real network simulated organizations do not exist for the dashboard/API consumers.
+    if (org && ctx.keyring && !orgHasRealKeys(orgId)) {
+      return errCode(ErrorCodes.ORG_NOT_FOUND, `Organization '${orgId}' not found on ${network}`);
+    }
     return org ? ok(org) : errCode(ErrorCodes.ORG_NOT_FOUND, `Organization '${orgId}' not found`);
   };
 
@@ -195,6 +212,8 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
       const includeArchived = req.query.includeArchived === 'true';
       let orgs = store.listOrganizations({ includeArchived: isAdmin(principal) && includeArchived });
       if (principal.kind === 'owner') orgs = orgs.filter((o) => o.orgId === principal.orgId);
+      // Real network: hide organizations with simulated keys (they cannot operate here).
+      if (ctx.keyring) orgs = orgs.filter((o) => orgHasRealKeys(o.orgId));
       send(res, ok(await Promise.all(orgs.map(summarize))));
     } catch (error) {
       next(error);
@@ -226,12 +245,15 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
       }
 
       // Wallets are created once per organization and reused for every top-up (ADR-001 §2.2).
+      const keyring = ctx.keyring;
       const treasury = store.ensureTreasuryWallet({
         orgId,
         network,
-        rootRef: TREASURY_ROOT_REF,
+        rootRef: keyring ? CUSTODY_ROOT_REFS.treasury : TREASURY_ROOT_REF,
         deriveFn: (accountIndex) => {
-          const acc = ctx.treasuryManager.derivePublicAccount(network, TREASURY_ROOT_REF, accountIndex);
+          const acc = keyring
+            ? keyring.account('treasury', accountIndex)
+            : ctx.treasuryManager.derivePublicAccount(network, TREASURY_ROOT_REF, accountIndex);
           return {
             treasuryAddress: acc.address,
             treasuryPkh: acc.keyHash,
@@ -257,7 +279,7 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
           org: await summarize(created),
           ownerCredential: { ...credential, token: token.token },
           apiBaseUrl: apiUrlFor(req),
-          simulatedKeys: true,
+          simulatedKeys: !ctx.keyring,
         }),
         201,
       );
@@ -396,7 +418,29 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
         return;
       }
 
-      const agent = store.ensureAgent(agentId, () => ctx.deriveAgentKey(agentId), orgId);
+      if (ctx.keyring && !orgHasRealKeys(orgId)) {
+        send(
+          res,
+          errCode(
+            ErrorCodes.ORG_KEYS_SIMULATED,
+            `Organization '${orgId}' has simulated wallets; create a new owner to operate on ${network}`,
+          ),
+        );
+        return;
+      }
+      const keyring = ctx.keyring;
+      const agent = keyring
+        ? store.createHdAgent({
+            agentId,
+            orgId,
+            rootRef: CUSTODY_ROOT_REFS.agent,
+            deriveFn: (accountIndex) => keyring.account('agent', accountIndex),
+          })
+        : store.ensureAgent(agentId, () => ctx.deriveAgentKey(agentId), orgId);
+      if (!agent) {
+        send(res, errCode(ErrorCodes.ORG_CONFLICT, `Agent id '${agentId}' is already taken`));
+        return;
+      }
       registerAgentActor(agent.agentId, agent.keyHash, agent.address);
 
       const token = generateToken('agent');
@@ -415,7 +459,7 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
           agent,
           agentCredential: { ...credential, token: token.token },
           mcpConfig: mcpConfigFor(apiUrl, orgId, agentId, token.token),
-          simulatedKeys: true,
+          simulatedKeys: !isCustodyRootRef(agent.rootRef),
         }),
         201,
       );
@@ -542,7 +586,7 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
           org: await summarize(org),
           network,
           mode: ctx.mode,
-          simulatedKeys: true,
+          simulatedKeys: !orgHasRealKeys(orgId),
           observedAt: new Date().toISOString(),
           wallets,
           agents: agentViews,

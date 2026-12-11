@@ -1,0 +1,975 @@
+/**
+ * Real transaction engine for the API on preprod (ADR-001 D4/D5).
+ *
+ * In `preprod` mode these routes replace the simulated ones (registered before them, they always
+ * answer): every CreateRoot / Delegate / Pay / Close / top-up is built with MeshJS
+ * (`mesh-builder.ts`), signed with the custodial HD keys of the organization (`CustodialKeyring`),
+ * submitted to Cardano through Demeter and confirmed before the operation is marked CONFIRMED.
+ * Mission rows are rebuilt from the confirmed outputs (inline datum), never from what we sent.
+ *
+ * Organizations whose wallets were created with simulated keys cannot operate here
+ * (`ORG_KEYS_SIMULATED`): their addresses have no private key behind them.
+ */
+
+import { createHash } from 'node:crypto';
+import type { Express, NextFunction, Request, Response } from 'express';
+import {
+  buildMeshCloseTx,
+  buildMeshCreateRootTx,
+  buildMeshDelegateTx,
+  buildMeshPayTx,
+  buildMeshTransferTx,
+  decodeOnChainMissionDatum,
+  getAppliedMissionScript,
+  isCustodyRootRef,
+  submitAndConfirm,
+  DemeterMeshProvider,
+  type CustodialKeyring,
+  type CustodySigner,
+  type DemeterBlockfrostProvider,
+  type MissionDatum,
+} from '../chain/index.js';
+import {
+  CloseRequestSchema,
+  DelegateRequestSchema,
+  ErrorCodes,
+  PayRequestSchema,
+  RootRequestSchema,
+  TopUpRequestSchema,
+  errCode,
+  ok,
+  resolveTopUpSplit,
+  type Address,
+  type ApiError,
+  type ChainUtxo,
+  type Lovelace,
+  type MissionView,
+  type Network,
+  type Operation,
+  type OperationDetails,
+  type OperationKind,
+  type PaymentState,
+  type PublicationState,
+  type Result,
+} from '../shared/index.js';
+import type { AgentRecord, SqliteMissionStore } from '../storage/index.js';
+import { getPrincipal } from './access.js';
+
+/** Minimum ADA kept in a mission continuation output (matches the validator's accounting). */
+const MIN_CONTINUATION = 1_500_000n;
+/** Sponsor UTxO reserved as collateral when a top-up funds the Sponsor (mesh-builder needs >= 5 ADA). */
+const SPONSOR_COLLATERAL_OUTPUT = 5_000_000n;
+
+export interface RealEngineContext {
+  network: Network;
+  store: SqliteMissionStore;
+  chain: DemeterBlockfrostProvider;
+  keyring: CustodialKeyring;
+  makeInitialOperation: (
+    operationId: string,
+    kind: OperationKind,
+    missionId?: string,
+    orgId?: string,
+    details?: OperationDetails,
+  ) => Operation;
+  checkPublication: (details?: OperationDetails) => Result<void>;
+  reconcile: (params: {
+    txHash: string;
+    builtFee: string;
+    operationId: string;
+    kind: OperationKind;
+    details?: OperationDetails;
+  }) => Promise<{
+    confirmedFeeLovelace: string;
+    publicationState: PublicationState;
+    metadataVerifiedAt?: string;
+    publishedMetadata?: unknown;
+  }>;
+  runtimeSetting: (key: string, fallback: string) => string;
+  statusCode: (code: string) => number;
+  /** Tx confirmation polling (defaults: 60 attempts every 3 s ≈ 3 min). */
+  confirmAttempts?: number;
+  confirmIntervalMs?: number;
+}
+
+interface OrgKeys {
+  orgId: string;
+  treasury: { address: Address; keyHash: string; signer: CustodySigner };
+  sponsor: { address: Address; keyHash: string; signer: CustodySigner };
+}
+
+function zodMessage(issues: Array<{ path: PropertyKey[]; message: string }>): string {
+  return issues.map((i) => `${i.path.map(String).join('.')}: ${i.message}`).join('; ');
+}
+
+function requestHash(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function queryValue(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (Array.isArray(value) && typeof value[0] === 'string' && value[0].trim()) return value[0].trim();
+  return undefined;
+}
+
+export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): void {
+  const { store, network, chain, keyring } = ctx;
+  const meshProvider = new DemeterMeshProvider(chain);
+  const script = getAppliedMissionScript();
+
+  const send = <T>(res: Response, result: Result<T>, status = 200) => {
+    res.status(result.ok ? status : ctx.statusCode(result.error.code)).json(result);
+  };
+
+  const settle = (signedTx: string) =>
+    submitAndConfirm(chain, signedTx, {
+      evaluateFirst: false,
+      maxAttempts: ctx.confirmAttempts ?? 60,
+      pollIntervalMs: ctx.confirmIntervalMs ?? 3000,
+    });
+
+  /** Custodial Treasury + Sponsor of an active organization, or why it cannot operate. */
+  const orgKeys = async (orgId: string | undefined): Promise<Result<OrgKeys>> => {
+    if (!orgId) {
+      return errCode(ErrorCodes.VALIDATION_ERROR, 'orgId is required (query ?orgId= or x-org-id)');
+    }
+    const org = store.getOrganization(orgId);
+    if (!org) return errCode(ErrorCodes.ORG_NOT_FOUND, `Organization '${orgId}' not found`);
+    if (org.status !== 'ACTIVE') {
+      return errCode(ErrorCodes.ORG_ARCHIVED, `Organization '${orgId}' is archived`);
+    }
+    const treasury = store.getTreasuryWallet(orgId, network);
+    const sponsor = await store.getSponsorWallet(orgId, network);
+    if (!treasury || !sponsor || !isCustodyRootRef(treasury.rootRef) || !isCustodyRootRef(sponsor.rootRef)) {
+      return errCode(
+        ErrorCodes.ORG_KEYS_SIMULATED,
+        `Organization '${orgId}' has simulated wallets with no real keys; it cannot operate on ${network}. Create a new owner.`,
+      );
+    }
+    return ok({
+      orgId,
+      treasury: {
+        address: treasury.treasuryAddress,
+        keyHash: treasury.treasuryPkh,
+        signer: { root: 'treasury', accountIndex: treasury.accountIndex },
+      },
+      sponsor: {
+        address: sponsor.sponsorAddress,
+        keyHash: sponsor.sponsorPkh,
+        signer: { root: 'sponsor', accountIndex: sponsor.accountIndex },
+      },
+    });
+  };
+
+  const hdAgent = (agent: AgentRecord | null | undefined, orgId: string, label: string): Result<AgentRecord> => {
+    if (!agent || agent.orgId !== orgId) {
+      return errCode(ErrorCodes.UNKNOWN_AGENT, `Agent '${label}' is not registered in org '${orgId}'`);
+    }
+    if (!isCustodyRootRef(agent.rootRef) || agent.accountIndex === undefined) {
+      return errCode(
+        ErrorCodes.ORG_KEYS_SIMULATED,
+        `Agent '${agent.agentId}' has a simulated key; create a new agent to operate on ${network}`,
+      );
+    }
+    return ok(agent);
+  };
+
+  const agentSigner = (agent: AgentRecord): CustodySigner => ({
+    root: 'agent',
+    accountIndex: agent.accountIndex!,
+  });
+
+  const agentByPkh = (pkh: string): AgentRecord | undefined =>
+    store.listAgents().find((a) => a.keyHash === pkh);
+
+  /** The live mission UTxO and its decoded datum, or why the mission cannot be spent. */
+  const liveMission = async (missionId: string): Promise<
+    Result<{ mission: MissionView; utxo: ChainUtxo; datum: MissionDatum; orgId: string }>
+  > => {
+    const mission = await store.getMission(missionId);
+    if (!mission) return errCode(ErrorCodes.MISSION_NOT_FOUND, `Mission '${missionId}' not found`);
+    if (mission.status !== 'ACTIVE' || !mission.utxo) {
+      return errCode(ErrorCodes.MISSION_NOT_ACTIVE, `Mission '${missionId}' is ${mission.status}`);
+    }
+    const utxo = await chain.getUtxo(mission.utxo);
+    if (!utxo || !utxo.inlineDatumCbor) {
+      return errCode(
+        ErrorCodes.MISSION_NOT_FOUND,
+        `Mission '${missionId}' has no live UTxO on ${network} (spent, or recorded by the old simulated engine)`,
+      );
+    }
+    const orgId = store.findOrgIdForMission(network, mission.ownerReturnAddress, mission.sponsorAddress);
+    if (!orgId) {
+      return errCode(ErrorCodes.ORG_NOT_FOUND, `No organization owns mission '${missionId}'`);
+    }
+    return ok({ mission, utxo, datum: decodeOnChainMissionDatum(utxo.inlineDatumCbor), orgId });
+  };
+
+  /** Rebuild mission rows from the mission outputs a confirmed transaction created. */
+  const syncMissionOutputs = async (txHash: string): Promise<MissionView[]> => {
+    let outputs: ChainUtxo[] = [];
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      outputs = await chain.getTxOutputs(txHash);
+      if (outputs.length > 0) break;
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    const observedAt = new Date().toISOString();
+    const views: MissionView[] = [];
+    for (const out of outputs) {
+      if (out.address !== script.scriptAddress || !out.inlineDatumCbor) continue;
+      const datum = decodeOnChainMissionDatum(out.inlineDatumCbor);
+      if (!out.assets[`${script.policyId}${datum.missionId}`]) continue;
+      const reserved = BigInt(out.lovelace);
+      const agent = agentByPkh(datum.agentPkh);
+      const view: MissionView = {
+        id: datum.missionId,
+        rootId: datum.rootId,
+        parentId: datum.parentId,
+        ownerPkh: datum.ownerPkh,
+        ownerReturnAddress: datum.ownerReturnAddress,
+        sponsorAddress: datum.sponsorAddress,
+        agentPkh: datum.agentPkh,
+        ...(agent ? { agentId: agent.agentId } : {}),
+        depth: datum.depth,
+        policy: datum.policy,
+        asset: 'lovelace',
+        reserved: reserved.toString(),
+        minContinuation: MIN_CONTINUATION.toString(),
+        spendable: (reserved > MIN_CONTINUATION ? reserved - MIN_CONTINUATION : 0n).toString(),
+        utxo: out.ref,
+        status: 'ACTIVE',
+        observedAt,
+      };
+      await store.upsertMission(view);
+      views.push(view);
+    }
+    return views;
+  };
+
+  const failOp = async (operationId: string, error: ApiError) => {
+    await store.updateOperationState(operationId, { paymentState: 'FAILED', error });
+  };
+
+  /**
+   * Common tail of every mission operation: sign, submit, confirm, reconcile fee + CIP-20,
+   * record the fee and close the operation. Returns the final operation and the tx hash.
+   */
+  const signSubmitRecord = async (params: {
+    operationId: string;
+    kind: OperationKind;
+    orgId: string;
+    txHex: string;
+    signers: CustodySigner[];
+    sponsorAddress: Address;
+    missionId: string;
+    amount?: Lovelace;
+    childIds?: string[];
+    details?: OperationDetails;
+  }): Promise<Result<{ operation: Operation; txHash: string; confirmed: boolean }>> => {
+    let signed: string;
+    try {
+      signed = keyring.signTx(params.txHex, params.signers);
+    } catch (error) {
+      const apiError: ApiError = {
+        code: ErrorCodes.TX_SIGN_FAILED,
+        message: error instanceof Error ? error.message : 'Signing failed',
+        retryable: false,
+      };
+      await failOp(params.operationId, apiError);
+      return { ok: false, error: apiError };
+    }
+
+    const settlement = await settle(signed);
+    if (!settlement.ok) {
+      await failOp(params.operationId, settlement.error);
+      return settlement;
+    }
+    const confirmed = settlement.data.status === 'CONFIRMED';
+    const finalState: PaymentState = confirmed
+      ? 'CONFIRMED'
+      : settlement.data.status === 'REJECTED'
+        ? 'REJECTED'
+        : 'UNKNOWN';
+
+    const reconciled = await ctx.reconcile({
+      txHash: settlement.data.txHash,
+      builtFee: '0',
+      operationId: params.operationId,
+      kind: params.kind,
+      ...(params.details ? { details: params.details } : {}),
+    });
+    if (confirmed) {
+      await store.recordFee({
+        orgId: params.orgId,
+        network,
+        txHash: settlement.data.txHash,
+        costType: 'NETWORK_FEE',
+        amount: reconciled.confirmedFeeLovelace,
+        operationId: params.operationId,
+        missionId: params.missionId,
+        sponsorAddress: params.sponsorAddress,
+      });
+    }
+    const updated = await store.updateOperationState(params.operationId, {
+      paymentState: finalState,
+      missionId: params.missionId,
+      txHash: settlement.data.txHash,
+      fee: reconciled.confirmedFeeLovelace,
+      confirmedFeeLovelace: reconciled.confirmedFeeLovelace,
+      publicationState: reconciled.publicationState,
+      ...(reconciled.metadataVerifiedAt ? { metadataVerifiedAt: reconciled.metadataVerifiedAt } : {}),
+      ...(params.amount ? { amount: params.amount } : {}),
+      ...(params.childIds ? { childIds: params.childIds } : {}),
+      rail: 'direct',
+      ...(settlement.data.reason
+        ? {
+            error: {
+              code: ErrorCodes.TX_SUBMIT_FAILED,
+              message: settlement.data.reason,
+              retryable: finalState === 'UNKNOWN',
+            },
+          }
+        : {}),
+    });
+    if (!updated.ok) return updated;
+    return ok({ operation: updated.data, txHash: settlement.data.txHash, confirmed });
+  };
+
+  /** Idempotency + sponsor lock around a mission operation. */
+  const withOperation = async (
+    res: Response,
+    params: {
+      operationId: string;
+      actorId: string;
+      kind: OperationKind;
+      missionId?: string;
+      orgId: string;
+      details?: OperationDetails;
+      payload: unknown;
+      sponsorAddress: Address;
+      onReplay: (op: Operation) => Promise<void>;
+    },
+    body: () => Promise<void>,
+  ): Promise<void> => {
+    const idem = await store.createOperationIdempotent(
+      params.actorId,
+      ctx.makeInitialOperation(params.operationId, params.kind, params.missionId, params.orgId, params.details),
+      requestHash(params.payload),
+    );
+    if (!idem.ok) {
+      send(res, idem);
+      return;
+    }
+    if (!idem.data.created) {
+      await params.onReplay(idem.data.operation);
+      return;
+    }
+    const lock = store.acquireLock(`sponsor:${params.sponsorAddress}`, params.operationId, 'sponsor');
+    if (!lock.ok) {
+      await failOp(params.operationId, lock.error);
+      send(res, lock);
+      return;
+    }
+    try {
+      await body();
+    } finally {
+      store.releaseLocksForOperation(params.operationId);
+    }
+  };
+
+  // ------------------------------------------------------------------ CreateRoot
+  app.post('/api/missions/root', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const orgId = queryValue(req.query.orgId) ?? (req.header('x-org-id')?.trim() || undefined);
+      const keys = await orgKeys(orgId);
+      if (!keys.ok) {
+        send(res, keys);
+        return;
+      }
+      const { treasury, sponsor } = keys.data;
+      const parsed = RootRequestSchema.safeParse({
+        ...(typeof req.body === 'object' && req.body ? req.body : {}),
+        ownerAddress: treasury.address,
+      });
+      if (!parsed.success) {
+        send(res, errCode(ErrorCodes.VALIDATION_ERROR, zodMessage(parsed.error.issues)));
+        return;
+      }
+      const payload = parsed.data;
+      const agent = hdAgent(store.getAgent(payload.agentId), keys.data.orgId, payload.agentId);
+      if (!agent.ok) {
+        send(res, agent);
+        return;
+      }
+      if (payload.policy.recipients.includes(agent.data.address)) {
+        send(res, errCode(ErrorCodes.POLICY_VIOLATION, 'The agent cannot be one of its own recipients'));
+        return;
+      }
+      const publication = ctx.checkPublication(payload.details);
+      if (!publication.ok) {
+        send(res, publication);
+        return;
+      }
+
+      await withOperation(
+        res,
+        {
+          operationId: payload.operationId,
+          actorId: `owner:${keys.data.orgId}`,
+          kind: 'CREATE_ROOT',
+          orgId: keys.data.orgId,
+          ...(payload.details ? { details: payload.details } : {}),
+          payload,
+          sponsorAddress: sponsor.address,
+          onReplay: async (op) => {
+            const mission = op.missionId ? await store.getMission(op.missionId) : null;
+            send(res, ok({ operation: op, mission }));
+          },
+        },
+        async () => {
+          const [ownerUtxos, sponsorUtxos, tip] = await Promise.all([
+            chain.listAddressUtxos(treasury.address),
+            chain.listAddressUtxos(sponsor.address),
+            chain.chainTip(),
+          ]);
+          const built = await buildMeshCreateRootTx({
+            meshProvider,
+            request: payload,
+            ownerAddress: treasury.address,
+            agentAddress: agent.data.address,
+            sponsorAddress: sponsor.address,
+            ownerUtxos,
+            sponsorUtxos,
+            currentSlot: tip.slot,
+          });
+          if (!built.ok) {
+            await failOp(payload.operationId, built.error);
+            send(res, built);
+            return;
+          }
+          const result = await signSubmitRecord({
+            operationId: payload.operationId,
+            kind: 'CREATE_ROOT',
+            orgId: keys.data.orgId,
+            txHex: built.data.txHex,
+            signers: [treasury.signer, sponsor.signer],
+            sponsorAddress: sponsor.address,
+            missionId: built.data.missionId,
+            amount: payload.amount,
+            ...(payload.details ? { details: payload.details } : {}),
+          });
+          if (!result.ok) {
+            send(res, result);
+            return;
+          }
+          const views = result.data.confirmed ? await syncMissionOutputs(result.data.txHash) : [];
+          const mission = views.find((m) => m.id === built.data.missionId) ?? null;
+          send(res, ok({ operation: result.data.operation, mission }), 201);
+        },
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // ------------------------------------------------------------------ Pay
+  app.post('/api/missions/:id/pay', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = PayRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        send(res, errCode(ErrorCodes.VALIDATION_ERROR, zodMessage(parsed.error.issues)));
+        return;
+      }
+      const payload = parsed.data;
+      const live = await liveMission(String(req.params.id));
+      if (!live.ok) {
+        send(res, live);
+        return;
+      }
+      const { mission, utxo, datum, orgId } = live.data;
+      const keys = await orgKeys(orgId);
+      if (!keys.ok) {
+        send(res, keys);
+        return;
+      }
+      if (keys.data.sponsor.address !== datum.sponsorAddress) {
+        send(res, errCode(ErrorCodes.SPONSOR_MISMATCH, 'Mission sponsor is not the organization Sponsor'));
+        return;
+      }
+      const agentFound = agentByPkh(datum.agentPkh);
+      const agent = hdAgent(agentFound, orgId, agentFound?.agentId ?? datum.agentPkh);
+      if (!agent.ok) {
+        send(res, agent);
+        return;
+      }
+      const principal = getPrincipal(res);
+      if (principal.kind === 'agent' && principal.agentId !== agent.data.agentId) {
+        send(res, errCode(ErrorCodes.FORBIDDEN, 'Mission is not assigned to this agent'));
+        return;
+      }
+      const amount = BigInt(payload.amount);
+      if (!datum.policy.recipients.includes(payload.recipient)) {
+        send(res, errCode(ErrorCodes.RECIPIENT_NOT_ALLOWED, 'Recipient is not in the mission whitelist'));
+        return;
+      }
+      if (amount > BigInt(datum.policy.maxPayment)) {
+        send(res, errCode(ErrorCodes.MAX_PAYMENT_EXCEEDED, `Amount exceeds the per-payment cap ${datum.policy.maxPayment}`));
+        return;
+      }
+      if (BigInt(utxo.lovelace) - amount < MIN_CONTINUATION) {
+        send(res, errCode(ErrorCodes.INSUFFICIENT_FUNDS, 'Not enough spendable ADA left in the mission'));
+        return;
+      }
+      if (Date.now() >= datum.policy.expiryMs) {
+        send(res, errCode(ErrorCodes.MISSION_EXPIRED, 'Mission has expired'));
+        return;
+      }
+      const publication = ctx.checkPublication(payload.details);
+      if (!publication.ok) {
+        send(res, publication);
+        return;
+      }
+
+      await withOperation(
+        res,
+        {
+          operationId: payload.operationId,
+          actorId: agent.data.agentId,
+          kind: 'PAY',
+          missionId: mission.id,
+          orgId,
+          ...(payload.details ? { details: payload.details } : {}),
+          payload: { missionId: mission.id, ...payload },
+          sponsorAddress: keys.data.sponsor.address,
+          onReplay: async (op) => send(res, ok(op)),
+        },
+        async () => {
+          const [sponsorUtxos, tip] = await Promise.all([
+            chain.listAddressUtxos(keys.data.sponsor.address),
+            chain.chainTip(),
+          ]);
+          const built = await buildMeshPayTx({
+            meshProvider,
+            request: payload,
+            mission: { ...mission, utxo: utxo.ref, reserved: utxo.lovelace },
+            missionDatum: datum,
+            missionUtxo: utxo,
+            sponsorAddress: keys.data.sponsor.address,
+            sponsorUtxos,
+            currentSlot: tip.slot,
+          });
+          if (!built.ok) {
+            await failOp(payload.operationId, built.error);
+            send(res, built);
+            return;
+          }
+          const result = await signSubmitRecord({
+            operationId: payload.operationId,
+            kind: 'PAY',
+            orgId,
+            txHex: built.data.txHex,
+            signers: [agentSigner(agent.data), keys.data.sponsor.signer],
+            sponsorAddress: keys.data.sponsor.address,
+            missionId: mission.id,
+            amount: payload.amount,
+            ...(payload.details ? { details: payload.details } : {}),
+          });
+          if (!result.ok) {
+            send(res, result);
+            return;
+          }
+          if (result.data.confirmed) await syncMissionOutputs(result.data.txHash);
+          send(res, ok(result.data.operation));
+        },
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // ------------------------------------------------------------------ Delegate
+  app.post('/api/missions/:id/delegate', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = DelegateRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        send(res, errCode(ErrorCodes.VALIDATION_ERROR, zodMessage(parsed.error.issues)));
+        return;
+      }
+      const payload = parsed.data;
+      const live = await liveMission(String(req.params.id));
+      if (!live.ok) {
+        send(res, live);
+        return;
+      }
+      const { mission, utxo, datum, orgId } = live.data;
+      const keys = await orgKeys(orgId);
+      if (!keys.ok) {
+        send(res, keys);
+        return;
+      }
+      if (keys.data.sponsor.address !== datum.sponsorAddress) {
+        send(res, errCode(ErrorCodes.SPONSOR_MISMATCH, 'Mission sponsor is not the organization Sponsor'));
+        return;
+      }
+      const parentFound = agentByPkh(datum.agentPkh);
+      const parent = hdAgent(parentFound, orgId, parentFound?.agentId ?? datum.agentPkh);
+      if (!parent.ok) {
+        send(res, parent);
+        return;
+      }
+      const principal = getPrincipal(res);
+      if (principal.kind === 'agent' && principal.agentId !== parent.data.agentId) {
+        send(res, errCode(ErrorCodes.FORBIDDEN, 'Mission is not assigned to this agent'));
+        return;
+      }
+      const childAgentPkhs: Record<string, string> = {};
+      for (const child of payload.children) {
+        const childAgent = hdAgent(store.getAgent(child.agentId), orgId, child.agentId);
+        if (!childAgent.ok) {
+          send(res, childAgent);
+          return;
+        }
+        if (child.policy.recipients.includes(childAgent.data.address)) {
+          send(res, errCode(ErrorCodes.POLICY_VIOLATION, `Agent '${child.agentId}' cannot be its own recipient`));
+          return;
+        }
+        childAgentPkhs[child.agentId] = childAgent.data.keyHash;
+      }
+
+      await withOperation(
+        res,
+        {
+          operationId: payload.operationId,
+          actorId: parent.data.agentId,
+          kind: 'DELEGATE',
+          missionId: mission.id,
+          orgId,
+          payload: { missionId: mission.id, ...payload },
+          sponsorAddress: keys.data.sponsor.address,
+          onReplay: async (op) => send(res, ok(op)),
+        },
+        async () => {
+          const [sponsorUtxos, tip] = await Promise.all([
+            chain.listAddressUtxos(keys.data.sponsor.address),
+            chain.chainTip(),
+          ]);
+          const built = await buildMeshDelegateTx({
+            meshProvider,
+            request: payload,
+            parentMission: { ...mission, utxo: utxo.ref, reserved: utxo.lovelace },
+            parentDatum: datum,
+            parentUtxo: utxo,
+            childAgentPkhs,
+            sponsorAddress: keys.data.sponsor.address,
+            sponsorUtxos,
+            currentSlot: tip.slot,
+          });
+          if (!built.ok) {
+            await failOp(payload.operationId, built.error);
+            send(res, built);
+            return;
+          }
+          const result = await signSubmitRecord({
+            operationId: payload.operationId,
+            kind: 'DELEGATE',
+            orgId,
+            txHex: built.data.txHex,
+            signers: [agentSigner(parent.data), keys.data.sponsor.signer],
+            sponsorAddress: keys.data.sponsor.address,
+            missionId: mission.id,
+            ...(built.data.childIds ? { childIds: built.data.childIds } : {}),
+          });
+          if (!result.ok) {
+            send(res, result);
+            return;
+          }
+          if (result.data.confirmed) await syncMissionOutputs(result.data.txHash);
+          send(res, ok(result.data.operation));
+        },
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // ------------------------------------------------------------------ Close
+  app.post('/api/missions/:id/close', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = CloseRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        send(res, errCode(ErrorCodes.VALIDATION_ERROR, zodMessage(parsed.error.issues)));
+        return;
+      }
+      const payload = parsed.data;
+      if (payload.mode && payload.mode !== 'sponsored') {
+        send(res, errCode(ErrorCodes.VALIDATION_ERROR, 'Only sponsored Close is supported (ADR-001)'));
+        return;
+      }
+      const live = await liveMission(String(req.params.id));
+      if (!live.ok) {
+        send(res, live);
+        return;
+      }
+      const { mission, utxo, datum, orgId } = live.data;
+      const keys = await orgKeys(orgId);
+      if (!keys.ok) {
+        send(res, keys);
+        return;
+      }
+      if (datum.ownerPkh !== keys.data.treasury.keyHash) {
+        send(res, errCode(ErrorCodes.FORBIDDEN, "Mission owner is not the organization's Treasury"));
+        return;
+      }
+      if (keys.data.sponsor.address !== datum.sponsorAddress) {
+        send(res, errCode(ErrorCodes.SPONSOR_MISMATCH, 'Mission sponsor is not the organization Sponsor'));
+        return;
+      }
+      const publication = ctx.checkPublication(payload.details);
+      if (!publication.ok) {
+        send(res, publication);
+        return;
+      }
+
+      await withOperation(
+        res,
+        {
+          operationId: payload.operationId,
+          actorId: `owner:${orgId}`,
+          kind: 'CLOSE',
+          missionId: mission.id,
+          orgId,
+          ...(payload.details ? { details: payload.details } : {}),
+          payload: { missionId: mission.id, ...payload },
+          sponsorAddress: keys.data.sponsor.address,
+          onReplay: async (op) => send(res, ok(op)),
+        },
+        async () => {
+          const sponsorUtxos = await chain.listAddressUtxos(keys.data.sponsor.address);
+          const built = await buildMeshCloseTx({
+            meshProvider,
+            mission: { ...mission, utxo: utxo.ref, reserved: utxo.lovelace },
+            missionDatum: datum,
+            missionUtxo: utxo,
+            sponsorAddress: keys.data.sponsor.address,
+            sponsorUtxos,
+            ...(payload.details?.publishOnChain === true && payload.details.publicDescription
+              ? { publishOnChain: true, publicDescription: payload.details.publicDescription }
+              : {}),
+          });
+          if (!built.ok) {
+            await failOp(payload.operationId, built.error);
+            send(res, built);
+            return;
+          }
+          const result = await signSubmitRecord({
+            operationId: payload.operationId,
+            kind: 'CLOSE',
+            orgId,
+            txHex: built.data.txHex,
+            signers: [keys.data.treasury.signer, keys.data.sponsor.signer],
+            sponsorAddress: keys.data.sponsor.address,
+            missionId: mission.id,
+            amount: utxo.lovelace,
+            ...(payload.details ? { details: payload.details } : {}),
+          });
+          if (!result.ok) {
+            send(res, result);
+            return;
+          }
+          if (result.data.confirmed) {
+            await store.upsertMission({
+              ...mission,
+              status: 'CLOSED',
+              reserved: '0',
+              spendable: '0',
+              observedAt: new Date().toISOString(),
+            });
+          }
+          send(res, ok(result.data.operation));
+        },
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // ------------------------------------------------------------------ Distributor & top-ups
+  app.get('/api/admin/distributor', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const distributor = keyring.distributor();
+      const utxos = await chain.listAddressUtxos(distributor.address);
+      send(
+        res,
+        ok({
+          address: distributor.address,
+          derivationPath: distributor.derivationPath,
+          rootRef: distributor.rootRef,
+          confirmedLovelace: utxos.reduce((acc, u) => acc + BigInt(u.lovelace), 0n).toString(),
+          utxoCount: utxos.length,
+          sponsorShareBps: Number(ctx.runtimeSetting('topup_sponsor_share_bps', '1000')),
+          network,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  /** Inventory of every real wallet (Agent-Leash's and clients'), with on-chain balances. No seeds. */
+  app.get('/api/admin/wallets', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const wallets = store.listCustodyWallets(network);
+      const withBalances = await Promise.all(
+        wallets.map(async (w) => {
+          try {
+            const utxos = await chain.listAddressUtxos(w.address);
+            return {
+              ...w,
+              confirmedLovelace: utxos.reduce((acc, u) => acc + BigInt(u.lovelace), 0n).toString(),
+              utxoCount: utxos.length,
+            };
+          } catch {
+            return { ...w, confirmedLovelace: null, utxoCount: null };
+          }
+        }),
+      );
+      send(res, ok({ network, wallets: withBalances, observedAt: new Date().toISOString() }));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/admin/test-topups', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = TopUpRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        send(res, errCode(ErrorCodes.VALIDATION_ERROR, zodMessage(parsed.error.issues)));
+        return;
+      }
+      const split = resolveTopUpSplit(
+        parsed.data,
+        Number(ctx.runtimeSetting('topup_sponsor_share_bps', '1000')),
+      );
+      const payload = { ...parsed.data, ...split };
+      const keys = await orgKeys(payload.orgId);
+      if (!keys.ok) {
+        send(res, keys);
+        return;
+      }
+      const treasuryAmount = BigInt(split.treasuryLovelace);
+      const sponsorAmount = BigInt(split.sponsorLovelace);
+      const minOutput = 1_000_000n;
+      if ((treasuryAmount > 0n && treasuryAmount < minOutput) || (sponsorAmount > 0n && sponsorAmount < minOutput)) {
+        send(res, errCode(ErrorCodes.INVALID_AMOUNT, 'Each funded wallet must receive at least 1 tADA'));
+        return;
+      }
+
+      // Sponsor needs two UTxOs (fee funding + >= 5 ADA collateral): split its share when possible.
+      const outputs: Array<{ address: Address; lovelace: Lovelace }> = [];
+      if (treasuryAmount > 0n) outputs.push({ address: keys.data.treasury.address, lovelace: treasuryAmount.toString() });
+      if (sponsorAmount >= SPONSOR_COLLATERAL_OUTPUT + 3_000_000n) {
+        outputs.push({ address: keys.data.sponsor.address, lovelace: SPONSOR_COLLATERAL_OUTPUT.toString() });
+        outputs.push({
+          address: keys.data.sponsor.address,
+          lovelace: (sponsorAmount - SPONSOR_COLLATERAL_OUTPUT).toString(),
+        });
+      } else if (sponsorAmount > 0n) {
+        outputs.push({ address: keys.data.sponsor.address, lovelace: sponsorAmount.toString() });
+      }
+
+      const distributor = keyring.distributor();
+      const total = treasuryAmount + sponsorAmount;
+      const usdCentsPerAda = BigInt(ctx.runtimeSetting('topup_sim_usd_cents_per_ada', '50'));
+      const markupBps = BigInt(ctx.runtimeSetting('topup_markup_bps', '2000'));
+      const baseUsdCents = (total * usdCentsPerAda) / 1_000_000n;
+      const commercial = {
+        treasuryLovelace: split.treasuryLovelace,
+        sponsorLovelace: split.sponsorLovelace,
+        simulatedUsdCents: Number(baseUsdCents),
+        simulatedMarkupCents: Number((baseUsdCents * markupBps) / 10_000n),
+      };
+
+      const idem = await store.createTopUpIdempotent({
+        topupId: payload.topupId,
+        orgId: payload.orgId,
+        network,
+        actorId: 'admin',
+        requestHash: requestHash(payload),
+        sponsorAddress: keys.data.sponsor.address,
+        fromAddress: distributor.address,
+        amount: total.toString(),
+      });
+      if (!idem.ok) {
+        send(res, idem);
+        return;
+      }
+      if (!idem.data.created) {
+        send(res, ok({ ...idem.data.topup, ...commercial, status: idem.data.topup.state }));
+        return;
+      }
+
+      const failTopUp = async (error: ApiError) => {
+        await store.updateTopUpState(payload.topupId, { state: 'FAILED', error });
+        send(res, { ok: false, error });
+      };
+
+      const distributorUtxos = await chain.listAddressUtxos(distributor.address);
+      const built = await buildMeshTransferTx({
+        meshProvider,
+        fromAddress: distributor.address,
+        fromUtxos: distributorUtxos,
+        outputs,
+        messageLines: ['Agent-Leash', `topup:${payload.topupId}`, `org:${payload.orgId}`],
+      });
+      if (!built.ok) {
+        await failTopUp(built.error);
+        return;
+      }
+      const signed = keyring.signTx(built.data, [{ root: 'distributor', accountIndex: 0 }]);
+      const settlement = await settle(signed);
+      if (!settlement.ok) {
+        await failTopUp(settlement.error);
+        return;
+      }
+      const state: PaymentState =
+        settlement.data.status === 'CONFIRMED'
+          ? 'CONFIRMED'
+          : settlement.data.status === 'REJECTED'
+            ? 'REJECTED'
+            : 'UNKNOWN';
+      const confirmedTx = state === 'CONFIRMED' ? await chain.getConfirmedTx(settlement.data.txHash) : null;
+      const updated = await store.updateTopUpState(payload.topupId, {
+        state,
+        txHash: settlement.data.txHash,
+        ...(confirmedTx?.fee ? { fee: confirmedTx.fee } : {}),
+        ...(settlement.data.reason
+          ? {
+              error: {
+                code: ErrorCodes.TX_SUBMIT_FAILED,
+                message: settlement.data.reason,
+                retryable: state === 'UNKNOWN',
+              },
+            }
+          : {}),
+      });
+      if (!updated.ok) {
+        send(res, updated);
+        return;
+      }
+      send(res, ok({ ...updated.data, ...commercial, status: updated.data.state }));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // Any other chain-writing route of the simulated engine is closed on a real network.
+  app.post('/api/missions/:id/purchase', (_req: Request, res: Response) => {
+    send(res, errCode(ErrorCodes.X402_DISABLED, `x402 purchase is not available on ${network} yet`));
+  });
+  app.post('/api/owner/wallets/link', (_req: Request, res: Response) => {
+    send(
+      res,
+      errCode(ErrorCodes.FORBIDDEN, 'Linking external wallets is disabled in the custodial model (ADR-001)'),
+    );
+  });
+}

@@ -89,7 +89,17 @@ sequenceDiagram
 - **Tres raíces distintas** (treasury, sponsor, agentes): si se filtra una, las otras siguen a salvo.
 - **Índices de cuenta** asignados de forma atómica, únicos por `(red, raíz)` y nunca reciclados. La relación `cliente ↔ índice` se respalda junto con las raíces: sin ella, la raíz regenera las llaves pero no dice de quién es cada una.
 - **Backup cifrado y fuera de línea** de las raíces, con restauración probada en testnet. **Perder la raíz de treasuries = perder la plata de todos los clientes.**
-- **Ninguna llave sale del firmante:** ni por API, ni por MCP, ni en logs ni en la DB. El MCP no tiene herramientas para exportar llaves, firmar libremente ni mover fondos de la Treasury.
+- **Ninguna llave sale del firmante:** ni por API, ni por MCP, ni en logs. El MCP no tiene herramientas para exportar llaves, firmar libremente ni mover fondos de la Treasury.
+
+### 3.1. Implementación MVP (11/12/2026) y mejora pendiente CRUCIAL
+
+- Las cuatro raíces (`hd-treasury-v1`, `hd-sponsor-v1`, `hd-agent-v1`, `hd-distributor-v1`) son mnemónicas BIP-39 de 24 palabras, generadas una vez por red y guardadas en la tabla SQLite **`key_roots`** (migración `007_custodial_key_roots`). Las cuentas se derivan con `m/1852'/1815'/<cuenta>'/0/0` (direcciones enterprise) por `CustodialKeyring` (`off-chain/src/chain/custody.ts`). Las variables `TREASURY_ROOT_SECRET_FILE`, `SPONSOR_KEY_FILE` y `AGENT_KEY_DIRECTORY` no se usan.
+- **⚠️ MEJORA PENDIENTE CRUCIAL (decisión del 11/12/2026: "al momento en la BD"):** hoy las mnemónicas están **en texto plano dentro de la base**. Quien copie `data/agent-leash.sqlite` tiene todos los fondos custodiados. Antes de manejar valor real hay que:
+  1. mover las raíces a un KMS/HSM, o como mínimo cifrarlas en reposo con una llave que **no** esté en la base;
+  2. hacer backup cifrado y fuera de línea de raíces + tabla de índices (`treasury_wallets`, `sponsor_wallets`, `agents`), con restauración probada en testnet;
+  3. definir rotación y respuesta ante incidentes.
+- **Toda billetera real está en la base** (decisión 11/12/2026): semilla en `key_roots` y titular en `house_wallets` (Agent-Leash) o en `treasury_wallets` / `sponsor_wallets` / `agents` (cliente). La vista `custody_wallets` las junta. Las billeteras del smoke se importaron como de Agent-Leash (`house-wallets.ts import-smoke`); sus archivos `.mnemonic` siguen existiendo como copia.
+- La API nunca devuelve ni loguea las mnemónicas; el debug muestra solo dirección, key hash, raíz y ruta de derivación.
 
 ## 4. Consecuencias
 
@@ -109,17 +119,19 @@ sequenceDiagram
 | # | Componente | Cambio | Prioridad |
 |---|---|---|---|
 | D1 ✅ *hecho 11/12/2026* | **C01 contrato** | **Prohibir que la dirección del propio agente esté en `recipients`** (en `valid_root_datum` y `child_narrows`, `on-chain/lib/mission/policy.ak`), con test negativo `INV-*`. Hoy el contrato lo acepta y el agente podría pagarse a sí mismo. En modelo custodio es más grave, porque nadie del lado del cliente revisa las direcciones. Cambia el hash del script → recompilar, actualizar `config/preprod.json` y spec. | P0 — **Implementado**: `agent_not_recipient` en `policy.ak`, tests `create_root_fails_when_agent_is_recipient` y `delegate_fails_when_child_agent_is_recipient` (INV-07), spec en `spec/mission.md`, nuevo script `0dcd746e…d6e1` en `config/preprod.json`, smoke preprod OK. |
-| D2 | C02 / C03 | `ensureTreasuryWallet(orgId)` idempotente con derivación HD real (MeshWallet), análogo a `ensureSponsorWallet`. Tabla `owner_wallets` pasa a ser "treasury gestionada" (se agrega `root_ref`, `account_index`). | P0 |
-| D3 | C02 | Reemplazar la derivación simulada de sponsor (`HdSponsorManager`, hash SHA-256/HMAC) y de agentes (`sha256("agent-leash:agent:<id>")`) por **llaves reales**. Usar `SPONSOR_KEY_FILE` / `AGENT_KEY_DIRECTORY` (hoy definidas en `.env` pero sin uso). | P0 |
-| D4 | C04 | La API firma CreateRoot y Close con la llave de Treasury del cliente autenticado. **Autenticación obligatoria** (`API_AUTH_TOKEN` hoy es opcional) y, a futuro, identidad por cliente y por agente, para que un agente no pueda operar misiones de otro. | P0 |
-| D5 | C04 | Usar `mesh-builder.ts` (real) en lugar de `builder.ts` (simulado) en la API. | P0 |
-| D6 | C07 | Eliminar el selector "CIP-30 Browser Wallet". Mostrar: ADA disponibles, asignado por agente, comisiones consumidas, recargas. Nunca direcciones ni llaves como requisito de uso (las direcciones pueden mostrarse como dato de auditoría). | P1 |
-| D7 ✅ *hecho 11/12/2026* (`off-chain/src/cli/close-mission.ts`; hoy con archivos mnemónicos, falta adaptarlo a la raíz HD de treasuries cuando exista D2) | C09 / ops | **Recuperación operativa:** CLI independiente de la API/DB que, con la raíz de treasuries y el blueprint, pueda cerrar misiones y devolver fondos a la Treasury si la API cae. Reemplaza al "Close soberano del owner" de v2.0 §6.3. | P1 |
-| D8 | Comercial | **Retiro de fondos:** procedimiento para que el cliente recupere sus ADA (a una dirección propia o reembolso), autorizado y auditado. | Futuro |
+| D2 ✅ *hecho 11/12/2026* | C02 / C03 | `ensureTreasuryWallet(orgId)` idempotente con derivación HD real (MeshWallet), análogo a `ensureSponsorWallet`. Tabla `owner_wallets` pasa a ser "treasury gestionada" (se agrega `root_ref`, `account_index`). | P0 — **Implementado**: tabla `treasury_wallets`; en preprod la cuenta sale de `CustodialKeyring` (raíz `hd-treasury-v1`). |
+| D3 ✅ *hecho 11/12/2026* | C02 | Reemplazar la derivación simulada de sponsor (`HdSponsorManager`, hash SHA-256/HMAC) y de agentes (`sha256("agent-leash:agent:<id>")`) por **llaves reales**. Usar `SPONSOR_KEY_FILE` / `AGENT_KEY_DIRECTORY` (hoy definidas en `.env` pero sin uso). | P0 — **Implementado** con raíces separadas en la DB (ver §3.1, no con archivos). Agentes: `agents.root_ref`/`account_index`. Los owners/agentes creados antes (claves simuladas) no pueden operar en preprod (`ORG_KEYS_SIMULATED`). La derivación simulada queda solo para el modo `memory` (tests). |
+| D4 ✅ *hecho 11/12/2026* | C04 | La API firma CreateRoot y Close con la llave de Treasury del cliente autenticado. **Autenticación obligatoria** (`API_AUTH_TOKEN` hoy es opcional) y, a futuro, identidad por cliente y por agente, para que un agente no pueda operar misiones de otro. | P0 — **Implementado**: en preprod la API firma CreateRoot/Close con Treasury + Sponsor, Pay/Delegate con agente + Sponsor. Si falta `API_AUTH_TOKEN`, el server genera uno en `data/private/<red>/admin-api-token`; nunca corre abierta. Tokens por owner y por agente (Fase 1). |
+| D5 ✅ *hecho 11/12/2026* | C04 | Usar `mesh-builder.ts` (real) en lugar de `builder.ts` (simulado) en la API. | P0 — **Implementado**: `off-chain/src/api/real-engine.ts` atiende todas las rutas que escriben en la cadena cuando `CHAIN_MODE=preprod`; las misiones se reconstruyen desde el datum confirmado. `builder.ts` sigue solo para `memory`. x402/purchase queda deshabilitado en preprod. |
+| D6 ✅ *hecho 11/12/2026* | C07 | Eliminar el selector "CIP-30 Browser Wallet". Mostrar: ADA disponibles, asignado por agente, comisiones consumidas, recargas. Nunca direcciones ni llaves como requisito de uso (las direcciones pueden mostrarse como dato de auditoría). | P1 — **Implementado**: selector CIP-30 y "Local Demo Owner" eliminados; resumen del cliente en Operaciones; recarga por monto total; tarjeta del Distributor en Debug; token de acceso por pestaña (sessionStorage). |
+| D7 ✅ *hecho 11/12/2026* (`off-chain/src/cli/close-mission.ts --org <orgId>`: firma con Treasury + Sponsor derivadas de las raíces de la DB; los archivos mnemónicos quedan para el smoke) | C09 / ops | **Recuperación operativa:** CLI independiente de la API/DB que, con la raíz de treasuries y el blueprint, pueda cerrar misiones y devolver fondos a la Treasury si la API cae. Reemplaza al "Close soberano del owner" de v2.0 §6.3. | P1 |
+| D8 ⏸ *fuera del MVP (decisión 11/12/2026)* | Comercial | **Retiro de fondos:** procedimiento para que el cliente recupere sus ADA (a una dirección propia o reembolso), autorizado y auditado. | Futuro |
 
 ## 6. Decisiones abiertas
 
-- **Reparto de la recarga Treasury/Sponsor.** Propuesta: el cliente compra "ADA disponibles"; Agent-Leash separa automáticamente una **reserva para comisiones** hacia el Sponsor (monto fijo o %, configurable), y la muestra como "comisiones de red". El cliente no decide el reparto técnico. *A confirmar.*
+- ~~**Reparto de la recarga Treasury/Sponsor.**~~ **Decidido 11/12/2026:** 90% Treasury / 10% Sponsor, configurable con `topup_sponsor_share_bps` (runtime config, default `1000`). Las recargas salen de la **Distributor** real (raíz `hd-distributor-v1`, cuenta 0), que se fondea desde el faucet de preprod. Si al Sponsor le tocan ≥ 8 tADA se parte en dos UTxOs (5 tADA de collateral + resto).
+- ~~**Retiro de fondos (D8).**~~ **Decidido 11/12/2026:** fuera del MVP por ahora.
+- ~~**Dónde viven las raíces en el MVP.**~~ **Decidido 11/12/2026:** en la base, anotado como mejora pendiente crucial (§3.1).
 - **Auto-custodia opcional futura:** como `owner_pkh` es solo un campo del datum, un cliente avanzado podría traer su propia billetera (modelo v2.0). Se deja la puerta abierta; no se implementa en el MVP.
 - **Política de llaves en producción:** KMS/HSM concreto, rotación y respuesta ante incidentes.
 

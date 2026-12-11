@@ -699,3 +699,45 @@ export async function buildMeshCloseTx(params: MeshCloseParams): Promise<Result<
   const txHex = await tx.complete();
   return ok({ txHex, missionId: params.mission.id });
 }
+
+export interface MeshTransferParams {
+  meshProvider: DemeterMeshProvider;
+  fromAddress: Address;
+  fromUtxos: ChainUtxo[];
+  outputs: ReadonlyArray<{ address: Address; lovelace: Lovelace }>;
+  /** Optional CIP-20 (label 674) message lines. */
+  messageLines?: string[];
+}
+
+/**
+ * Build an unsigned plain ADA transfer from one key address (e.g. the Distributor top-up to a
+ * client's Treasury and Sponsor). Coin selection over `fromUtxos`, change back to `fromAddress`.
+ * Requires the signature of `fromAddress`'s payment key.
+ */
+export async function buildMeshTransferTx(params: MeshTransferParams): Promise<Result<string>> {
+  if (params.outputs.length === 0) {
+    return errCode(ErrorCodes.VALIDATION_ERROR, 'A transfer needs at least one output');
+  }
+  const total = params.outputs.reduce((acc, o) => acc + BigInt(o.lovelace), 0n);
+  const available = params.fromUtxos
+    .filter((u) => Object.keys(u.assets).length === 0)
+    .reduce((acc, u) => acc + BigInt(u.lovelace), 0n);
+  if (available < total + 1_000_000n) {
+    return errCode(
+      ErrorCodes.INSUFFICIENT_FUNDS,
+      `Source ${params.fromAddress} holds ${available} lovelace; needs ${total} plus fees`,
+    );
+  }
+  const tx = createBuilder(params.meshProvider).selectUtxosFrom(
+    params.fromUtxos.filter((u) => Object.keys(u.assets).length === 0).map(chainUtxoToMeshUtxo),
+  );
+  for (const out of params.outputs) {
+    tx.txOut(out.address, [{ unit: 'lovelace', quantity: out.lovelace }]);
+  }
+  if (params.messageLines && params.messageLines.length > 0) {
+    tx.metadataValue(CIP20_LABEL, { msg: params.messageLines.map((l) => l.slice(0, 64)) });
+  }
+  tx.changeAddress(params.fromAddress);
+  const txHex = await tx.complete();
+  return ok(txHex);
+}

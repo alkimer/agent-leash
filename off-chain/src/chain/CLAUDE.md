@@ -10,8 +10,9 @@
 - **Motor de transacciones:** Construcción explícita de `CreateRoot`, `Pay`, `Delegate` (1–4 hijos) y `Close` con MeshJS, inline datum V3, evaluación de ex-units, coin selection restringida y sponsor separado para fees/collateral.
 
 ## Reglas de seguridad y firmas
-- Owner firma exclusivamente vía witness parcial CIP-30 (o llaves fixture en DevNet); el backend nunca guarda su seed.
-- Agentes y sponsor firman localmente desde archivos fuera de Git (`AGENT_KEY_DIRECTORY`, `SPONSOR_KEY_FILE`).
+- **Modelo custodio (ADR-001):** Treasury (owner), Sponsor, agentes y Distributor firman con claves HD reales de `CustodialKeyring` (`custody.ts`), cuatro raíces separadas. Las claves privadas nunca salen de ese módulo.
+- ⚠️ Mejora pendiente crucial: hoy las raíces llegan desde SQLite (`key_roots`) en texto plano; deben pasar a KMS/HSM. `custody.ts` recibe las raíces inyectadas (`KeyRootSource`), no lee SQLite.
+- Los archivos mnemónicos (`data/private/preprod/*.mnemonic`) quedan solo para el smoke y la recuperación legacy.
 - Verificar body hash idéntico tras combinar testigos; no reconstruir otra tx automáticamente ante timeout ambiguo (`UNKNOWN` + reconciliación).
 - En flujo x402: devolver bytes firmados al gateway (`C05`) **sin enviar a la cadena a la vez**.
 

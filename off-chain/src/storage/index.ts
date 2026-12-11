@@ -16,6 +16,8 @@ export {
 export {
   SqliteMissionStore,
   type AgentRecord,
+  type CustodyWalletRecord,
+  type HouseWalletRecord,
   type CreateTopUpInput,
   type CredentialKind,
   type CredentialRecord,

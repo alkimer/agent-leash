@@ -239,11 +239,59 @@ export interface CredentialRecord {
   revokedAt?: string;
 }
 
+export interface HouseWalletRecord {
+  network: Network;
+  walletId: string;
+  role: string;
+  rootRef: string;
+  accountIndex: number;
+  addressKind: 'enterprise' | 'base';
+  derivationPath: string;
+  address: string;
+  keyHash: string;
+  description?: string;
+  createdAt: string;
+}
+
+export interface CustodyWalletRecord {
+  network: Network;
+  holder: 'agent-leash' | 'client';
+  orgId: string | null;
+  role: string;
+  walletRef: string;
+  rootRef: string;
+  accountIndex: number;
+  derivationPath: string;
+  addressKind: 'enterprise' | 'base';
+  address: string;
+  keyHash: string;
+  createdAt: string;
+}
+
+function rowToHouseWallet(r: Record<string, unknown>): HouseWalletRecord {
+  return {
+    network: r.network as Network,
+    walletId: r.wallet_id as string,
+    role: r.role as string,
+    rootRef: r.root_ref as string,
+    accountIndex: Number(r.account_index),
+    addressKind: r.address_kind as 'enterprise' | 'base',
+    derivationPath: r.derivation_path as string,
+    address: r.address as string,
+    keyHash: r.key_hash as string,
+    ...(r.description ? { description: r.description as string } : {}),
+    createdAt: r.created_at as string,
+  };
+}
+
 export interface AgentRecord {
   agentId: string;
   orgId?: string;
   keyHash: string;
   address: string;
+  /** HD root and account of a custodial agent key; absent for legacy simulated agents. */
+  rootRef?: string;
+  accountIndex?: number;
   createdAt: string;
 }
 
@@ -382,6 +430,8 @@ interface AgentRow {
   org_id: string | null;
   key_hash: string;
   address: string;
+  root_ref: string | null;
+  account_index: number | null;
   created_at: string;
 }
 
@@ -416,6 +466,8 @@ function rowToAgent(row: AgentRow): AgentRecord {
     ...(row.org_id !== null ? { orgId: row.org_id } : {}),
     keyHash: row.key_hash,
     address: row.address,
+    ...(row.root_ref !== null ? { rootRef: row.root_ref } : {}),
+    ...(row.account_index !== null ? { accountIndex: row.account_index } : {}),
     createdAt: row.created_at,
   };
 }
@@ -1146,6 +1198,13 @@ export class SqliteMissionStore implements MissionStorePort {
     return row ? rowToSponsorWallet(row) : null;
   }
 
+  getSponsorWalletSync(orgId: string, network: Network): SponsorWalletRecord | null {
+    const row = this.database
+      .prepare(`SELECT * FROM sponsor_wallets WHERE network = ? AND org_id = ?`)
+      .get(network, orgId) as SponsorWalletRow | undefined;
+    return row ? rowToSponsorWallet(row) : null;
+  }
+
   async ensureSponsorWallet(params: {
     orgId: string;
     network: Network;
@@ -1491,7 +1550,7 @@ export class SqliteMissionStore implements MissionStorePort {
 
   getAgent(agentId: string): AgentRecord | null {
     const row = this.database
-      .prepare(`SELECT agent_id, org_id, key_hash, address, created_at FROM agents WHERE agent_id = ?`)
+      .prepare(`SELECT agent_id, org_id, key_hash, address, root_ref, account_index, created_at FROM agents WHERE agent_id = ?`)
       .get(agentId) as AgentRow | undefined;
     return row ? rowToAgent(row) : null;
   }
@@ -1501,13 +1560,13 @@ export class SqliteMissionStore implements MissionStorePort {
       orgId
         ? this.database
             .prepare(
-              `SELECT agent_id, org_id, key_hash, address, created_at FROM agents
+              `SELECT agent_id, org_id, key_hash, address, root_ref, account_index, created_at FROM agents
                WHERE org_id = ? ORDER BY agent_id ASC`,
             )
             .all(orgId)
         : this.database
             .prepare(
-              `SELECT agent_id, org_id, key_hash, address, created_at FROM agents ORDER BY agent_id ASC`,
+              `SELECT agent_id, org_id, key_hash, address, root_ref, account_index, created_at FROM agents ORDER BY agent_id ASC`,
             )
             .all()
     ) as AgentRow[];
@@ -1532,6 +1591,155 @@ export class SqliteMissionStore implements MissionStorePort {
       .run(agentId, orgId ?? null, derived.keyHash, derived.address, now);
 
     return this.getAgent(agentId)!;
+  }
+
+  /**
+   * Create a custodial HD agent of an organization, allocating the next account index of
+   * `rootRef` atomically (indexes are never reused). Returns null if the agentId exists.
+   */
+  createHdAgent(params: {
+    agentId: string;
+    orgId: string;
+    rootRef: string;
+    deriveFn: (accountIndex: number) => { keyHash: string; address: string };
+  }): AgentRecord | null {
+    const txn = this.database.transaction((): AgentRecord | null => {
+      if (this.getAgent(params.agentId)) return null;
+      const nextRow = this.database
+        .prepare(
+          `SELECT COALESCE(MAX(account_index), 0) + 1 AS next_index FROM agents WHERE root_ref = ?`,
+        )
+        .get(params.rootRef) as { next_index: number };
+      const accountIndex = Math.max(1, nextRow.next_index);
+      const derived = params.deriveFn(accountIndex);
+      this.database
+        .prepare(
+          `INSERT INTO agents (agent_id, org_id, key_hash, address, root_ref, account_index, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          params.agentId,
+          params.orgId,
+          derived.keyHash,
+          derived.address,
+          params.rootRef,
+          accountIndex,
+          new Date().toISOString(),
+        );
+      return this.getAgent(params.agentId);
+    });
+    return txn.immediate();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Custodial key roots (ADR-001). CRUCIAL PENDING: plaintext in SQLite (see schema.ts).
+  // ---------------------------------------------------------------------------
+
+  /** Return the mnemonic of a root, creating it with `generate` the first time (atomic). */
+  ensureKeyRoot(network: Network, rootRef: string, generate: () => string): string {
+    const txn = this.database.transaction((): string => {
+      const row = this.database
+        .prepare(`SELECT mnemonic FROM key_roots WHERE network = ? AND root_ref = ?`)
+        .get(network, rootRef) as { mnemonic: string } | undefined;
+      if (row) return row.mnemonic;
+      const mnemonic = generate();
+      this.database
+        .prepare(
+          `INSERT INTO key_roots (network, root_ref, mnemonic, created_at) VALUES (?, ?, ?, ?)`,
+        )
+        .run(network, rootRef, mnemonic, new Date().toISOString());
+      return mnemonic;
+    });
+    return txn.immediate();
+  }
+
+  /** Store an existing seed (e.g. an imported wallet) as a root; refuses to overwrite a different one. */
+  importKeyRoot(network: Network, rootRef: string, mnemonic: string): void {
+    const normalized = mnemonic.trim().split(/\s+/).join(' ');
+    const existing = this.getKeyRoot(network, rootRef);
+    if (existing !== null) {
+      if (existing !== normalized) {
+        throw new Error(`Key root '${rootRef}' already exists with a different seed`);
+      }
+      return;
+    }
+    this.database
+      .prepare(`INSERT INTO key_roots (network, root_ref, mnemonic, created_at) VALUES (?, ?, ?, ?)`)
+      .run(network, rootRef, normalized, new Date().toISOString());
+  }
+
+  /** Register (idempotently) a real wallet that belongs to Agent-Leash itself. */
+  upsertHouseWallet(w: Omit<HouseWalletRecord, 'createdAt'>): HouseWalletRecord {
+    this.database
+      .prepare(
+        `INSERT INTO house_wallets (network, wallet_id, role, root_ref, account_index, address_kind,
+           derivation_path, address, key_hash, description, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(network, wallet_id) DO UPDATE SET
+           role = excluded.role, description = excluded.description`,
+      )
+      .run(
+        w.network,
+        w.walletId,
+        w.role,
+        w.rootRef,
+        w.accountIndex,
+        w.addressKind,
+        w.derivationPath,
+        w.address,
+        w.keyHash,
+        w.description ?? null,
+        new Date().toISOString(),
+      );
+    const row = this.getHouseWallet(w.network, w.walletId);
+    if (!row || row.address !== w.address) {
+      throw new Error(`House wallet '${w.walletId}' is already registered with another address`);
+    }
+    return row;
+  }
+
+  getHouseWallet(network: Network, walletId: string): HouseWalletRecord | null {
+    const r = this.database
+      .prepare(`SELECT * FROM house_wallets WHERE network = ? AND wallet_id = ?`)
+      .get(network, walletId) as Record<string, unknown> | undefined;
+    return r ? rowToHouseWallet(r) : null;
+  }
+
+  listHouseWallets(network: Network): HouseWalletRecord[] {
+    return (
+      this.database
+        .prepare(`SELECT * FROM house_wallets WHERE network = ? ORDER BY created_at`)
+        .all(network) as Record<string, unknown>[]
+    ).map(rowToHouseWallet);
+  }
+
+  /** Every real wallet (seed in key_roots) with its holder. Never returns seeds. */
+  listCustodyWallets(network: Network): CustodyWalletRecord[] {
+    return (
+      this.database
+        .prepare(`SELECT * FROM custody_wallets WHERE network = ? ORDER BY holder, org_id, role, created_at`)
+        .all(network) as Record<string, unknown>[]
+    ).map((r) => ({
+      network: r.network as Network,
+      holder: r.holder as 'agent-leash' | 'client',
+      orgId: (r.org_id as string | null) ?? null,
+      role: r.role as string,
+      walletRef: r.wallet_ref as string,
+      rootRef: r.root_ref as string,
+      accountIndex: Number(r.account_index),
+      derivationPath: r.derivation_path as string,
+      addressKind: r.address_kind as 'enterprise' | 'base',
+      address: r.address as string,
+      keyHash: r.key_hash as string,
+      createdAt: r.created_at as string,
+    }));
+  }
+
+  getKeyRoot(network: Network, rootRef: string): string | null {
+    const row = this.database
+      .prepare(`SELECT mnemonic FROM key_roots WHERE network = ? AND root_ref = ?`)
+      .get(network, rootRef) as { mnemonic: string } | undefined;
+    return row?.mnemonic ?? null;
   }
 
   // ---------------------------------------------------------------------------

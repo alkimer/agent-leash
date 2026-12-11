@@ -68,4 +68,8 @@ wait_http "http://127.0.0.1:$WEB_PORT" "Frontend" || status=1
 echo
 echo "Logs:   tail -f logs/api.log logs/frontend.log"
 echo "Parar:  ./dev.sh stop"
+TOKEN_FILE="$(ls data/private/*/admin-api-token 2>/dev/null | head -1)"
+if [ -n "$TOKEN_FILE" ]; then
+  echo "Token:  la API exige token en preprod. Copialo con: pbcopy < $TOKEN_FILE  (y pegalo en la web)"
+fi
 exit $status

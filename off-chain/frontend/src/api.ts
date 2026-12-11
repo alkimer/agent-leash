@@ -4,6 +4,8 @@ import type {
   CloseRequest,
   CreateAgentResponse,
   CreateOrgResponse,
+  CustodyWalletsView,
+  DistributorView,
   IssuedCredential,
   McpConfig,
   OrgDebugView,
@@ -40,12 +42,13 @@ export class ApiClientError extends Error {
   }
 }
 
-let inMemoryAuthToken = '';
-
-export function setAuthToken(token: string): void {
-  inMemoryAuthToken = token.trim();
+// MVP: the dashboard sends no token. The local Vite proxy adds the admin token server-side
+// (vite.config.ts), so nothing secret lives in the browser. Clear any token saved by older builds.
+try {
+  sessionStorage.removeItem('agent-leash.api-token');
+} catch {
+  // storage unavailable
 }
-
 function isResultEnvelope<T>(payload: unknown): payload is Result<T> {
   return (
     typeof payload === 'object' &&
@@ -63,9 +66,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (init?.body !== undefined) {
     headers['Content-Type'] = 'application/json';
-  }
-  if (inMemoryAuthToken.length > 0) {
-    headers['Authorization'] = `Bearer ${inMemoryAuthToken}`;
   }
 
   const res = await fetch(path, {
@@ -142,14 +142,18 @@ export const api = {
     return request<NetworkManifest>('/api/manifest');
   },
 
-  async getMissions(rootId?: MissionId): Promise<MissionView[]> {
-    const qs = rootId ? `?rootId=${encodeURIComponent(rootId)}` : '';
+  async getMissions(rootId?: MissionId, orgId?: string): Promise<MissionView[]> {
+    const params = new URLSearchParams();
+    if (rootId) params.set('rootId', rootId);
+    if (orgId) params.set('orgId', orgId);
+    const qs = params.size > 0 ? `?${params.toString()}` : '';
     const res = await request<MissionView[] | { missions: MissionView[] }>(`/api/missions${qs}`);
     return Array.isArray(res) ? res : res.missions;
   },
 
-  async createRootMission(payload: RootRequest): Promise<Operation> {
-    const res = await request<Operation | { operation: Operation }>('/api/missions/root', {
+  async createRootMission(orgId: string, payload: RootRequest): Promise<Operation> {
+    const qs = `?orgId=${encodeURIComponent(orgId)}`;
+    const res = await request<Operation | { operation: Operation }>(`/api/missions/root${qs}`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -189,13 +193,19 @@ export const api = {
     return 'operation' in res ? res.operation : res;
   },
 
-  getExposure(agentId?: string): Promise<ExposureResponse> {
-    const qs = agentId ? `?agentId=${encodeURIComponent(agentId)}` : '';
+  getExposure(agentId?: string, orgId?: string): Promise<ExposureResponse> {
+    const params = new URLSearchParams();
+    if (agentId) params.set('agentId', agentId);
+    if (orgId) params.set('orgId', orgId);
+    const qs = params.size > 0 ? `?${params.toString()}` : '';
     return request<ExposureResponse>(`/api/exposure${qs}`);
   },
 
-  getOperations(missionId?: MissionId): Promise<Operation[]> {
-    const qs = missionId ? `?missionId=${encodeURIComponent(missionId)}` : '';
+  getOperations(missionId?: MissionId, orgId?: string): Promise<Operation[]> {
+    const params = new URLSearchParams();
+    if (missionId) params.set('missionId', missionId);
+    if (orgId) params.set('orgId', orgId);
+    const qs = params.size > 0 ? `?${params.toString()}` : '';
     return request<Operation[]>(`/api/operations${qs}`);
   },
 
@@ -281,6 +291,16 @@ export const api = {
       `/api/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(agentId)}/credential`,
       { method: 'POST', body: JSON.stringify({}) },
     );
+  },
+
+  /** Distributor (Agent-Leash tADA stock); 404 in memory mode → caller treats as absent. */
+  getDistributor(): Promise<DistributorView> {
+    return request<DistributorView>('/api/admin/distributor');
+  },
+
+  /** Every real wallet (Agent-Leash's and clients') with on-chain balance. Preprod only. */
+  getCustodyWallets(): Promise<CustodyWalletsView> {
+    return request<CustodyWalletsView>('/api/admin/wallets');
   },
 
   getOrgDebug(orgId: string): Promise<OrgDebugView> {

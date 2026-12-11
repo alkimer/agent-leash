@@ -287,9 +287,32 @@ export type TopUpRecord = {
 export type TopUpRequest = {
   topupId: string;
   orgId: string;
-  treasuryLovelace: Lovelace;
-  sponsorLovelace: Lovelace;
+  /** Total to load; split Treasury/Sponsor by runtime config `topup_sponsor_share_bps` (default 90/10). */
+  totalLovelace?: Lovelace;
+  /** Explicit split (both required when `totalLovelace` is absent). */
+  treasuryLovelace?: Lovelace;
+  sponsorLovelace?: Lovelace;
 };
+
+/**
+ * Split a top-up between Treasury and Sponsor. With `totalLovelace`, the Sponsor gets
+ * `sponsorShareBps` / 10000 of it (rounded down) and the Treasury the rest.
+ */
+export function resolveTopUpSplit(
+  request: TopUpRequest,
+  sponsorShareBps: number,
+): { treasuryLovelace: Lovelace; sponsorLovelace: Lovelace } {
+  if (request.totalLovelace !== undefined) {
+    const total = BigInt(request.totalLovelace);
+    const bps = BigInt(Math.min(10_000, Math.max(0, Math.trunc(sponsorShareBps))));
+    const sponsor = (total * bps) / 10_000n;
+    return { treasuryLovelace: (total - sponsor).toString(), sponsorLovelace: sponsor.toString() };
+  }
+  return {
+    treasuryLovelace: request.treasuryLovelace ?? '0',
+    sponsorLovelace: request.sponsorLovelace ?? '0',
+  };
+}
 
 export type FeeCostType = 'NETWORK_FEE' | 'COLLATERAL_LOSS' | 'SOVEREIGN_FEE';
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiClientError, setAuthToken } from './api';
-import { DebugWalletsView, OwnersView } from './OwnersDebug';
+import { api, ApiClientError } from './api';
+import { DebugWalletsView, OwnersView, RealWalletsInventory } from './OwnersDebug';
 import type {
   ChildRequest,
   ClientWalletsView,
@@ -14,22 +14,19 @@ import type {
   NetworkManifest,
   Operation,
   OperationDetails,
+  DistributorView,
   OrgSummary,
-  OwnerMode,
   PublicationState,
   TopUpRecord,
 } from './types';
 import {
   buildMissionTree,
-  connectCip30Wallet,
-  detectCip30Wallets,
   formatExpiry,
   formatLovelaceAsAda,
   formatLovelaceExact,
   newOperationId,
   parseAmountToLovelace,
   truncateMiddle,
-  type Cip30ProviderInfo,
   type MissionTreeNode,
 } from './utils';
 
@@ -122,12 +119,9 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
 
-  // Owner mode & optional in-memory bearer token
-  const [ownerMode, setOwnerMode] = useState<OwnerMode>('demo');
-  const [cip30Wallets, setCip30Wallets] = useState<Cip30ProviderInfo[]>([]);
-  const [connectedWallet, setConnectedWallet] = useState<string | null>(null);
-  const [connectedAddressHex, setConnectedAddressHex] = useState<string | null>(null);
-  const [authTokenInput, setAuthTokenInput] = useState('');
+  // API access token (custodial model: the backend signs; the browser holds no keys)
+  const [needsToken, setNeedsToken] = useState(false);
+  const [distributor, setDistributor] = useState<DistributorView | null>(null);
 
   // Feedback banner
   const [banner, setBanner] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(
@@ -135,13 +129,13 @@ export function App() {
   );
 
   // Create Root Mission form state
-  const [rootOwnerAddress, setRootOwnerAddress] = useState('');
-  const [rootAgentId, setRootAgentId] = useState('A');
+  const [rootAgentId, setRootAgentId] = useState('');
   const [rootAmount, setRootAmount] = useState('100');
   const [rootMaxPayment, setRootMaxPayment] = useState('10');
   const [rootUnit, setRootUnit] = useState<AmountUnit>('ada');
+  // Default whitelist: Agent-Leash's smoke-recipient wallet (real preprod address, ours), handy for tests.
   const [rootRecipients, setRootRecipients] = useState(
-    'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0000f2, addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0000f3',
+    'addr_test1qpzqu289qjvq3m7czytcxs4f7n0f96ljzcrr3jj2y36jsa9f443rpz98plz2uhd98w0nh8qe62nhg9s83pun5ydzq06schlpw8',
   );
   const [rootExpiryHours, setRootExpiryHours] = useState('24');
   const [rootMayDelegate, setRootMayDelegate] = useState(true);
@@ -177,7 +171,8 @@ export function App() {
   const [delegateError, setDelegateError] = useState<string | null>(null);
 
   // Organization & Wallets / Top-Ups / Fees state
-  const [orgId, setOrgId] = useState<OrgId>('org-a');
+  const [orgId, setOrgId] = useState<OrgId>('');
+  const orgPickedRef = useRef(false);
   const [orgs, setOrgs] = useState<OrgSummary[]>([]);
   const [view, setView] = useState<View>('ops');
   const [wallets, setWallets] = useState<ClientWalletsView | null>(null);
@@ -189,14 +184,18 @@ export function App() {
 
   // Test Top-Up Modal state
   const [topupModalOpen, setTopupModalOpen] = useState(false);
-  const [topupTreasuryAda, setTopupTreasuryAda] = useState('50');
-  const [topupSponsorAda, setTopupSponsorAda] = useState('10');
+  const [topupTotalAda, setTopupTotalAda] = useState('100');
   const [topupSubmitting, setTopupSubmitting] = useState(false);
 
   // Close mission loading state
   const [closingId, setClosingId] = useState<MissionId | null>(null);
 
   const showError = useCallback((err: unknown, fallback: string) => {
+    if (err instanceof ApiClientError && err.status === 401) {
+      // Missing/invalid token: the access screen explains it; no red banner.
+      setNeedsToken(true);
+      return;
+    }
     if (err instanceof ApiClientError) {
       setBanner({ kind: 'error', text: `[${err.code}] ${err.message}` });
     } else if (err instanceof Error) {
@@ -214,9 +213,16 @@ export function App() {
     try {
       const list = await api.listOrgs();
       setOrgs(list);
-      setOrgId((current) =>
-        list.length > 0 && !list.some((o) => o.orgId === current) ? list[0]!.orgId : current,
-      );
+      setOrgId((current) => {
+        if (list.length === 0) return current;
+        const real = list.find((o) => o.realKeys && o.status === 'ACTIVE');
+        // First load (or a vanished org): prefer an owner with real keys (can operate on preprod).
+        if (!orgPickedRef.current || !list.some((o) => o.orgId === current)) {
+          orgPickedRef.current = true;
+          return real?.orgId ?? list[0]!.orgId;
+        }
+        return current;
+      });
     } catch {
       // Keep the last known list; health/banners already surface API problems.
     }
@@ -234,16 +240,23 @@ export function App() {
       setHealthError(err instanceof Error ? err.message : 'API unreachable');
     }
 
-    const [manifestRes, missionsRes, exposureRes, opsRes, walletsRes, feesRes, topupsRes] =
+    const [manifestRes, missionsRes, exposureRes, opsRes, walletsRes, feesRes, topupsRes, distRes] =
       await Promise.allSettled([
         api.getManifest(),
-        api.getMissions(),
-        api.getExposure(),
-        api.getOperations(),
+        api.getMissions(undefined, orgId),
+        api.getExposure(undefined, orgId),
+        api.getOperations(undefined, orgId),
         api.getOwnerWallets(orgId),
         api.getOwnerFees(orgId),
         api.getOwnerTopUps(orgId),
+        api.getDistributor(),
       ]);
+    setNeedsToken(
+      [missionsRes, walletsRes].some(
+        (r) => r.status === 'rejected' && r.reason instanceof ApiClientError && r.reason.status === 401,
+      ),
+    );
+    setDistributor(distRes.status === 'fulfilled' ? distRes.value : null);
 
     if (manifestRes.status === 'fulfilled') {
       setManifest(manifestRes.value);
@@ -276,7 +289,6 @@ export function App() {
   }, [orgId, refreshOrgs]);
 
   useEffect(() => {
-    setCip30Wallets(detectCip30Wallets());
     void refreshAll();
   }, [refreshAll]);
 
@@ -358,17 +370,6 @@ export function App() {
   const networkName = manifest?.network ?? health?.network ?? 'devnet';
   const apiOnline = Boolean(health?.ok) && !healthError;
 
-  const handleConnectWallet = async (key: string) => {
-    try {
-      const res = await connectCip30Wallet(key);
-      setConnectedWallet(key);
-      setConnectedAddressHex(res.addressHex);
-      setBanner({ kind: 'success', text: `Connected CIP-30 wallet: ${key}` });
-    } catch (err) {
-      showError(err, 'Failed to connect CIP-30 wallet');
-    }
-  };
-
   const handleCreateRoot = async (e: React.FormEvent) => {
     e.preventDefault();
     const amountLov = parseAmountToLovelace(rootAmount, rootUnit);
@@ -407,9 +408,9 @@ export function App() {
 
     setRootSubmitting(true);
     try {
-      const op = await api.createRootMission({
+      const op = await api.createRootMission(orgId, {
         operationId: newOperationId(),
-        ownerAddress: rootOwnerAddress.trim() || wallets?.treasury.address || undefined,
+        ownerAddress: wallets?.treasury.address || undefined,
         agentId: rootAgentId.trim(),
         amount: amountLov,
         policy: {
@@ -698,14 +699,9 @@ export function App() {
 
   const handleTopUpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const treasuryLov = parseNonNegativeAdaToLovelace(topupTreasuryAda);
-    const sponsorLov = parseNonNegativeAdaToLovelace(topupSponsorAda);
-    if (treasuryLov === null || sponsorLov === null) {
-      setBanner({ kind: 'error', text: 'Enter valid non-negative tADA amounts (up to 6 decimals).' });
-      return;
-    }
-    if (BigInt(treasuryLov) + BigInt(sponsorLov) <= 0n) {
-      setBanner({ kind: 'error', text: 'At least one of Treasury or Sponsor top-up must be > 0.' });
+    const totalLov = parseNonNegativeAdaToLovelace(topupTotalAda);
+    if (totalLov === null || BigInt(totalLov) <= 0n) {
+      setBanner({ kind: 'error', text: 'Ingresá un monto de tADA válido mayor a 0 (hasta 6 decimales).' });
       return;
     }
 
@@ -714,17 +710,16 @@ export function App() {
       const rec = await api.createTestTopUp({
         topupId: newOperationId(),
         orgId,
-        treasuryLovelace: treasuryLov,
-        sponsorLovelace: sponsorLov,
+        totalLovelace: totalLov,
       });
       setTopupModalOpen(false);
       setBanner({
         kind: 'success',
-        text: `Test top-up ${rec.status} · Treasury ${formatLovelaceAsAda(rec.treasuryLovelace)}, Sponsor ${formatLovelaceAsAda(rec.sponsorLovelace)}`,
+        text: `Recarga ${rec.status} · Treasury ${formatLovelaceAsAda(rec.treasuryLovelace)}, Sponsor ${formatLovelaceAsAda(rec.sponsorLovelace)}${rec.txHash ? ` · tx ${truncateMiddle(rec.txHash, 8, 6)}` : ''}`,
       });
       await refreshAll();
     } catch (err) {
-      showError(err, 'Test top-up failed');
+      showError(err, 'La recarga falló');
     } finally {
       setTopupSubmitting(false);
     }
@@ -986,15 +981,6 @@ export function App() {
             >
               {closingId === m.id ? 'Closing…' : 'Close'}
             </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-sovereign"
-              disabled={!canClose || closingId === m.id}
-              onClick={() => void handleCloseMission(m, 'sovereign')}
-              title="Sovereign Close: fee paid by Treasury, 0 Sponsor needed"
-            >
-              Close (Sovereign)
-            </button>
           </div>
         </div>
 
@@ -1034,7 +1020,7 @@ export function App() {
               onChange={(e) => setOrgId(e.target.value)}
               aria-label="Organization selector"
             >
-              {!orgs.some((o) => o.orgId === orgId) && <option value={orgId}>{orgId}</option>}
+              {orgId && !orgs.some((o) => o.orgId === orgId) && <option value={orgId}>{orgId}</option>}
               {orgs.map((o) => (
                 <option key={o.orgId} value={o.orgId}>
                   {o.name ? `${o.name} (${o.orgId})` : o.orgId}
@@ -1042,61 +1028,6 @@ export function App() {
               ))}
             </select>
           </label>
-
-          <div className="owner-toggle" role="group" aria-label="Owner signing mode">
-            <button
-              type="button"
-              className={`toggle-btn ${ownerMode === 'demo' ? 'toggle-btn--active' : ''}`}
-              onClick={() => setOwnerMode('demo')}
-            >
-              Local Demo Owner
-            </button>
-            <button
-              type="button"
-              className={`toggle-btn ${ownerMode === 'cip30' ? 'toggle-btn--active' : ''}`}
-              onClick={() => {
-                setOwnerMode('cip30');
-                setCip30Wallets(detectCip30Wallets());
-              }}
-            >
-              CIP-30 Browser Wallet
-            </button>
-          </div>
-
-          {ownerMode === 'cip30' && (
-            <div className="wallet-bar">
-              {connectedWallet ? (
-                <span className="wallet-connected" title={connectedAddressHex ?? undefined}>
-                  {connectedWallet} connected
-                </span>
-              ) : cip30Wallets.length > 0 ? (
-                cip30Wallets.map((w) => (
-                  <button
-                    key={w.key}
-                    type="button"
-                    className="btn btn-sm btn-secondary"
-                    onClick={() => void handleConnectWallet(w.key)}
-                  >
-                    Connect {w.name}
-                  </button>
-                ))
-              ) : (
-                <span className="muted-note">No CIP-30 wallet detected</span>
-              )}
-            </div>
-          )}
-
-          <input
-            type="password"
-            className="token-input"
-            placeholder="Bearer token (optional)"
-            value={authTokenInput}
-            onChange={(e) => {
-              setAuthTokenInput(e.target.value);
-              setAuthToken(e.target.value);
-            }}
-            aria-label="In-memory API bearer token"
-          />
 
           <label className="poll-toggle">
             <input
@@ -1146,7 +1077,17 @@ export function App() {
         ))}
       </nav>
 
-      {view === 'owners' && (
+      {needsToken && (
+        <section className="panel access-gate" aria-label="Acceso">
+          <h2>La API rechazó el pedido (sin token admin)</h2>
+          <p>
+            La web no pide token: el servidor local de la web lo agrega solo. Si ves esto, reiniciá todo con{' '}
+            <code>./dev.sh</code> desde la raíz del repo.
+          </p>
+        </section>
+      )}
+
+      {!needsToken && view === 'owners' && (
         <OwnersView
           onOpenDebug={(id) => {
             setOrgId(id);
@@ -1158,11 +1099,19 @@ export function App() {
         />
       )}
 
-      {view === 'debug' && (
+      {!needsToken && view === 'debug' && (
+        <RealWalletsInventory
+          selectedOrgId={orgId}
+          onSelectOrg={(id) => setOrgId(id)}
+          onError={showError}
+        />
+      )}
+
+      {!needsToken && view === 'debug' && orgId && (
         <DebugWalletsView orgId={orgId} onError={showError} onSuccess={showSuccess} />
       )}
 
-      {view === 'ops' && (
+      {!needsToken && view === 'ops' && (
       <>
       {/* Client Wallets (Live On-Chain UTxOs) */}
       <section className="wallets-section" aria-label="Client Wallets">
@@ -1181,17 +1130,66 @@ export function App() {
             className="btn btn-sm btn-primary"
             onClick={() => setTopupModalOpen(true)}
           >
-            Test Top-Up (Simulación Demo)
+            Recargar cliente
           </button>
         </div>
 
+        {(() => {
+          const confirmedTopups = topups.filter((t) => (t.state ?? t.status) === 'CONFIRMED');
+          const topupTotal = confirmedTopups.reduce(
+            (acc, t) =>
+              acc +
+              BigInt(t.amount ?? (BigInt(t.treasuryLovelace ?? '0') + BigInt(t.sponsorLovelace ?? '0')).toString()),
+            0n,
+          );
+          const byAgent = computedExposure.byAgent.filter((a) => BigInt(a.reserved) > 0n);
+          return (
+            <div className="client-summary" aria-label="Vista del cliente">
+              <div className="client-summary__item">
+                <span className="metric-label">ADA disponibles (Treasury)</span>
+                <span className="metric-value">
+                  {wallets?.treasury ? formatLovelaceAsAda(wallets.treasury.freeLovelace) : '—'}
+                </span>
+              </div>
+              <div className="client-summary__item">
+                <span className="metric-label">Asignado a agentes</span>
+                <span className="metric-value">{formatLovelaceAsAda(computedExposure.totalReserved)}</span>
+                {byAgent.length > 0 && (
+                  <ul className="client-summary__agents">
+                    {byAgent.map((a) => (
+                      <li key={a.agentId}>
+                        <span>{a.agentId}</span>
+                        <span>
+                          {formatLovelaceAsAda(a.reserved)} · {a.activeMissions} misión
+                          {a.activeMissions === 1 ? '' : 'es'}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <div className="client-summary__item">
+                <span className="metric-label">Comisiones de red pagadas</span>
+                <span className="metric-value">
+                  {formatLovelaceAsAda(wallets?.sponsor?.totalFeesPaid ?? '0')}
+                </span>
+              </div>
+              <div className="client-summary__item">
+                <span className="metric-label">Recargas confirmadas</span>
+                <span className="metric-value">{formatLovelaceAsAda(topupTotal.toString())}</span>
+                <span className="muted-note">{confirmedTopups.length} recarga(s)</span>
+              </div>
+            </div>
+          );
+        })()}
+
         <div className="wallets-grid">
-          {/* Treasury Wallet (External · CIP-30) */}
+          {/* Treasury Wallet (custodial HD account of the client) */}
           <div className="wallet-card">
             <div className="wallet-card__header">
               <div className="wallet-card__title">
                 <h3>Treasury Wallet</h3>
-                <span className="wallet-badge">External · CIP-30</span>
+                <span className="wallet-badge">Custodia · HD CIP-1852</span>
               </div>
               <span
                 className={`freshness-badge freshness-badge--${(wallets?.treasury.freshness ?? 'UNKNOWN').toLowerCase()}`}
@@ -1339,8 +1337,8 @@ export function App() {
                 {(BigInt(wallets.sponsor.freeLovelace || '0') < 5_000_000n ||
                   wallets.sponsor.utxoCount < 2) && (
                   <div className="wallet-alert">
-                    Low liquidity (&lt; 5 tADA free or &lt; 2 UTxOs) — run Test Top-Up to fund
-                    sponsored fees &amp; concurrent collateral.
+                    Poca liquidez en el Sponsor (&lt; 5 tADA libres o &lt; 2 UTxOs): no puede pagar
+                    fees + collateral. Usá «Recargar cliente».
                   </div>
                 )}
               </>
@@ -1469,17 +1467,6 @@ export function App() {
                 <span>Allow hierarchical delegation (`mayDelegate`)</span>
               </label>
 
-              {ownerMode === 'cip30' && (
-                <label className="field">
-                  <span>Owner Return Address (optional override)</span>
-                  <input
-                    type="text"
-                    value={rootOwnerAddress}
-                    onChange={(e) => setRootOwnerAddress(e.target.value)}
-                    placeholder="addr_test1... (defaults to server owner)"
-                  />
-                </label>
-              )}
 
               <button type="submit" className="btn btn-primary" disabled={rootSubmitting}>
                 {rootSubmitting ? 'Creating Root Mission…' : 'Create Root Mission'}
@@ -1825,15 +1812,13 @@ export function App() {
 
               {logTab === 'topups' &&
                 (topups.length === 0 ? (
-                  <div className="empty-state">No test top-ups recorded for {orgId} yet.</div>
+                  <div className="empty-state">Todavía no hay recargas para {orgId}.</div>
                 ) : (
                   <div className="table-wrap">
                     <table>
                       <thead>
                         <tr>
-                          <th>Treasury</th>
-                          <th>Sponsor</th>
-                          <th>Sim. Total (USD)</th>
+                          <th>Total</th>
                           <th>State</th>
                           <th>TxHash</th>
                           <th>Created</th>
@@ -1841,26 +1826,17 @@ export function App() {
                       </thead>
                       <tbody>
                         {topups.slice(0, 20).map((t) => {
-                          const baseUsd = (t.simulatedUsdCents / 100).toFixed(2);
-                          const markupUsd = (t.simulatedMarkupCents / 100).toFixed(2);
-                          const totalUsd = (
-                            (t.simulatedUsdCents + t.simulatedMarkupCents) /
-                            100
-                          ).toFixed(2);
                           return (
                             <tr key={t.topupId}>
-                              <td title={formatLovelaceExact(t.treasuryLovelace)}>
-                                {formatLovelaceAsAda(t.treasuryLovelace)}
-                              </td>
-                              <td title={formatLovelaceExact(t.sponsorLovelace)}>
-                                {formatLovelaceAsAda(t.sponsorLovelace)}
-                              </td>
-                              <td title={`Base $${baseUsd} + 20% Recargo $${markupUsd} (SIMULACIÓN)`}>
-                                ${totalUsd}
+                              <td>
+                                {formatLovelaceAsAda(
+                                  t.amount ??
+                                    (BigInt(t.treasuryLovelace ?? '0') + BigInt(t.sponsorLovelace ?? '0')).toString(),
+                                )}
                               </td>
                               <td>
-                                <span className={`op-state op-state--${t.status.toLowerCase()}`}>
-                                  {t.status}
+                                <span className={`op-state op-state--${(t.state ?? t.status ?? 'UNKNOWN').toLowerCase()}`}>
+                                  {t.state ?? t.status}
                                 </span>
                               </td>
                               <td>
@@ -2173,73 +2149,58 @@ export function App() {
         </div>
       )}
 
-      {/* Test Top-Up (Simulación Demo) Modal */}
+      {/* Top-up (Distributor → Treasury/Sponsor) Modal */}
       {topupModalOpen && (() => {
-        const tLov = parseNonNegativeAdaToLovelace(topupTreasuryAda) ?? '0';
-        const sLov = parseNonNegativeAdaToLovelace(topupSponsorAda) ?? '0';
-        const totalAda = Number(BigInt(tLov) + BigInt(sLov)) / 1_000_000;
-        const baseUsd = totalAda * 0.5;
-        const markupUsd = baseUsd * 0.2;
-        const totalUsd = baseUsd + markupUsd;
+        const totalLov = BigInt(parseNonNegativeAdaToLovelace(topupTotalAda) ?? '0');
+        const sponsorBps = BigInt(distributor?.sponsorShareBps ?? 1000);
+        const sLov = (totalLov * sponsorBps) / 10_000n;
+        const tLov = totalLov - sLov;
 
         return (
           <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Test Top-Up">
             <div className="modal-card">
               <div className="panel-header">
                 <div>
-                  <h2>Test Top-Up (Simulación Demo)</h2>
+                  <h2>Recargar cliente</h2>
                   <p className="subtitle">
-                    Org: <strong>{orgId}</strong> · Faucet/Distributor transfer on test network
+                    Org: <strong>{orgId}</strong> · transferencia real desde el Distributor (reparto configurable <code>topup_sponsor_share_bps</code>)
                   </p>
                 </div>
               </div>
 
               <form onSubmit={(e) => void handleTopUpSubmit(e)} className="form-grid">
-                <div className="field-row">
-                  <label className="field">
-                    <span>Treasury (tADA)</span>
-                    <input
-                      type="text"
-                      value={topupTreasuryAda}
-                      onChange={(e) => setTopupTreasuryAda(e.target.value)}
-                      placeholder="50"
-                      required
-                    />
-                  </label>
-
-                  <label className="field">
-                    <span>Sponsor (tADA)</span>
-                    <input
-                      type="text"
-                      value={topupSponsorAda}
-                      onChange={(e) => setTopupSponsorAda(e.target.value)}
-                      placeholder="10"
-                      required
-                    />
-                  </label>
-                </div>
+                <label className="field">
+                  <span>Monto total a recargar (tADA)</span>
+                  <input
+                    type="text"
+                    value={topupTotalAda}
+                    onChange={(e) => setTopupTotalAda(e.target.value)}
+                    placeholder="100"
+                    required
+                  />
+                </label>
 
                 <div className="topup-calc-box">
                   <div className="topup-calc-row">
-                    <span>Total tADA</span>
-                    <span>{totalAda.toLocaleString(undefined, { maximumFractionDigits: 6 })} tADA</span>
+                    <span>→ Treasury (ADA disponibles) · {(10_000 - Number(sponsorBps)) / 100}%</span>
+                    <span>{formatLovelaceAsAda(tLov.toString())}</span>
                   </div>
                   <div className="topup-calc-row">
-                    <span>Base USD @ $0.50/ADA</span>
-                    <span>${baseUsd.toFixed(2)}</span>
+                    <span>→ Sponsor (fees + collateral) · {Number(sponsorBps) / 100}%</span>
+                    <span>{formatLovelaceAsAda(sLov.toString())}</span>
                   </div>
                   <div className="topup-calc-row">
-                    <span>20% Recargo</span>
-                    <span>+${markupUsd.toFixed(2)}</span>
-                  </div>
-                  <div className="topup-calc-total">
-                    <span>Total USD — SIMULACIÓN</span>
-                    <span>${totalUsd.toFixed(2)} USD</span>
+                    <span>Origen: Distributor</span>
+                    <span>
+                      {distributor
+                        ? `${formatLovelaceAsAda(distributor.confirmedLovelace)} disponibles`
+                        : '—'}
+                    </span>
                   </div>
                 </div>
 
                 <div className="modal-footer">
-                  <span className="muted-note">Refreshes both wallet cards immediately on submit.</span>
+                  <span className="muted-note">Espera la confirmación on-chain (~20–60 s en preprod).</span>
                   <div className="modal-footer__right">
                     <button
                       type="button"
@@ -2249,7 +2210,7 @@ export function App() {
                       Cancel
                     </button>
                     <button type="submit" className="btn btn-primary" disabled={topupSubmitting}>
-                      {topupSubmitting ? 'Submitting…' : 'Submit Test Top-Up'}
+                      {topupSubmitting ? 'Confirmando on-chain…' : 'Recargar'}
                     </button>
                   </div>
                 </div>

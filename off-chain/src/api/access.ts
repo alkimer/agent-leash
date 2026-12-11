@@ -69,6 +69,7 @@ const AGENT_ALLOWED: ReadonlyArray<{ method: string; pattern: RegExp }> = [
 /** Routes reserved to Agent-Leash operators (admin), even for an owner token. */
 const OWNER_DENIED: ReadonlyArray<{ method: string; pattern: RegExp }> = [
   { method: 'POST', pattern: /^\/admin\// },
+  { method: 'GET', pattern: /^\/admin\// },
   { method: 'PATCH', pattern: /^\/config\/?$/ },
   { method: 'POST', pattern: /^\/orgs\/?$/ },
   { method: 'POST', pattern: /^\/orgs\/[^/]+\/archive\/?$/ },

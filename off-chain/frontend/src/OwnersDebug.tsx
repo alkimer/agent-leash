@@ -10,7 +10,14 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { api, ApiClientError } from './api';
-import type { IssuedCredential, McpConfig, OrgDebugView, OrgSummary } from './types';
+import type {
+  CustodyWallet,
+  CustodyWalletsView,
+  IssuedCredential,
+  McpConfig,
+  OrgDebugView,
+  OrgSummary,
+} from './types';
 import { formatLovelaceAsAda, truncateMiddle } from './utils';
 
 interface Notify {
@@ -232,7 +239,13 @@ export function OwnersView({
                       {o.status === 'ACTIVE' ? 'Activo' : 'Archivado'}
                     </span>
                   </td>
-                  <td>{o.custody === 'custodial' ? 'Custodiada' : o.custody === 'linked' ? 'Vinculada (demo)' : '—'}</td>
+                  <td>
+                    {o.realKeys
+                      ? 'Custodiada · claves reales'
+                      : o.custody === 'none'
+                        ? '—'
+                        : 'Simulada (no opera en preprod)'}
+                  </td>
                   <td className="mono-dim">{o.treasuryAddress ? truncateMiddle(o.treasuryAddress, 12, 6) : '—'}</td>
                   <td>{o.agentCount}</td>
                   <td>{o.activeMissionCount}</td>
@@ -400,7 +413,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
         <div className="panel-header">
           <div>
             <h2>
-              Debug · Wallets — {view.org.name ?? view.org.orgId}{' '}
+              Detalle del cliente — {view.org.name ?? view.org.orgId}{' '}
               <span className="count-pill">{view.org.orgId}</span>
             </h2>
             <p className="muted-note">
@@ -412,11 +425,17 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
             {loading ? 'Actualizando…' : 'Actualizar'}
           </button>
         </div>
-        {view.simulatedKeys && (
+        {view.simulatedKeys ? (
           <div className="wallet-alert">
-            Fase 1: las claves de estas wallets son <strong>simuladas</strong> (derivación determinística de prueba).
-            Las direcciones son válidas pero <strong>nadie puede firmar con ellas en la red real</strong>: no les
-            envíes tADA. Las claves reales llegan en la Fase 2 (ADR-001).
+            Las claves de este owner son <strong>simuladas</strong> (creado antes de las claves reales, o modo memoria).
+            Las direcciones son válidas pero <strong>nadie puede firmar con ellas</strong>: no les envíes tADA. En preprod
+            no puede operar; creá un owner nuevo.
+          </div>
+        ) : (
+          <div className="wallet-alert wallet-alert--info">
+            Claves <strong>reales</strong> (BIP-39 / CIP-1852), una raíz separada para Treasury, Sponsor, agentes y
+            Distributor. Mejora pendiente <strong>crucial</strong>: hoy las raíces se guardan en la base SQLite; deben
+            pasar a un KMS/HSM antes de manejar valor real.
           </div>
         )}
         {secret && <SecretBox secret={secret} onDismiss={() => setSecret(null)} />}
@@ -425,7 +444,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
       {/* Wallets */}
       <div className="panel">
         <div className="panel-header">
-          <h2>Wallets del owner</h2>
+          <h2>Wallets del cliente {view.org.orgId}</h2>
           <span className="muted-note">
             {view.missions.active} misiones activas · {formatLovelaceAsAda(view.missions.reservedLovelace)} reservados en el
             contrato
@@ -654,6 +673,161 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
           </table>
         </div>
       </div>
+    </div>
+  );
+}
+
+const ROLE_LABELS: Record<string, string> = {
+  distributor: 'Distributor · stock para recargas',
+  treasury: 'Treasury · ADA disponibles',
+  sponsor: 'Sponsor · fees + collateral',
+  agent: 'Agente · solo firma',
+  'smoke-owner': 'Smoke · owner de prueba',
+  'smoke-sponsor': 'Smoke · sponsor de prueba',
+  'smoke-agent': 'Smoke · agente de prueba',
+  'smoke-recipient': 'Smoke · destinatario de prueba',
+};
+
+function sumLovelace(ws: CustodyWallet[]): string {
+  return ws.reduce((acc, w) => acc + BigInt(w.confirmedLovelace ?? '0'), 0n).toString();
+}
+
+/**
+ * Inventory of every REAL wallet on the network (seed kept in the DB), grouped by holder:
+ * Agent-Leash first, then each client. Balances are read live from the chain.
+ */
+export function RealWalletsInventory({
+  onSelectOrg,
+  selectedOrgId,
+  onError,
+}: {
+  onSelectOrg: (orgId: string) => void;
+  selectedOrgId: string;
+  onError: Notify['onError'];
+}) {
+  const [data, setData] = useState<CustodyWalletsView | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const c = useCopy();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setData(await api.getCustodyWallets());
+      setUnavailable(false);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 404) setUnavailable(true);
+      else onError(err, 'No se pudo cargar el inventario de wallets reales');
+    } finally {
+      setLoading(false);
+    }
+  }, [onError]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (unavailable) {
+    return (
+      <div className="panel">
+        <h2>Wallets reales</h2>
+        <p className="muted-note">
+          Solo existen en preprod (<code>CHAIN_MODE=preprod</code>). En modo memoria todas las claves son simuladas.
+        </p>
+      </div>
+    );
+  }
+
+  const wallets = data?.wallets ?? [];
+  const groups = new Map<string, CustodyWallet[]>();
+  for (const w of wallets) {
+    const key = w.holder === 'agent-leash' ? '__agent-leash' : (w.orgId ?? '?');
+    groups.set(key, [...(groups.get(key) ?? []), w]);
+  }
+  const ordered = [...groups.entries()].sort(([a], [b]) =>
+    a === '__agent-leash' ? -1 : b === '__agent-leash' ? 1 : a.localeCompare(b),
+  );
+  const explorer = (addr: string) =>
+    `https://${data?.network === 'preprod' ? 'preprod.' : ''}cardanoscan.io/address/${addr}`;
+
+  return (
+    <div className="panel">
+      <div className="panel-header">
+        <div>
+          <h2>
+            Wallets reales en {data?.network ?? 'preprod'}{' '}
+            <span className="count-pill">{wallets.length}</span>
+          </h2>
+          <p className="muted-note">
+            Todas las billeteras con clave real guardada en la base (<code>key_roots</code>), por titular. Saldos leídos
+            de la cadena{data ? ` a las ${new Date(data.observedAt).toLocaleTimeString()}` : ''}. Total:{' '}
+            <strong>{formatLovelaceAsAda(sumLovelace(wallets))}</strong>.
+          </p>
+        </div>
+        <button type="button" className="btn btn-sm btn-secondary" onClick={() => void load()} disabled={loading}>
+          {loading ? 'Actualizando…' : 'Actualizar'}
+        </button>
+      </div>
+
+      {ordered.map(([key, ws]) => {
+        const isHouse = key === '__agent-leash';
+        return (
+          <div key={key} className={`inventory-group ${!isHouse && key === selectedOrgId ? 'inventory-group--selected' : ''}`}>
+            <div className="inventory-group__header">
+              <h3>
+                {isHouse ? 'Agent-Leash (nuestras)' : `Cliente ${key}`}{' '}
+                <span className="muted-note">{formatLovelaceAsAda(sumLovelace(ws))}</span>
+              </h3>
+              {!isHouse && (
+                <button type="button" className="btn btn-sm btn-secondary" onClick={() => onSelectOrg(key)}>
+                  Ver detalle del cliente
+                </button>
+              )}
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Rol</th>
+                    <th>Dirección</th>
+                    <th>Clave (raíz · ruta)</th>
+                    <th>Saldo</th>
+                    <th>UTxOs</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ws.map((w) => (
+                    <tr key={`${w.role}-${w.address}`}>
+                      <td>
+                        {ROLE_LABELS[w.role] ?? w.role}
+                        {w.role === 'agent' && <div className="muted-note">{w.walletRef}</div>}
+                      </td>
+                      <td>
+                        <a href={explorer(w.address)} target="_blank" rel="noreferrer" title={w.address}>
+                          <code>{truncateMiddle(w.address, 14, 8)}</code>
+                        </a>{' '}
+                        <CopyButton id={`inv-${w.address}`} text={w.address} {...c} />
+                      </td>
+                      <td>
+                        <code>
+                          {w.rootRef} · {w.derivationPath}
+                        </code>
+                      </td>
+                      <td>{w.confirmedLovelace === null ? '¿?' : formatLovelaceAsAda(w.confirmedLovelace)}</td>
+                      <td>{w.utxoCount ?? '¿?'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })}
+      {data && wallets.length === 0 && <p className="muted-note">Todavía no hay wallets reales.</p>}
+      <p className="muted-note">
+        ⚠️ Las semillas están en texto plano en SQLite (mejora pendiente crucial: KMS/HSM). Esta vista nunca las
+        muestra.
+      </p>
     </div>
   );
 }

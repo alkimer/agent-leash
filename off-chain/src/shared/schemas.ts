@@ -229,14 +229,23 @@ export const TopUpRequestSchema = z
   .object({
     topupId: z.string().trim().min(1).max(128),
     orgId: z.string().trim().min(1).max(128),
-    treasuryLovelace: LovelaceSchema,
-    sponsorLovelace: LovelaceSchema,
+    totalLovelace: LovelaceSchema.optional(),
+    treasuryLovelace: LovelaceSchema.optional(),
+    sponsorLovelace: LovelaceSchema.optional(),
   })
   .strict()
   .refine(
-    (val) => BigInt(val.treasuryLovelace) + BigInt(val.sponsorLovelace) > 0n,
+    (val) =>
+      val.totalLovelace !== undefined
+        ? val.treasuryLovelace === undefined &&
+          val.sponsorLovelace === undefined &&
+          BigInt(val.totalLovelace) > 0n
+        : val.treasuryLovelace !== undefined &&
+          val.sponsorLovelace !== undefined &&
+          BigInt(val.treasuryLovelace) + BigInt(val.sponsorLovelace) > 0n,
     {
-      message: 'At least one of treasuryLovelace or sponsorLovelace must be positive',
+      message:
+        'Give a positive totalLovelace (split by topup_sponsor_share_bps), or both treasuryLovelace and sponsorLovelace',
     },
   );
 

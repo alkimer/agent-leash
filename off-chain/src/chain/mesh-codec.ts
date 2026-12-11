@@ -6,6 +6,7 @@
 import {
   applyParamsToScript,
   deserializeAddress,
+  deserializeDatum,
   mConStr0,
   mConStr1,
   mConStr2,
@@ -13,6 +14,7 @@ import {
   mScriptAddress,
   resolveDataHash,
   resolveScriptHash,
+  serializeAddressObj,
   serializePlutusScript,
   SLOT_CONFIG_NETWORK,
   unixTimeToEnclosingSlot,
@@ -164,4 +166,46 @@ export function extractPaymentKeyHash(address: Address): KeyHash {
     throw new Error(`Address does not have a VerificationKey payment credential: ${address}`);
   }
   return parsed.pubKeyHash.toLowerCase();
+}
+
+type OnChainPlutusData =
+  | { bytes: string }
+  | { int: number | bigint }
+  | { list: OnChainPlutusData[] }
+  | { constructor: number | bigint; fields: OnChainPlutusData[] };
+
+const pdBytes = (d: OnChainPlutusData): string => (d as { bytes: string }).bytes;
+const pdInt = (d: OnChainPlutusData): bigint => BigInt((d as { int: number | bigint }).int);
+const pdConstr = (d: OnChainPlutusData) =>
+  d as { constructor: number | bigint; fields: OnChainPlutusData[] };
+const pdBool = (d: OnChainPlutusData): boolean => Number(pdConstr(d).constructor) === 1;
+const pdAddress = (d: OnChainPlutusData, networkId: 0 | 1): string =>
+  serializeAddressObj(d as unknown as Parameters<typeof serializeAddressObj>[0], networkId);
+
+/**
+ * Decode the on-chain inline `MissionDatum` CBOR (15 fields, see spec/mission.md),
+ * the inverse of `plutusMissionDatum`.
+ */
+export function decodeOnChainMissionDatum(cbor: string, networkId: 0 | 1 = 0): MissionDatum {
+  const f = pdConstr(deserializeDatum(cbor) as OnChainPlutusData).fields;
+  const parent = pdConstr(f[3]!);
+  return {
+    version: 1,
+    missionId: pdBytes(f[1]!),
+    rootId: pdBytes(f[2]!),
+    parentId: Number(parent.constructor) === 0 ? pdBytes(parent.fields[0]!) : null,
+    ownerPkh: pdBytes(f[4]!),
+    ownerReturnAddress: pdAddress(f[5]!, networkId),
+    sponsorAddress: pdAddress(f[6]!, networkId),
+    agentPkh: pdBytes(f[7]!),
+    policy: {
+      maxPayment: pdInt(f[9]!).toString() as Lovelace,
+      recipients: (f[10] as { list: OnChainPlutusData[] }).list.map((a) => pdAddress(a, networkId)),
+      expiryMs: Number(pdInt(f[11]!)),
+      mayDelegate: pdBool(f[12]!),
+      maxDepth: Number(pdInt(f[14]!)),
+    },
+    depth: Number(pdInt(f[13]!)),
+    asset: 'lovelace',
+  };
 }

@@ -194,6 +194,64 @@ CREATE TABLE IF NOT EXISTS api_credentials (
 );
 
 CREATE INDEX IF NOT EXISTS idx_api_credentials_org ON api_credentials(org_id, kind);
+
+-- 007_custodial_key_roots: BIP-39 mnemonics of the custodial HD roots (treasury, sponsor, agent,
+-- distributor), one per (network, root_ref). Every account is derived from its root with
+-- m/1852'/1815'/<account>'/0/0.
+-- CRUCIAL PENDING IMPROVEMENT (ADR-001 §3): the mnemonics are stored here in plaintext as an MVP
+-- decision. Before handling real value they must move to a KMS/HSM (or at least be encrypted at
+-- rest with a key outside the database), with offline encrypted backups.
+CREATE TABLE IF NOT EXISTS key_roots (
+  network TEXT NOT NULL,
+  root_ref TEXT NOT NULL,
+  mnemonic TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (network, root_ref)
+);
+
+-- 008_house_wallets: real wallets that belong to Agent-Leash itself (distributor, smoke/test
+-- wallets…). Their seed is a key_roots row (root_ref); client wallets live in treasury_wallets,
+-- sponsor_wallets and agents.
+CREATE TABLE IF NOT EXISTS house_wallets (
+  network TEXT NOT NULL,
+  wallet_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  root_ref TEXT NOT NULL,
+  account_index INTEGER NOT NULL DEFAULT 0,
+  address_kind TEXT NOT NULL CHECK (address_kind IN ('enterprise', 'base')),
+  derivation_path TEXT NOT NULL,
+  address TEXT NOT NULL,
+  key_hash TEXT NOT NULL,
+  description TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (network, wallet_id),
+  UNIQUE (network, address)
+);
+
+-- Every REAL wallet (its seed is in key_roots), with its holder: 'agent-leash' or a client org.
+DROP VIEW IF EXISTS custody_wallets;
+CREATE VIEW custody_wallets AS
+  SELECT h.network, 'agent-leash' AS holder, NULL AS org_id, h.role, h.wallet_id AS wallet_ref,
+         h.root_ref, h.account_index, h.derivation_path, h.address_kind, h.address, h.key_hash,
+         h.created_at
+    FROM house_wallets h
+    JOIN key_roots k ON k.network = h.network AND k.root_ref = h.root_ref
+  UNION ALL
+  SELECT t.network, 'client', t.org_id, 'treasury', t.org_id, t.root_ref, t.account_index,
+         t.derivation_path, 'enterprise', t.treasury_address, t.treasury_pkh, t.created_at
+    FROM treasury_wallets t
+    JOIN key_roots k ON k.network = t.network AND k.root_ref = t.root_ref
+  UNION ALL
+  SELECT s.network, 'client', s.org_id, 'sponsor', s.org_id, s.root_ref, s.account_index,
+         s.derivation_path, 'enterprise', s.sponsor_address, s.sponsor_pkh, s.created_at
+    FROM sponsor_wallets s
+    JOIN key_roots k ON k.network = s.network AND k.root_ref = s.root_ref
+  UNION ALL
+  SELECT k.network, 'client', a.org_id, 'agent', a.agent_id, a.root_ref, a.account_index,
+         'm/1852''/1815''/' || a.account_index || '''/0/0', 'enterprise', a.address, a.key_hash,
+         a.created_at
+    FROM agents a
+    JOIN key_roots k ON k.root_ref = a.root_ref;
 `;
 
 const INITIAL_MIGRATION_VERSION = '001_initial_schema';
@@ -202,6 +260,8 @@ const CONFIG_MIGRATION_VERSION = '003_runtime_config';
 const AGENTS_MIGRATION_VERSION = '004_agents';
 const OPERATION_METADATA_MIGRATION_VERSION = '005_operation_metadata';
 const OWNERS_CREDENTIALS_MIGRATION_VERSION = '006_owners_credentials';
+const KEY_ROOTS_MIGRATION_VERSION = '007_custodial_key_roots';
+const HOUSE_WALLETS_MIGRATION_VERSION = '008_house_wallets';
 
 function addMissingColumns(
   db: SqliteDatabase,
@@ -259,6 +319,13 @@ export const DEFAULT_RUNTIME_CONFIG: ReadonlyArray<{
     description: 'Illustrative base ADA price in USD cents for Test Top-Up simulation',
   },
   {
+    key: 'topup_sponsor_share_bps',
+    envVar: 'TOPUP_SPONSOR_SHARE_BPS',
+    defaultValue: '1000',
+    description:
+      'Share of each top-up routed to the Sponsor for network fees, in basis points (1000 = 10%); the rest goes to the Treasury',
+  },
+  {
     key: 'sponsor_max_fee_lovelace',
     envVar: 'SPONSOR_MAX_FEE_LOVELACE',
     defaultValue: '5000000',
@@ -302,6 +369,9 @@ export function applySchema(db: SqliteDatabase): void {
   ]);
   addMissingColumns(db, 'agents', [
     { name: 'org_id', ddl: 'org_id TEXT REFERENCES organizations(org_id)' },
+    // 007: HD derivation of custodial agent keys (null = legacy simulated agent)
+    { name: 'root_ref', ddl: 'root_ref TEXT' },
+    { name: 'account_index', ddl: 'account_index INTEGER' },
   ]);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_agents_org_id ON agents(org_id)`);
 
@@ -315,6 +385,8 @@ export function applySchema(db: SqliteDatabase): void {
   insertMigration.run(AGENTS_MIGRATION_VERSION, now);
   insertMigration.run(OPERATION_METADATA_MIGRATION_VERSION, now);
   insertMigration.run(OWNERS_CREDENTIALS_MIGRATION_VERSION, now);
+  insertMigration.run(KEY_ROOTS_MIGRATION_VERSION, now);
+  insertMigration.run(HOUSE_WALLETS_MIGRATION_VERSION, now);
 
   const insertConfig = db.prepare(
     `INSERT OR IGNORE INTO runtime_config (key, value, description, updated_at) VALUES (?, ?, ?, ?)`,
