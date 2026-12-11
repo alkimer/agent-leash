@@ -34,3 +34,7 @@ Thumbs.db
 
 # Local dev logs (dev.sh)
 logs/
+
+# Snapshots of the local DB + seeds (db-snapshot.sh): never commit
+agent-leash-snapshot-*.tar.gz
+*.bak-*
