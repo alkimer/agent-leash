@@ -120,7 +120,7 @@ export function OwnersView({
     try {
       setOrgs(await api.listOrgs(showArchived));
     } catch (err) {
-      onError(err, 'No se pudieron cargar los owners');
+      onError(err, 'No se pudieron cargar los clientes');
     }
   }, [showArchived, onError]);
 
@@ -134,17 +134,17 @@ export function OwnersView({
     try {
       const res = await api.createOrg(newOrgId.trim(), newName.trim());
       setSecret({
-        title: `API key del owner ${res.org.orgId}`,
+        title: `API key del cliente ${res.org.orgId}`,
         credential: res.ownerCredential,
         apiBaseUrl: res.apiBaseUrl,
       });
-      onSuccess(`Owner ${res.org.orgId} creado con su Treasury y su Sponsor.`);
+      onSuccess(`Cliente ${res.org.orgId} creado con su Treasury y su Sponsor.`);
       setNewOrgId('');
       setNewName('');
       await load();
       onOrgsChanged();
     } catch (err) {
-      onError(err, 'No se pudo crear el owner');
+      onError(err, 'No se pudo crear el cliente');
     } finally {
       setCreating(false);
     }
@@ -157,7 +157,7 @@ export function OwnersView({
       setConfirming(null);
       setBlocked(null);
       onSuccess(
-        `Owner ${orgId} archivado. Sus credenciales quedaron revocadas.${
+        `Cliente ${orgId} archivado. Sus credenciales quedaron revocadas.${
           res.warnings.length > 0 ? ` Atención: ${res.warnings.join('; ')}` : ''
         }`,
       );
@@ -167,7 +167,7 @@ export function OwnersView({
       if (err instanceof ApiClientError && err.code === 'ORG_ARCHIVE_BLOCKED') {
         setBlocked({ orgId, message: err.message, canForce: !/active mission/.test(err.message) });
       } else {
-        onError(err, 'No se pudo archivar el owner');
+        onError(err, 'No se pudo archivar el cliente');
       }
     } finally {
       setBusyOrg(null);
@@ -178,11 +178,11 @@ export function OwnersView({
     <div className="owners-view">
       <div className="panel">
         <div className="panel-header">
-          <h2>Nuevo owner</h2>
+          <h2>Nuevo cliente</h2>
         </div>
         <p className="muted-note">
           Crea la organización cliente, su <strong>Treasury</strong> y su <strong>Sponsor</strong>{' '}
-          (custodiadas por Agent-Leash, una sola vez) y emite la <strong>API key del owner</strong>.
+          (custodiadas por Agent-Leash, una sola vez) y emite la <strong>API key del cliente</strong>.
         </p>
         <form className="owners-form" onSubmit={(e) => void handleCreate(e)}>
           <label className="field">
@@ -200,7 +200,7 @@ export function OwnersView({
             <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="Fravega" required />
           </label>
           <button type="submit" className="btn btn-primary" disabled={creating}>
-            {creating ? 'Creando…' : 'Crear owner y wallets'}
+            {creating ? 'Creando…' : 'Crear cliente y wallets'}
           </button>
         </form>
         {secret && <SecretBox secret={secret} onDismiss={() => setSecret(null)} />}
@@ -208,7 +208,7 @@ export function OwnersView({
 
       <div className="panel">
         <div className="panel-header">
-          <h2>Owners</h2>
+          <h2>Clients</h2>
           <label className="poll-toggle">
             <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
             Mostrar archivados
@@ -338,7 +338,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
       setView(await api.getOrgDebug(orgId));
     } catch (err) {
       setView(null);
-      onError(err, 'No se pudo cargar el debug del owner');
+      onError(err, 'No se pudo cargar el debug del cliente');
     } finally {
       setLoading(false);
     }
@@ -375,8 +375,8 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
     setBusy(true);
     try {
       const cred = await api.rotateOwnerCredential(orgId);
-      setSecret({ title: `Nueva API key del owner ${orgId}`, credential: cred, apiBaseUrl: view?.handoff.apiBaseUrl });
-      onSuccess('API key del owner emitida. La anterior quedó revocada.');
+      setSecret({ title: `Nueva API key del cliente ${orgId}`, credential: cred, apiBaseUrl: view?.handoff.apiBaseUrl });
+      onSuccess('API key del cliente emitida. La anterior quedó revocada.');
       await load();
     } catch (err) {
       onError(err, 'No se pudo emitir la API key');
@@ -497,7 +497,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
               </div>
             </div>
           ))}
-          {view.wallets.length === 0 && <p className="muted-note">Este owner no tiene wallets.</p>}
+          {view.wallets.length === 0 && <p className="muted-note">Este cliente no tiene wallets.</p>}
         </div>
       </div>
 
@@ -575,7 +575,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
       {/* Handoff */}
       <div className="panel handoff">
         <div className="panel-header">
-          <h2>Qué entregar al owner</h2>
+          <h2>Qué entregar al cliente</h2>
         </div>
         <ol className="handoff-list">
           <li>
@@ -586,7 +586,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
             </div>
           </li>
           <li>
-            <strong>API key del owner</strong> — para el dashboard o la API del cliente (
+            <strong>API key del cliente</strong> — para el dashboard o la API del cliente (
             <code>{view.handoff.owner.usage}</code>). Sirve solo para su organización: crear agentes, asignar
             presupuestos (misiones), cerrarlas y ver saldos.
             <div className="debug-kv">
@@ -606,7 +606,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
             </div>
           </li>
           <li>
-            <strong>Por cada agente: su token + la configuración MCP</strong> — el owner se la da a cada agente. El
+            <strong>Por cada agente: su token + la configuración MCP</strong> — el cliente se la da a cada agente. El
             agente solo puede pagar o delegar dentro de los límites de <em>sus</em> misiones.
             {view.handoff.agents.length === 0 && <p className="muted-note">Todavía no hay agentes.</p>}
             {view.handoff.agents.map((a) => {
@@ -656,7 +656,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
             <tbody>
               {view.credentials.map((cr) => (
                 <tr key={cr.credentialId}>
-                  <td>{cr.kind === 'owner' ? 'API key owner' : 'Token agente'}</td>
+                  <td>{cr.kind === 'owner' ? 'API key cliente' : 'Token agente'}</td>
                   <td className="mono-dim">{cr.agentId ?? '—'}</td>
                   <td className="mono-dim">{cr.tokenPrefix}</td>
                   <td>{new Date(cr.createdAt).toLocaleString()}</td>

@@ -1505,3 +1505,57 @@ tr:last-child td {
 .inventory-group__header h3 {
   margin: 0;
 }
+
+/* Errors must be visible wherever the user is on the page */
+.banner {
+  position: sticky;
+  top: 8px;
+  z-index: 50;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+.form-error {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+/* Create Root Mission: allowed recipients, added one by one */
+.recipient-list {
+  list-style: none;
+  margin: 4px 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.recipient-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.5);
+}
+.recipient-list code {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.recipient-add {
+  display: flex;
+  gap: 8px;
+}
+.recipient-add input {
+  flex: 1;
+  min-width: 0;
+}
+.recipient-add .btn {
+  white-space: nowrap;
+}

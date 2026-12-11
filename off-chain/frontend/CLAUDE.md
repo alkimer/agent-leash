@@ -16,3 +16,5 @@
 
 ## Fronteras (trabajo en paralelo)
 - Comunicarse únicamente con `C04` vía HTTP (`/api/...`); no construir transacciones ni leer SQLite desde el frontend.
+
+- **Nombre en la UI:** la pestaña y los textos dicen **Clients / cliente** (antes "Owners"). En el código, la API y la base el concepto sigue siendo `org`/`owner` (decisión del 11/12/2026, solo renombre visible).

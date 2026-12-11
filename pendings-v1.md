@@ -64,6 +64,13 @@ Referencias: [ADR-001](docs/adr/ADR-001-modelo-custodio.md) · [spec/owners.md](
 18. **Token admin** autogenerado en `data/private/preprod/admin-api-token`. Sin rotación ni vencimiento.
 19. **Tokens de owner y agente** sin vencimiento. Solo existe rotación manual.
 
+## 🟣 Despliegue (VPS)
+
+- **Web pública abierta con acceso admin** (`agentleash.neurentia.tech`, decisión del 11/12/2026): cualquiera con la URL puede mover los tADA. Ver `docs/deploy-vps.md`.
+- **MCP remoto en conectores de claude.ai:** necesita OAuth; hoy solo funciona con clientes que envían el header (Claude Code, SDK).
+- **Hooks de certbot de `haproxy`** en el VPS fallan (haproxy no instalado), heredados del servidor; revisar con el proyecto `medios`.
+- **Dos instancias con las mismas semillas** (Mac y VPS): operar solo desde el VPS.
+
 ## 🔵 Datos e infraestructura
 
 20. **Datos simulados en la base de preprod** (ocultos, no borrados). Opcional: limpiarlos o archivarlos.

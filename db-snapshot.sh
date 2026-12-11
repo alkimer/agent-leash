@@ -29,7 +29,10 @@ case "$cmd" in
     if [ -d "$ROOT/$PRIVATE_REL" ]; then
       cp -R "$ROOT/$PRIVATE_REL" "$tmp/data/"
     fi
-    (cd "$tmp" && tar -czf "$out" off-chain data)
+    # Sin metadatos de macOS (xattrs), que en Linux generan avisos al importar.
+    tar_flags=()
+    if tar --version 2>/dev/null | grep -q bsdtar; then tar_flags=(--no-xattrs --no-mac-metadata); fi
+    (cd "$tmp" && COPYFILE_DISABLE=1 tar "${tar_flags[@]}" -czf "$out" off-chain data)
     chmod 600 "$out"
     echo "✓ Paquete: $out"
     echo "  Contiene la base (con las semillas) y $PRIVATE_REL. Pasalo solo por un canal seguro."

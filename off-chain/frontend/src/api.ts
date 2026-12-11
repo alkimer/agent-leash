@@ -303,6 +303,11 @@ export const api = {
     return request<CustodyWalletsView>('/api/admin/wallets');
   },
 
+  /** Agents that can receive budget (on preprod: real HD agents only), with their organization. */
+  listAgents(): Promise<Array<{ agentId: string; keyHash: string; address: string; orgId?: string | null }>> {
+    return request('/api/agents');
+  },
+
   getOrgDebug(orgId: string): Promise<OrgDebugView> {
     return request<OrgDebugView>(`/api/orgs/${encodeURIComponent(orgId)}/debug`);
   },

@@ -134,13 +134,36 @@ export function App() {
   const [rootMaxPayment, setRootMaxPayment] = useState('10');
   const [rootUnit, setRootUnit] = useState<AmountUnit>('ada');
   // Default whitelist: Agent-Leash's smoke-recipient wallet (real preprod address, ours), handy for tests.
-  const [rootRecipients, setRootRecipients] = useState(
+  const [rootRecipients, setRootRecipients] = useState<string[]>([
     'addr_test1qpzqu289qjvq3m7czytcxs4f7n0f96ljzcrr3jj2y36jsa9f443rpz98plz2uhd98w0nh8qe62nhg9s83pun5ydzq06schlpw8',
-  );
+  ]);
+  const [recipientDraft, setRecipientDraft] = useState('');
+  const [recipientDraftError, setRecipientDraftError] = useState<string | null>(null);
+
+  const addRootRecipient = () => {
+    const addr = recipientDraft.trim();
+    if (!addr) {
+      setRecipientDraftError('Pegá una dirección.');
+      return;
+    }
+    if (!/^addr(_test)?1[02-9ac-hj-np-z]{50,}$/.test(addr)) {
+      setRecipientDraftError('No parece una dirección Cardano válida (addr_test1… en preprod).');
+      return;
+    }
+    if (rootRecipients.includes(addr)) {
+      setRecipientDraftError('Esa wallet ya está en la lista.');
+      return;
+    }
+    setRootRecipients((list) => [...list, addr]);
+    setRecipientDraft('');
+    setRecipientDraftError(null);
+  };
   const [rootExpiryHours, setRootExpiryHours] = useState('24');
   const [rootMayDelegate, setRootMayDelegate] = useState(true);
   const [rootMaxDepth, setRootMaxDepth] = useState('3');
   const [rootSubmitting, setRootSubmitting] = useState(false);
+  const [rootError, setRootError] = useState<string | null>(null);
+  const [orgAgents, setOrgAgents] = useState<Array<{ agentId: string; orgId?: string | null }>>([]);
 
   // Direct Payment panel state
   const [payOperationId, setPayOperationId] = useState<string>(() => newOperationId());
@@ -240,7 +263,7 @@ export function App() {
       setHealthError(err instanceof Error ? err.message : 'API unreachable');
     }
 
-    const [manifestRes, missionsRes, exposureRes, opsRes, walletsRes, feesRes, topupsRes, distRes] =
+    const [manifestRes, missionsRes, exposureRes, opsRes, walletsRes, feesRes, topupsRes, distRes, agentsRes] =
       await Promise.allSettled([
         api.getManifest(),
         api.getMissions(undefined, orgId),
@@ -250,6 +273,7 @@ export function App() {
         api.getOwnerFees(orgId),
         api.getOwnerTopUps(orgId),
         api.getDistributor(),
+        api.listAgents(),
       ]);
     setNeedsToken(
       [missionsRes, walletsRes].some(
@@ -257,6 +281,13 @@ export function App() {
       ),
     );
     setDistributor(distRes.status === 'fulfilled' ? distRes.value : null);
+    if (agentsRes.status === 'fulfilled') {
+      const mine = agentsRes.value.filter((a) => !a.orgId || a.orgId === orgId);
+      setOrgAgents(mine);
+      setRootAgentId((current) =>
+        mine.some((a) => a.agentId === current) ? current : (mine[0]?.agentId ?? ''),
+      );
+    }
 
     if (manifestRes.status === 'fulfilled') {
       setManifest(manifestRes.value);
@@ -372,37 +403,46 @@ export function App() {
 
   const handleCreateRoot = async (e: React.FormEvent) => {
     e.preventDefault();
+    setRootError(null);
+    const failRoot = (text: string) => {
+      setRootError(text);
+      setBanner({ kind: 'error', text });
+    };
     const amountLov = parseAmountToLovelace(rootAmount, rootUnit);
     const maxPayLov = parseAmountToLovelace(rootMaxPayment, rootUnit);
     const expiryHoursNum = Number(rootExpiryHours);
     const maxDepthNum = rootMayDelegate ? Number(rootMaxDepth) : 0;
-    const recipientsList = rootRecipients
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const recipientsList = [...rootRecipients];
 
+    const treasuryFree = wallets?.treasury ? BigInt(wallets.treasury.freeLovelace || '0') : null;
+    if (amountLov && treasuryFree !== null && BigInt(amountLov) > treasuryFree) {
+      failRoot(
+        `La Treasury de ${orgId} tiene ${formatLovelaceAsAda(treasuryFree.toString())} disponibles y el presupuesto es ${formatLovelaceAsAda(amountLov)}. Bajá el presupuesto o recargá al cliente.`,
+      );
+      return;
+    }
     if (!rootAgentId.trim()) {
-      setBanner({ kind: 'error', text: 'Agent ID is required.' });
+      failRoot('Elegí el agente asignado.');
       return;
     }
     if (!amountLov || !maxPayLov) {
-      setBanner({ kind: 'error', text: 'Enter valid positive amounts for budget and maxPayment.' });
+      failRoot('Enter valid positive amounts for budget and maxPayment.');
       return;
     }
     if (BigInt(maxPayLov) > BigInt(amountLov)) {
-      setBanner({ kind: 'error', text: 'maxPayment cannot exceed total mission amount.' });
+      failRoot('maxPayment cannot exceed total mission amount.');
       return;
     }
     if (recipientsList.length === 0) {
-      setBanner({ kind: 'error', text: 'Provide at least one recipient address.' });
+      failRoot('Provide at least one recipient address.');
       return;
     }
     if (!Number.isFinite(expiryHoursNum) || expiryHoursNum <= 0) {
-      setBanner({ kind: 'error', text: 'Expiry hours must be greater than 0.' });
+      failRoot('Expiry hours must be greater than 0.');
       return;
     }
     if (!Number.isInteger(maxDepthNum) || maxDepthNum < 0 || maxDepthNum > 5) {
-      setBanner({ kind: 'error', text: 'Max depth must be an integer between 0 and 5.' });
+      failRoot('Max depth must be an integer between 0 and 5.');
       return;
     }
 
@@ -423,11 +463,12 @@ export function App() {
       });
       setBanner({
         kind: 'success',
-        text: `Root mission submitted (${op.paymentState})${op.txHash ? ` · tx ${truncateMiddle(op.txHash, 8, 6)}` : ''}`,
+        text: `Misión creada (${op.paymentState})${op.missionId ? ` · Mission ID ${op.missionId}` : ''}${op.txHash ? ` · tx ${truncateMiddle(op.txHash, 8, 6)}` : ''}`,
       });
       await refreshAll();
     } catch (err) {
-      showError(err, 'Failed to create root mission');
+      if (err instanceof ApiClientError) failRoot(`[${err.code}] ${err.message}`);
+      else showError(err, 'Failed to create root mission');
     } finally {
       setRootSubmitting(false);
     }
@@ -1062,7 +1103,7 @@ export function App() {
         {(
           [
             ['ops', 'Operación'],
-            ['owners', 'Owners'],
+            ['owners', 'Clients'],
             ['debug', 'Debug · Wallets'],
           ] as Array<[View, string]>
         ).map(([key, label]) => (
@@ -1387,14 +1428,23 @@ export function App() {
 
             <form className="form-grid" onSubmit={(e) => void handleCreateRoot(e)}>
               <label className="field">
-                <span>Agent ID</span>
-                <input
-                  type="text"
-                  value={rootAgentId}
-                  onChange={(e) => setRootAgentId(e.target.value)}
-                  placeholder="agent-alpha"
-                  required
-                />
+                <span>Agente asignado</span>
+                {orgAgents.length > 0 ? (
+                  <select value={rootAgentId} onChange={(e) => setRootAgentId(e.target.value)} required>
+                    {orgAgents.map((a) => (
+                      <option key={a.agentId} value={a.agentId}>
+                        {a.agentId}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="muted-note">
+                    {orgId} no tiene agentes. Creá uno en <strong>Debug · Wallets → Agentes</strong>.
+                  </span>
+                )}
+                <small className="muted-note">
+                  Quién podrá gastar este presupuesto. El ID de la misión lo genera la cadena al crearla.
+                </small>
               </label>
 
               <div className="field-row">
@@ -1421,16 +1471,49 @@ export function App() {
                 </label>
               </div>
 
-              <label className="field">
-                <span>Allowed Recipients (comma-separated addresses)</span>
-                <textarea
-                  rows={2}
-                  value={rootRecipients}
-                  onChange={(e) => setRootRecipients(e.target.value)}
-                  placeholder="addr_test1..., addr_test1..."
-                  required
-                />
-              </label>
+              <div className="field">
+                <span>Allowed Recipients ({rootRecipients.length})</span>
+                {rootRecipients.length === 0 ? (
+                  <p className="muted-note">Ninguna todavía: agregá al menos una wallet destino.</p>
+                ) : (
+                  <ul className="recipient-list">
+                    {rootRecipients.map((addr) => (
+                      <li key={addr}>
+                        <code title={addr}>{truncateMiddle(addr, 18, 10)}</code>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-secondary"
+                          onClick={() => setRootRecipients((list) => list.filter((a) => a !== addr))}
+                          aria-label={`Quitar ${addr}`}
+                        >
+                          Quitar
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div className="recipient-add">
+                  <input
+                    type="text"
+                    value={recipientDraft}
+                    onChange={(e) => {
+                      setRecipientDraft(e.target.value);
+                      setRecipientDraftError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        addRootRecipient();
+                      }
+                    }}
+                    placeholder="addr_test1…"
+                  />
+                  <button type="button" className="btn btn-secondary" onClick={addRootRecipient}>
+                    Add Allowed Recipient Wallet
+                  </button>
+                </div>
+                {recipientDraftError && <div className="form-error">{recipientDraftError}</div>}
+              </div>
 
               <div className="field-row">
                 <label className="field">
@@ -1469,8 +1552,13 @@ export function App() {
 
 
               <button type="submit" className="btn btn-primary" disabled={rootSubmitting}>
-                {rootSubmitting ? 'Creating Root Mission…' : 'Create Root Mission'}
+                {rootSubmitting ? 'Creando misión (confirmando on-chain)…' : 'Create Root Mission'}
               </button>
+              {rootError && (
+                <div className="form-error" role="alert">
+                  {rootError}
+                </div>
+              )}
             </form>
           </div>
 
