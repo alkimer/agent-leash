@@ -1,35 +1,44 @@
 /**
- * C06 — HTTP client for Agent-Leash REST API (used by MCP stdio server).
+ * C06 — HTTP client for Agent-Leash REST API (used by MCP stdio and Streamable HTTP servers).
  * Never stores private keys, never builds/signs CBOR, never writes to stdout.
  */
 
 import type {
+  Address,
   ApiError,
   ChildRequest,
+  ClientWalletsView,
   Lovelace,
   MissionId,
+  MissionStatus,
   MissionView,
   Operation,
   OperationDetails,
+  Policy,
   Result,
   RiskExposureSummary,
 } from '../shared/index.js';
 
 export interface McpApiClientConfig {
   apiUrl: string;
+  token?: string;
+  /** Legacy alias for `token`. */
   agentToken?: string;
   orgId?: string;
+  agentLabel?: string;
 }
 
 export class AgentLeashApiClient {
   private readonly baseUrl: string;
-  private readonly agentToken?: string;
+  private readonly token?: string;
   private readonly orgId?: string;
+  private readonly agentLabel?: string;
 
   constructor(config: McpApiClientConfig) {
     this.baseUrl = config.apiUrl.replace(/\/+$/, '');
-    this.agentToken = config.agentToken?.trim() || undefined;
+    this.token = (config.token ?? config.agentToken)?.trim() || undefined;
     this.orgId = config.orgId?.trim() || undefined;
+    this.agentLabel = config.agentLabel?.trim() || undefined;
   }
 
   private async request<T>(
@@ -42,11 +51,14 @@ export class AgentLeashApiClient {
     if (init?.body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
-    if (this.agentToken) {
-      headers['Authorization'] = `Bearer ${this.agentToken}`;
+    if (this.token) {
+      headers['Authorization'] = `Bearer ${this.token}`;
     }
     if (this.orgId) {
       headers['x-org-id'] = this.orgId;
+    }
+    if (this.agentLabel) {
+      headers['x-agent-label'] = this.agentLabel;
     }
 
     let res: Response;
@@ -113,10 +125,18 @@ export class AgentLeashApiClient {
     return { ok: true, data: parsed as T };
   }
 
+  async whoami(): Promise<Result<{ kind: string; orgId?: string; missionId?: string; rootId?: string }>> {
+    return this.request('/auth/whoami');
+  }
+
   async getMissions(
     rootId?: MissionId,
+    status?: MissionStatus,
   ): Promise<Result<{ missions: MissionView[]; tree: unknown[] }>> {
-    const qs = rootId ? `?rootId=${encodeURIComponent(rootId)}` : '';
+    const params = new URLSearchParams();
+    if (rootId) params.set('rootId', rootId);
+    if (status) params.set('status', status);
+    const qs = params.size > 0 ? `?${params.toString()}` : '';
     return this.request(`/missions${qs}`);
   }
 
@@ -129,12 +149,75 @@ export class AgentLeashApiClient {
     return this.request(`/exposure${qs}`);
   }
 
+  async getClientWallets(): Promise<Result<ClientWalletsView>> {
+    return this.request('/client/wallets');
+  }
+
+  async createRootMission(params: {
+    operationId: string;
+    name?: string;
+    amount: Lovelace;
+    policy: Policy;
+    ownerAddress?: Address;
+    details?: OperationDetails;
+  }): Promise<
+    Result<{
+      operation: Operation;
+      mission: MissionView | null;
+      missionToken?: string;
+      missionCredential?: unknown;
+      mcpConfig?: unknown;
+    }>
+  > {
+    return this.request('/missions/root', {
+      method: 'POST',
+      body: JSON.stringify({
+        operationId: params.operationId,
+        ...(params.ownerAddress ? { ownerAddress: params.ownerAddress } : {}),
+        ...(params.name ? { name: params.name } : {}),
+        amount: params.amount,
+        policy: params.policy,
+        ...(params.details ? { details: params.details } : {}),
+      }),
+    });
+  }
+
+  async closeMission(params: {
+    missionId: MissionId;
+    operationId: string;
+    details?: OperationDetails;
+  }): Promise<Result<Operation>> {
+    return this.request(`/missions/${encodeURIComponent(params.missionId)}/close`, {
+      method: 'POST',
+      body: JSON.stringify({
+        operationId: params.operationId,
+        ...(params.details ? { details: params.details } : {}),
+      }),
+    });
+  }
+
+  async revokeMissionToken(missionId: MissionId): Promise<Result<{ missionId: MissionId; revokedCount: number }>> {
+    return this.request(`/missions/${encodeURIComponent(missionId)}/token/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async rotateMissionToken(
+    missionId: MissionId,
+  ): Promise<Result<{ missionId: MissionId; missionToken: string; missionCredential: unknown; mcpConfig: unknown }>> {
+    return this.request(`/missions/${encodeURIComponent(missionId)}/token`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
   async delegateBudget(params: {
     missionId: MissionId;
     operationId: string;
     children: ChildRequest[];
     details?: OperationDetails;
-  }): Promise<Result<Operation>> {
+  }): Promise<Result<Operation & { childMissions?: unknown[] }>> {
     return this.request(
       `/missions/${encodeURIComponent(params.missionId)}/delegate`,
       {

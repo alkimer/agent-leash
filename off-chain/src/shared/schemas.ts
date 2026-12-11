@@ -149,12 +149,29 @@ export const OperationDetailsSchema = z
   })
   .strict()
   .superRefine((val, ctx) => {
-    if (val.publishOnChain === true && !val.publicDescription) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['publicDescription'],
-        message: 'publicDescription is required when publishOnChain is true',
-      });
+    if (val.publishOnChain === true) {
+      if (!val.publicDescription) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['publicDescription'],
+          message: 'publicDescription is required when publishOnChain is true',
+        });
+      }
+      const onChainBounds: Array<[keyof typeof val, number]> = [
+        ['reference', 54],
+        ['provider', 55],
+        ['invoiceId', 54],
+      ];
+      for (const [field, maxBytes] of onChainBounds) {
+        const raw = val[field];
+        if (typeof raw === 'string' && Buffer.byteLength(raw, 'utf8') > maxBytes) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [field],
+            message: `${field} must be ${maxBytes} UTF-8 bytes or fewer when publishOnChain is true`,
+          });
+        }
+      }
     }
   });
 
@@ -163,7 +180,8 @@ export const RootRequestSchema = z
   .object({
     operationId: OperationIdSchema,
     ownerAddress: AddressSchema,
-    agentId: z.string().trim().min(1).max(64),
+    name: utf8BoundedString('name', 80).optional(),
+    agentId: z.string().trim().min(1).max(64).optional(),
     amount: PositiveLovelaceSchema,
     policy: PolicySchema,
     details: OperationDetailsSchema.optional(),
@@ -173,7 +191,8 @@ export const RootRequestSchema = z
 /** Single child delegation specification schema. */
 export const ChildRequestSchema = z
   .object({
-    agentId: z.string().trim().min(1).max(64),
+    name: utf8BoundedString('name', 80).optional(),
+    agentId: z.string().trim().min(1).max(64).optional(),
     amount: PositiveLovelaceSchema,
     policy: ChildPolicySchema,
   })
@@ -249,8 +268,8 @@ export const TopUpRequestSchema = z
     },
   );
 
-/** Owner Treasury wallet link request schema. */
-export const LinkOwnerWalletSchema = z
+/** Client Treasury wallet link request schema. */
+export const LinkClientTreasurySchema = z
   .object({
     network: NetworkSchema,
     ownerPkh: KeyHashSchema,

@@ -302,6 +302,7 @@ describe('C04 Express REST API', () => {
       `operation:${rootOpId}`,
       'type:CREATE_ROOT',
       'description:Campaign root',
+      'category:Marketing',
     ]);
     const missionId = rootJson.data.mission.id;
     const orgId = rootJson.data.operation.orgId ?? 'default';
@@ -362,7 +363,7 @@ describe('C04 Express REST API', () => {
     expect(conflictJson.ok).toBe(false);
     expect(conflictJson.error.code).toBe('IDEMPOTENCY_CONFLICT');
 
-    // 4. Public CIP-20 PAY verifies 4-line metadata and excludes private fields
+    // 4. Public CIP-20 PAY verifies description + optional details on-chain
     const publicPayOpId = randomUUID();
     const pubRes = await fetch(`${baseUrl}/api/missions/${missionId}/pay`, {
       method: 'POST',
@@ -372,9 +373,11 @@ describe('C04 Express REST API', () => {
         recipient: recipient1,
         amount: '1500000',
         details: {
-          description: 'Secret internal project name',
-          invoiceId: 'INV-SECRET-99',
-          provider: 'InternalVendor',
+          description: 'Internal note never leaked',
+          category: 'Data',
+          reference: 'REF-01',
+          invoiceId: 'INV-PUBLIC-99',
+          provider: 'PublicVendor',
           publishOnChain: true,
           publicDescription: 'Satellite analysis',
         },
@@ -398,11 +401,13 @@ describe('C04 Express REST API', () => {
       `operation:${publicPayOpId}`,
       'type:PAY',
       'description:Satellite analysis',
+      'category:Data',
+      'reference:REF-01',
+      'provider:PublicVendor',
+      'invoiceId:INV-PUBLIC-99',
     ]);
     const joinedMsg = pubJson.data.publishedMetadata!['674'].msg.join(' ');
-    expect(joinedMsg).not.toContain('INV-SECRET-99');
-    expect(joinedMsg).not.toContain('InternalVendor');
-    expect(joinedMsg).not.toContain('Secret internal project name');
+    expect(joinedMsg).not.toContain('Internal note never leaked');
 
     // 5. PATCH /api/config accepts 'false'/'true' and blocks on-chain publication when disabled
     const cfgDisableRes = await fetch(`${baseUrl}/api/config`, {

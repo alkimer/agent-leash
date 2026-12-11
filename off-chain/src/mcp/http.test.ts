@@ -4,8 +4,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createMcpHttpApp } from './http.js';
 
-const GOOD = 'al_agt_' + 'a'.repeat(32);
-const REVOKED = 'al_agt_' + 'b'.repeat(32);
+const GOOD_MISSION = 'al_msn_' + 'a'.repeat(32);
+const GOOD_CLIENT = 'al_cli_' + 'c'.repeat(32);
+const REVOKED_MISSION = 'al_msn_' + 'b'.repeat(32);
 
 describe('C06 MCP over Streamable HTTP (remote connector)', () => {
   let url: string;
@@ -14,7 +15,7 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
   beforeAll(async () => {
     const app = createMcpHttpApp({
       apiUrl: 'http://127.0.0.1:9/unused',
-      validateToken: async (token) => token === GOOD,
+      validateToken: async (token) => token === GOOD_MISSION || token === GOOD_CLIENT,
     });
     await new Promise<void>((resolve) => {
       const server = app.listen(0, '127.0.0.1', () => {
@@ -40,26 +41,58 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     });
 
-  it('refuses requests without an agent token, with admin/owner tokens, or revoked ones', async () => {
+  it('refuses requests without a valid client/mission token, legacy tokens, admin tokens, or revoked ones', async () => {
     expect((await post()).status).toBe(401);
     expect((await post('al_adm_' + 'c'.repeat(48))).status).toBe(401);
     expect((await post('al_own_' + 'd'.repeat(32))).status).toBe(401);
-    expect((await post(REVOKED)).status).toBe(401);
+    expect((await post('al_agt_' + 'e'.repeat(32))).status).toBe(401);
+    expect((await post(REVOKED_MISSION)).status).toBe(401);
     expect((await fetch(`${url}/mcp`, { method: 'GET' })).status).toBe(405);
   });
 
-  it('serves the agent tools to a real MCP client with a valid agent token', async () => {
-    const client = new Client({ name: 'test-agent', version: '0.0.1' });
+  it('serves mission tools to a TOKEN_MISSION client and excludes client/admin tools', async () => {
+    const client = new Client({ name: 'test-mission-agent', version: '0.0.1' });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
-        requestInit: { headers: { Authorization: `Bearer ${GOOD}` } },
+        requestInit: { headers: { Authorization: `Bearer ${GOOD_MISSION}` } },
       }),
     );
     const tools = (await client.listTools()).tools.map((t) => t.name);
     expect(tools).toContain('get_missions');
+    expect(tools).toContain('get_mission');
     expect(tools).toContain('pay');
-    // Never exposed to agents
-    for (const forbidden of ['create_root', 'close', 'sign_arbitrary_tx']) {
+    expect(tools).toContain('delegate_budget');
+    expect(tools).toContain('get_operation');
+    // Never exposed to mission tokens
+    for (const forbidden of [
+      'create_mission',
+      'close_mission',
+      'revoke_mission_token',
+      'get_balance',
+      'sign_arbitrary_tx',
+    ]) {
+      expect(tools).not.toContain(forbidden);
+    }
+    await client.close();
+  });
+
+  it('serves client orchestrator tools to a TOKEN_CLIENTE client and excludes pay/delegate_budget', async () => {
+    const client = new Client({ name: 'test-client-orchestrator', version: '0.0.1' });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${GOOD_CLIENT}` } },
+      }),
+    );
+    const tools = (await client.listTools()).tools.map((t) => t.name);
+    expect(tools).toContain('create_mission');
+    expect(tools).toContain('list_missions');
+    expect(tools).toContain('get_mission');
+    expect(tools).toContain('close_mission');
+    expect(tools).toContain('revoke_mission_token');
+    expect(tools).toContain('rotate_mission_token');
+    expect(tools).toContain('get_balance');
+    // Never exposed to client tokens
+    for (const forbidden of ['pay', 'delegate_budget', 'sign_arbitrary_tx']) {
       expect(tools).not.toContain(forbidden);
     }
     await client.close();

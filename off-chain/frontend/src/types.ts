@@ -50,14 +50,16 @@ export type Cip20Metadata = {
 export type RootRequest = {
   operationId: string;
   ownerAddress?: Address;
-  agentId: string;
+  name?: string;
+  agentId?: string;
   amount: Lovelace;
   policy: Policy;
   details?: OperationDetails;
 };
 
 export type ChildRequest = {
-  agentId: string;
+  name?: string;
+  agentId?: string;
   amount: Lovelace;
   policy: ChildPolicy;
 };
@@ -89,6 +91,7 @@ export type MissionView = {
   id: MissionId;
   rootId: MissionId;
   parentId: MissionId | null;
+  name?: string;
   ownerPkh: KeyHash;
   ownerReturnAddress: Address;
   sponsorAddress: Address;
@@ -135,6 +138,7 @@ export type ApiError = {
 export type Operation = {
   operationId: string;
   orgId?: string;
+  agentLabel?: string;
   kind: OperationKind;
   missionId?: MissionId;
   childIds?: MissionId[];
@@ -199,11 +203,24 @@ export type AgentExposure = {
   activeMissions: number;
 };
 
+export type MissionExposure = {
+  missionId: MissionId;
+  rootId: MissionId;
+  name?: string;
+  depth: number;
+  reserved: Lovelace;
+  spendable: Lovelace;
+  maxPayment: Lovelace;
+  maxSinglePayment: Lovelace;
+  expiryMs: number;
+};
+
 export type ExposureResponse = {
   totalReserved: Lovelace;
   totalSpendable: Lovelace;
   activeMissions: number;
   byAgent: AgentExposure[];
+  byMission?: MissionExposure[];
   observedAt?: string;
 };
 
@@ -304,7 +321,7 @@ export type OwnerWalletRecord = {
 
 
 // ---------------------------------------------------------------------------
-// Organizations (owners), credentials & debug view — ADR-001 phase 1
+// Clients (organizations), credentials & debug view — ADR-001 / ADR-002
 // ---------------------------------------------------------------------------
 
 export type OrganizationStatus = 'ACTIVE' | 'ARCHIVED';
@@ -323,16 +340,18 @@ export interface OrgSummary {
   sponsorAddress: string | null;
   agentCount: number;
   activeMissionCount: number;
-  hasOwnerCredential: boolean;
+  hasClientCredential: boolean;
 }
 
 export interface CredentialRecord {
   credentialId: string;
   orgId: string;
-  kind: 'owner' | 'agent';
+  kind: 'client' | 'mission' | 'agent';
   agentId?: string;
+  missionId?: string;
   tokenPrefix: string;
   createdAt: string;
+  expiresAt?: string;
   revokedAt?: string;
 }
 
@@ -348,9 +367,44 @@ export interface McpConfig {
 
 export interface CreateOrgResponse {
   org: OrgSummary;
-  ownerCredential: IssuedCredential;
+  clientCredential: IssuedCredential;
+  mcpConfig?: McpConfig;
   apiBaseUrl: string;
   simulatedKeys: boolean;
+}
+
+export interface CreateRootResponse {
+  operation: Operation;
+  mission: MissionView | null;
+  missionToken?: string;
+  missionCredential?: IssuedCredential;
+  mcpConfig?: McpConfig;
+}
+
+export interface DelegateChildCredential {
+  missionId: MissionId;
+  name?: string;
+  missionToken: string;
+  missionCredential: IssuedCredential;
+  mcpConfig: McpConfig;
+}
+
+export type DelegateResponse = Operation & {
+  childMissions?: DelegateChildCredential[];
+};
+
+export interface MissionTokenDebugView {
+  missionId: MissionId;
+  rootId: MissionId;
+  parentId: MissionId | null;
+  name?: string;
+  depth: number;
+  status: MissionStatus;
+  reserved: Lovelace;
+  spendable: Lovelace;
+  expiryMs: number;
+  credential: CredentialRecord | null;
+  mcpConfig: McpConfig;
 }
 
 export interface OrgAgent {
@@ -399,11 +453,23 @@ export interface OrgDebugView {
   observedAt: string;
   wallets: DebugWallet[];
   agents: DebugAgent[];
+  missionTokens?: MissionTokenDebugView[];
   credentials: CredentialRecord[];
   missions: { active: number; total: number; reservedLovelace: string };
   handoff: {
     apiBaseUrl: string;
-    owner: { credential: CredentialRecord | null; usage: string };
+    client: {
+      credential: CredentialRecord | null;
+      usage: string;
+      mcpConfig?: McpConfig;
+    };
+    missions?: Array<{
+      missionId: MissionId;
+      name?: string;
+      status: MissionStatus;
+      credential: CredentialRecord | null;
+      mcpConfig: McpConfig;
+    }>;
     agents: Array<{ agentId: string; credential: CredentialRecord | null; mcpConfig: McpConfig }>;
     neverShared: string[];
   };

@@ -47,6 +47,7 @@ export interface OperationDetails {
 
 export type StoredOperation = Operation & {
   orgId?: string;
+  agentLabel?: string;
   details?: OperationDetails;
   publicationRequested?: boolean;
   publicationState?: PublicationState;
@@ -73,6 +74,7 @@ export interface OperationStatePatch {
   error?: ApiError;
   preparedTxCbor?: string;
   orgId?: string;
+  agentLabel?: string;
   details?: OperationDetails;
   publicationRequested?: boolean;
   publicationState?: PublicationState;
@@ -86,6 +88,7 @@ interface MissionRow {
   id: string;
   root_id: string;
   parent_id: string | null;
+  name: string | null;
   owner_pkh: string;
   owner_return_address: string;
   sponsor_address: string;
@@ -107,6 +110,7 @@ interface OperationRow {
   operation_id: string;
   actor_id: string;
   org_id: string | null;
+  agent_label: string | null;
   kind: string;
   request_hash: string | null;
   mission_id: string | null;
@@ -135,6 +139,7 @@ function rowToMission(row: MissionRow): MissionView {
     id: row.id,
     rootId: row.root_id,
     parentId: row.parent_id,
+    ...(row.name !== null ? { name: row.name } : {}),
     ownerPkh: row.owner_pkh,
     ownerReturnAddress: row.owner_return_address,
     sponsorAddress: row.sponsor_address,
@@ -160,6 +165,7 @@ function rowToOperation(row: OperationRow): StoredOperation {
   return {
     operationId: row.operation_id,
     ...(row.org_id !== null ? { orgId: row.org_id } : {}),
+    ...(row.agent_label !== null ? { agentLabel: row.agent_label } : {}),
     kind: row.kind as OperationKind,
     ...(row.mission_id !== null ? { missionId: row.mission_id } : {}),
     ...(row.child_ids_json !== null
@@ -226,7 +232,7 @@ export interface DerivedTreasuryWallet {
   derivationPath?: string;
 }
 
-export type CredentialKind = 'owner' | 'agent';
+export type CredentialKind = 'client' | 'mission' | 'agent';
 
 /** Public view of an API credential: never contains the token or its hash. */
 export interface CredentialRecord {
@@ -234,8 +240,10 @@ export interface CredentialRecord {
   orgId: string;
   kind: CredentialKind;
   agentId?: string;
+  missionId?: string;
   tokenPrefix: string;
   createdAt: string;
+  expiresAt?: string;
   revokedAt?: string;
 }
 
@@ -295,7 +303,7 @@ export interface AgentRecord {
   createdAt: string;
 }
 
-export interface OwnerWalletRecord {
+export interface ClientTreasuryRecord {
   orgId: string;
   network: Network;
   ownerPkh: KeyHash;
@@ -419,9 +427,11 @@ interface CredentialRow {
   org_id: string;
   kind: string;
   agent_id: string | null;
+  mission_id: string | null;
   token_hash: string;
   token_prefix: string;
   created_at: string;
+  expires_at: string | null;
   revoked_at: string | null;
 }
 
@@ -454,8 +464,10 @@ function rowToCredential(row: CredentialRow): CredentialRecord {
     orgId: row.org_id,
     kind: row.kind as CredentialKind,
     ...(row.agent_id !== null ? { agentId: row.agent_id } : {}),
+    ...(row.mission_id !== null ? { missionId: row.mission_id } : {}),
     tokenPrefix: row.token_prefix,
     createdAt: row.created_at,
+    ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
     ...(row.revoked_at !== null ? { revokedAt: row.revoked_at } : {}),
   };
 }
@@ -537,7 +549,7 @@ function rowToOrganization(row: OrganizationRow): OrganizationRecord {
   };
 }
 
-function rowToOwnerWallet(row: OwnerWalletRow): OwnerWalletRecord {
+function rowToClientTreasury(row: OwnerWalletRow): ClientTreasuryRecord {
   return {
     orgId: row.org_id,
     network: row.network as Network,
@@ -631,22 +643,23 @@ export class SqliteMissionStore implements MissionStorePort {
     this.database
       .prepare(
         `INSERT INTO missions (
-          id, root_id, parent_id, owner_pkh, owner_return_address, sponsor_address,
+          id, root_id, parent_id, name, owner_pkh, owner_return_address, sponsor_address,
           agent_pkh, agent_id, depth, policy_json, reserved, min_continuation, spendable,
           utxo_tx_hash, utxo_output_index, status, observed_at, as_of_block
         ) VALUES (
-          @id, @root_id, @parent_id, @owner_pkh, @owner_return_address, @sponsor_address,
+          @id, @root_id, @parent_id, @name, @owner_pkh, @owner_return_address, @sponsor_address,
           @agent_pkh, @agent_id, @depth, @policy_json, @reserved, @min_continuation, @spendable,
           @utxo_tx_hash, @utxo_output_index, @status, @observed_at, @as_of_block
         )
         ON CONFLICT(id) DO UPDATE SET
           root_id = excluded.root_id,
           parent_id = excluded.parent_id,
+          name = COALESCE(excluded.name, missions.name),
           owner_pkh = excluded.owner_pkh,
           owner_return_address = excluded.owner_return_address,
           sponsor_address = excluded.sponsor_address,
           agent_pkh = excluded.agent_pkh,
-          agent_id = excluded.agent_id,
+          agent_id = COALESCE(excluded.agent_id, missions.agent_id),
           depth = excluded.depth,
           policy_json = excluded.policy_json,
           reserved = excluded.reserved,
@@ -662,6 +675,7 @@ export class SqliteMissionStore implements MissionStorePort {
         id: mission.id,
         root_id: mission.rootId,
         parent_id: mission.parentId,
+        name: mission.name ?? null,
         owner_pkh: mission.ownerPkh,
         owner_return_address: mission.ownerReturnAddress,
         sponsor_address: mission.sponsorAddress,
@@ -791,14 +805,14 @@ export class SqliteMissionStore implements MissionStorePort {
     this.database
       .prepare(
         `INSERT INTO operations (
-          operation_id, actor_id, org_id, kind, request_hash, mission_id, child_ids_json,
+          operation_id, actor_id, org_id, agent_label, kind, request_hash, mission_id, child_ids_json,
           payment_state, service_state, tx_hash, fee, amount, rail,
           result_json, error_json, prepared_tx_cbor,
           details_json, publication_requested, publication_state,
           confirmed_fee_lovelace, metadata_verified_at, published_metadata_json,
           created_at, updated_at
         ) VALUES (
-          @operation_id, @actor_id, @org_id, @kind, @request_hash, @mission_id, @child_ids_json,
+          @operation_id, @actor_id, @org_id, @agent_label, @kind, @request_hash, @mission_id, @child_ids_json,
           @payment_state, @service_state, @tx_hash, @fee, @amount, @rail,
           @result_json, @error_json, @prepared_tx_cbor,
           @details_json, @publication_requested, @publication_state,
@@ -807,6 +821,7 @@ export class SqliteMissionStore implements MissionStorePort {
         )
         ON CONFLICT(operation_id) DO UPDATE SET
           org_id = COALESCE(excluded.org_id, operations.org_id),
+          agent_label = COALESCE(excluded.agent_label, operations.agent_label),
           kind = excluded.kind,
           request_hash = COALESCE(excluded.request_hash, operations.request_hash),
           mission_id = excluded.mission_id,
@@ -838,6 +853,7 @@ export class SqliteMissionStore implements MissionStorePort {
         operation_id: op.operationId,
         actor_id: actorId,
         org_id: op.orgId ?? null,
+        agent_label: op.agentLabel ?? null,
         kind: op.kind,
         request_hash: requestHash ?? null,
         mission_id: op.missionId ?? null,
@@ -903,14 +919,14 @@ export class SqliteMissionStore implements MissionStorePort {
         this.database
           .prepare(
             `INSERT INTO operations (
-              operation_id, actor_id, org_id, kind, request_hash, mission_id, child_ids_json,
+              operation_id, actor_id, org_id, agent_label, kind, request_hash, mission_id, child_ids_json,
               payment_state, service_state, tx_hash, fee, amount, rail,
               result_json, error_json, prepared_tx_cbor,
               details_json, publication_requested, publication_state,
               confirmed_fee_lovelace, metadata_verified_at, published_metadata_json,
               created_at, updated_at
             ) VALUES (
-              @operation_id, @actor_id, @org_id, @kind, @request_hash, @mission_id, @child_ids_json,
+              @operation_id, @actor_id, @org_id, @agent_label, @kind, @request_hash, @mission_id, @child_ids_json,
               @payment_state, @service_state, @tx_hash, @fee, @amount, @rail,
               @result_json, @error_json, @prepared_tx_cbor,
               @details_json, @publication_requested, @publication_state,
@@ -922,6 +938,7 @@ export class SqliteMissionStore implements MissionStorePort {
             operation_id: op.operationId,
             actor_id: actorId,
             org_id: op.orgId ?? null,
+            agent_label: op.agentLabel ?? null,
             kind: op.kind,
             request_hash: canonicalRequestHash,
             mission_id: op.missionId ?? null,
@@ -1005,6 +1022,7 @@ export class SqliteMissionStore implements MissionStorePort {
             error_json = COALESCE(@error_json, error_json),
             prepared_tx_cbor = COALESCE(@prepared_tx_cbor, prepared_tx_cbor),
             org_id = COALESCE(@org_id, org_id),
+            agent_label = COALESCE(@agent_label, agent_label),
             details_json = COALESCE(@details_json, details_json),
             publication_requested = COALESCE(@publication_requested, publication_requested),
             publication_state = COALESCE(@publication_state, publication_state),
@@ -1031,6 +1049,7 @@ export class SqliteMissionStore implements MissionStorePort {
             patch.error !== undefined ? JSON.stringify(patch.error) : null,
           prepared_tx_cbor: patch.preparedTxCbor ?? null,
           org_id: patch.orgId ?? null,
+          agent_label: patch.agentLabel ?? null,
           details_json:
             patch.details !== undefined ? JSON.stringify(patch.details) : null,
           publication_requested:
@@ -1125,13 +1144,13 @@ export class SqliteMissionStore implements MissionStorePort {
     return txn();
   }
 
-  async linkOwnerWallet(params: {
+  async linkClientTreasury(params: {
     orgId: string;
     network: Network;
     ownerPkh: KeyHash;
     returnAddress: Address;
-  }): Promise<OwnerWalletRecord> {
-    const txn = this.database.transaction((): OwnerWalletRecord => {
+  }): Promise<ClientTreasuryRecord> {
+    const txn = this.database.transaction((): ClientTreasuryRecord => {
       this.ensureOrganizationSync(params.orgId);
       const now = new Date().toISOString();
 
@@ -1158,21 +1177,21 @@ export class SqliteMissionStore implements MissionStorePort {
         .prepare(`SELECT * FROM owner_wallets WHERE network = ? AND org_id = ?`)
         .get(params.network, params.orgId) as OwnerWalletRow;
 
-      return rowToOwnerWallet(row);
+      return rowToClientTreasury(row);
     });
 
     return txn();
   }
 
-  async getOwnerWallet(
+  async getClientTreasury(
     orgId: string,
     network: Network,
-  ): Promise<OwnerWalletRecord | null> {
+  ): Promise<ClientTreasuryRecord | null> {
     const row = this.database
       .prepare(`SELECT * FROM owner_wallets WHERE network = ? AND org_id = ?`)
       .get(network, orgId) as OwnerWalletRow | undefined;
 
-    return row ? rowToOwnerWallet(row) : null;
+    return row ? rowToClientTreasury(row) : null;
   }
 
   async getNextAccountIndex(network: Network, rootRef: string): Promise<number> {
@@ -1743,7 +1762,7 @@ export class SqliteMissionStore implements MissionStorePort {
   }
 
   // ---------------------------------------------------------------------------
-  // Organizations (owners): lifecycle, custodial treasury, credentials (ADR-001)
+  // Organizations (clients): lifecycle, custodial treasury, credentials (ADR-001/002)
   // ---------------------------------------------------------------------------
 
   getOrganization(orgId: string): OrganizationRecord | null {
@@ -1866,14 +1885,30 @@ export class SqliteMissionStore implements MissionStorePort {
     return txn.immediate();
   }
 
-  listOwnerWallets(network: Network): OwnerWalletRecord[] {
+  listClientTreasuries(network: Network): ClientTreasuryRecord[] {
     const rows = this.database
       .prepare(`SELECT * FROM owner_wallets WHERE network = ?`)
       .all(network) as OwnerWalletRow[];
-    return rows.map(rowToOwnerWallet);
+    return rows.map(rowToClientTreasury);
   }
 
-  /** Strictly resolve which organization a mission belongs to from its owner/sponsor addresses. */
+  /** Return true when `missionId` equals `ancestorId` or descends from it via `parent_id`. */
+  isMissionDescendant(ancestorId: MissionId, missionId: MissionId): boolean {
+    if (ancestorId === missionId) return true;
+    const stmt = this.database.prepare(`SELECT parent_id FROM missions WHERE id = ?`);
+    let current: string | null = missionId;
+    const seen = new Set<string>();
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      const row = stmt.get(current) as { parent_id: string | null } | undefined;
+      if (!row || !row.parent_id) return false;
+      if (row.parent_id === ancestorId) return true;
+      current = row.parent_id;
+    }
+    return false;
+  }
+
+  /** Strictly resolve which organization a mission belongs to from its Treasury/Sponsor addresses. */
   findOrgIdForMission(
     network: Network,
     ownerReturnAddress: Address,
@@ -1895,38 +1930,47 @@ export class SqliteMissionStore implements MissionStorePort {
 
   /**
    * Store a new credential (hash only) and revoke the previous active one for the same
-   * (org, kind, agent): there is at most one active owner key per org and one token per agent.
+   * (org, kind, agent, mission): at most one active client key per org, one token per mission,
+   * and one token per legacy agent.
    */
   issueCredential(params: {
     credentialId: string;
     orgId: string;
     kind: CredentialKind;
     agentId?: string;
+    missionId?: string;
     tokenHash: string;
     tokenPrefix: string;
+    expiresAt?: string;
   }): CredentialRecord {
     const txn = this.database.transaction((): CredentialRecord => {
       const now = new Date().toISOString();
       this.database
         .prepare(
           `UPDATE api_credentials SET revoked_at = ?
-           WHERE org_id = ? AND kind = ? AND COALESCE(agent_id, '') = ? AND revoked_at IS NULL`,
+           WHERE org_id = ? AND kind = ?
+             AND COALESCE(agent_id, '') = ?
+             AND COALESCE(mission_id, '') = ?
+             AND revoked_at IS NULL`,
         )
-        .run(now, params.orgId, params.kind, params.agentId ?? '');
+        .run(now, params.orgId, params.kind, params.agentId ?? '', params.missionId ?? '');
       this.database
         .prepare(
           `INSERT INTO api_credentials (
-            credential_id, org_id, kind, agent_id, token_hash, token_prefix, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            credential_id, org_id, kind, agent_id, mission_id,
+            token_hash, token_prefix, created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           params.credentialId,
           params.orgId,
           params.kind,
           params.agentId ?? null,
+          params.missionId ?? null,
           params.tokenHash,
           params.tokenPrefix,
           now,
+          params.expiresAt ?? null,
         );
       const row = this.database
         .prepare(`SELECT * FROM api_credentials WHERE credential_id = ?`)
@@ -1934,6 +1978,32 @@ export class SqliteMissionStore implements MissionStorePort {
       return rowToCredential(row);
     });
     return txn.immediate();
+  }
+
+  /** Revoke all active mission credentials for a given mission (on manual revoke or Close). */
+  revokeMissionCredentials(orgId: string, missionId: string): number {
+    const now = new Date().toISOString();
+    const info = this.database
+      .prepare(
+        `UPDATE api_credentials SET revoked_at = ?
+         WHERE org_id = ? AND kind = 'mission' AND mission_id = ? AND revoked_at IS NULL`,
+      )
+      .run(now, orgId, missionId);
+    return info.changes;
+  }
+
+  /** Return the active (non-revoked, non-expired) mission credential metadata, if any. */
+  getActiveMissionCredential(missionId: string): CredentialRecord | null {
+    const row = this.database
+      .prepare(
+        `SELECT * FROM api_credentials
+         WHERE kind = 'mission' AND mission_id = ? AND revoked_at IS NULL
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(missionId) as CredentialRow | undefined;
+    if (!row) return null;
+    if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) return null;
+    return rowToCredential(row);
   }
 
   /** Look up an active (non-revoked) credential by token hash. */

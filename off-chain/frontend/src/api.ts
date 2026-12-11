@@ -4,22 +4,24 @@ import type {
   CloseRequest,
   CreateAgentResponse,
   CreateOrgResponse,
+  CreateRootResponse,
   CustodyWalletsView,
-  DistributorView,
-  IssuedCredential,
-  McpConfig,
-  OrgDebugView,
-  OrgSummary,
   DelegateRequest,
+  DelegateResponse,
+  DistributorView,
   ExposureResponse,
   FeeRecord,
   HealthResponse,
+  IssuedCredential,
   LinkOwnerWalletRequest,
+  McpConfig,
   MissionId,
   MissionView,
   Network,
   NetworkManifest,
   Operation,
+  OrgDebugView,
+  OrgSummary,
   OwnerWalletRecord,
   PayRequest,
   Result,
@@ -151,24 +153,46 @@ export const api = {
     return Array.isArray(res) ? res : res.missions;
   },
 
-  async createRootMission(orgId: string, payload: RootRequest): Promise<Operation> {
+  async createRootMission(orgId: string, payload: RootRequest): Promise<CreateRootResponse> {
     const qs = `?orgId=${encodeURIComponent(orgId)}`;
-    const res = await request<Operation | { operation: Operation }>(`/api/missions/root${qs}`, {
+    return request<CreateRootResponse>(`/api/missions/root${qs}`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
-    return 'operation' in res ? res.operation : res;
   },
 
-  async delegateMission(missionId: MissionId, payload: DelegateRequest): Promise<Operation> {
-    const res = await request<Operation | { operation: Operation }>(
+  async delegateMission(missionId: MissionId, payload: DelegateRequest): Promise<DelegateResponse> {
+    return request<DelegateResponse>(
       `/api/missions/${encodeURIComponent(missionId)}/delegate`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
       },
     );
-    return 'operation' in res ? res.operation : res;
+  },
+
+  rotateMissionToken(
+    missionId: MissionId,
+  ): Promise<{
+    missionId: MissionId;
+    name?: string;
+    missionToken: string;
+    missionCredential: IssuedCredential;
+    mcpConfig: McpConfig;
+  }> {
+    return request(`/api/missions/${encodeURIComponent(missionId)}/token`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  revokeMissionToken(
+    missionId: MissionId,
+  ): Promise<{ missionId: MissionId; revokedCount: number }> {
+    return request(`/api/missions/${encodeURIComponent(missionId)}/token/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   },
 
   async payFromMission(missionId: MissionId, payload: PayRequest): Promise<Operation> {
@@ -209,14 +233,14 @@ export const api = {
     return request<Operation[]>(`/api/operations${qs}`);
   },
 
-  getOwnerWallets(orgId: string): Promise<ClientWalletsView> {
+  getClientWallets(orgId: string): Promise<ClientWalletsView> {
     const qs = `?orgId=${encodeURIComponent(orgId)}`;
-    return request<ClientWalletsView>(`/api/owner/wallets${qs}`);
+    return request<ClientWalletsView>(`/api/client/wallets${qs}`);
   },
 
-  linkOwnerWallet(orgId: string, payload: LinkOwnerWalletRequest): Promise<OwnerWalletRecord> {
+  linkClientTreasury(orgId: string, payload: LinkOwnerWalletRequest): Promise<OwnerWalletRecord> {
     const qs = `?orgId=${encodeURIComponent(orgId)}`;
-    return request<OwnerWalletRecord>(`/api/owner/wallets/link${qs}`, {
+    return request<OwnerWalletRecord>(`/api/client/wallets/link${qs}`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -224,21 +248,21 @@ export const api = {
 
   ensureSponsor(orgId: string, network?: Network): Promise<ClientWalletsView['sponsor']> {
     const qs = `?orgId=${encodeURIComponent(orgId)}`;
-    return request<ClientWalletsView['sponsor']>(`/api/owner/sponsor/ensure${qs}`, {
+    return request<ClientWalletsView['sponsor']>(`/api/client/sponsor/ensure${qs}`, {
       method: 'POST',
       body: JSON.stringify(network ? { network } : {}),
     });
   },
 
-  async getOwnerFees(orgId: string): Promise<FeeRecord[]> {
+  async getClientFees(orgId: string): Promise<FeeRecord[]> {
     const qs = `?orgId=${encodeURIComponent(orgId)}`;
-    const res = await request<FeeRecord[] | { fees: FeeRecord[] }>(`/api/owner/fees${qs}`);
+    const res = await request<FeeRecord[] | { fees: FeeRecord[] }>(`/api/client/fees${qs}`);
     return Array.isArray(res) ? res : res.fees;
   },
 
-  async getOwnerTopUps(orgId: string): Promise<TopUpRecord[]> {
+  async getClientTopUps(orgId: string): Promise<TopUpRecord[]> {
     const qs = `?orgId=${encodeURIComponent(orgId)}`;
-    const res = await request<TopUpRecord[] | { topups: TopUpRecord[] }>(`/api/owner/topups${qs}`);
+    const res = await request<TopUpRecord[] | { topups: TopUpRecord[] }>(`/api/client/topups${qs}`);
     return Array.isArray(res) ? res : res.topups;
   },
 
@@ -269,11 +293,14 @@ export const api = {
     });
   },
 
-  rotateOwnerCredential(orgId: string): Promise<IssuedCredential> {
-    return request<IssuedCredential>(`/api/orgs/${encodeURIComponent(orgId)}/owner-credential`, {
-      method: 'POST',
-      body: JSON.stringify({}),
-    });
+  rotateClientCredential(orgId: string): Promise<IssuedCredential & { mcpConfig?: McpConfig }> {
+    return request<IssuedCredential & { mcpConfig?: McpConfig }>(
+      `/api/orgs/${encodeURIComponent(orgId)}/client-credential`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
   },
 
   createOrgAgent(orgId: string, agentId: string): Promise<CreateAgentResponse> {

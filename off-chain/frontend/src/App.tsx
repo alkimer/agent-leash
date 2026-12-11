@@ -8,6 +8,7 @@ import type {
   ExposureResponse,
   FeeRecord,
   HealthResponse,
+  McpConfig,
   MissionId,
   MissionView,
   Network,
@@ -83,7 +84,7 @@ function parseNonNegativeAdaToLovelace(raw: string): string | null {
 
 type ChildDraft = {
   key: string;
-  agentId: string;
+  name: string;
   amount: string;
   maxPayment: string;
   recipients: string;
@@ -91,15 +92,21 @@ type ChildDraft = {
   mayDelegate: boolean;
 };
 
+type IssuedMissionTokenEntry = {
+  missionId: string;
+  name?: string;
+  token: string;
+  mcpConfig?: McpConfig;
+};
+
 function makeChildDraft(parent: MissionView, index: number): ChildDraft {
   const remainingHours = Math.max(
     1,
     Math.floor((parent.policy.expiryMs - Date.now()) / 3_600_000),
   );
-  const childIds = ['B', 'C', 'D', 'E'];
   return {
     key: `child-${Date.now()}-${index}-${Math.random().toString(16).slice(2, 6)}`,
-    agentId: childIds[index] ?? 'B',
+    name: `Sub-misión #${index + 1}`,
     amount: '30',
     maxPayment: '10',
     recipients: parent.policy.recipients.join(', '),
@@ -129,7 +136,7 @@ export function App() {
   );
 
   // Create Root Mission form state
-  const [rootAgentId, setRootAgentId] = useState('');
+  const [rootName, setRootName] = useState('');
   const [rootAmount, setRootAmount] = useState('100');
   const [rootMaxPayment, setRootMaxPayment] = useState('10');
   const [rootUnit, setRootUnit] = useState<AmountUnit>('ada');
@@ -163,7 +170,12 @@ export function App() {
   const [rootMaxDepth, setRootMaxDepth] = useState('3');
   const [rootSubmitting, setRootSubmitting] = useState(false);
   const [rootError, setRootError] = useState<string | null>(null);
-  const [orgAgents, setOrgAgents] = useState<Array<{ agentId: string; orgId?: string | null }>>([]);
+  const [issuedTokensModal, setIssuedTokensModal] = useState<{
+    title: string;
+    tokens: IssuedMissionTokenEntry[];
+  } | null>(null);
+  const [copiedTokenKey, setCopiedTokenKey] = useState<string | null>(null);
+  const [tokenBusyId, setTokenBusyId] = useState<MissionId | null>(null);
 
   // Direct Payment panel state
   const [payOperationId, setPayOperationId] = useState<string>(() => newOperationId());
@@ -178,7 +190,6 @@ export function App() {
   const [payInvoiceId, setPayInvoiceId] = useState('');
   const [payOptionalExpanded, setPayOptionalExpanded] = useState(false);
   const [payPublishOnChain, setPayPublishOnChain] = useState(false);
-  const [payPublicDescription, setPayPublicDescription] = useState('');
   const [payValidationError, setPayValidationError] = useState<string | null>(null);
   const [paySubmitting, setPaySubmitting] = useState(false);
   const [payModalTarget, setPayModalTarget] = useState<MissionView | null>(null);
@@ -263,17 +274,16 @@ export function App() {
       setHealthError(err instanceof Error ? err.message : 'API unreachable');
     }
 
-    const [manifestRes, missionsRes, exposureRes, opsRes, walletsRes, feesRes, topupsRes, distRes, agentsRes] =
+    const [manifestRes, missionsRes, exposureRes, opsRes, walletsRes, feesRes, topupsRes, distRes] =
       await Promise.allSettled([
         api.getManifest(),
         api.getMissions(undefined, orgId),
         api.getExposure(undefined, orgId),
         api.getOperations(undefined, orgId),
-        api.getOwnerWallets(orgId),
-        api.getOwnerFees(orgId),
-        api.getOwnerTopUps(orgId),
+        api.getClientWallets(orgId),
+        api.getClientFees(orgId),
+        api.getClientTopUps(orgId),
         api.getDistributor(),
-        api.listAgents(),
       ]);
     setNeedsToken(
       [missionsRes, walletsRes].some(
@@ -281,13 +291,6 @@ export function App() {
       ),
     );
     setDistributor(distRes.status === 'fulfilled' ? distRes.value : null);
-    if (agentsRes.status === 'fulfilled') {
-      const mine = agentsRes.value.filter((a) => !a.orgId || a.orgId === orgId);
-      setOrgAgents(mine);
-      setRootAgentId((current) =>
-        mine.some((a) => a.agentId === current) ? current : (mine[0]?.agentId ?? ''),
-      );
-    }
 
     if (manifestRes.status === 'fulfilled') {
       setManifest(manifestRes.value);
@@ -395,11 +398,36 @@ export function App() {
         spendable: a.spendable.toString(),
         activeMissions: a.activeMissions,
       })),
+      byMission: activeMissions.map((m) => {
+        const cap = BigInt(m.policy.maxPayment || '0');
+        const sp = BigInt(m.spendable || '0');
+        return {
+          missionId: m.id,
+          rootId: m.rootId,
+          ...(m.name ? { name: m.name } : {}),
+          depth: m.depth,
+          reserved: m.reserved,
+          spendable: m.spendable,
+          maxPayment: m.policy.maxPayment,
+          maxSinglePayment: (cap < sp ? cap : sp).toString(),
+          expiryMs: m.policy.expiryMs,
+        };
+      }),
     };
   }, [exposure, activeMissions]);
 
   const networkName = manifest?.network ?? health?.network ?? 'devnet';
   const apiOnline = Boolean(health?.ok) && !healthError;
+
+  const copyTokenText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedTokenKey(key);
+      window.setTimeout(() => setCopiedTokenKey((prev) => (prev === key ? null : prev)), 1500);
+    } catch {
+      // clipboard unavailable
+    }
+  };
 
   const handleCreateRoot = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -408,6 +436,7 @@ export function App() {
       setRootError(text);
       setBanner({ kind: 'error', text });
     };
+    const trimmedName = rootName.trim();
     const amountLov = parseAmountToLovelace(rootAmount, rootUnit);
     const maxPayLov = parseAmountToLovelace(rootMaxPayment, rootUnit);
     const expiryHoursNum = Number(rootExpiryHours);
@@ -421,8 +450,8 @@ export function App() {
       );
       return;
     }
-    if (!rootAgentId.trim()) {
-      failRoot('Elegí el agente asignado.');
+    if (!trimmedName) {
+      failRoot('Ingresá un nombre para la misión.');
       return;
     }
     if (!amountLov || !maxPayLov) {
@@ -448,10 +477,10 @@ export function App() {
 
     setRootSubmitting(true);
     try {
-      const op = await api.createRootMission(orgId, {
+      const res = await api.createRootMission(orgId, {
         operationId: newOperationId(),
         ownerAddress: wallets?.treasury.address || undefined,
-        agentId: rootAgentId.trim(),
+        name: trimmedName,
         amount: amountLov,
         policy: {
           maxPayment: maxPayLov,
@@ -461,10 +490,25 @@ export function App() {
           maxDepth: maxDepthNum,
         },
       });
+      const op = res.operation;
       setBanner({
         kind: 'success',
-        text: `Misión creada (${op.paymentState})${op.missionId ? ` · Mission ID ${op.missionId}` : ''}${op.txHash ? ` · tx ${truncateMiddle(op.txHash, 8, 6)}` : ''}`,
+        text: `Misión "${trimmedName}" creada (${op.paymentState})${op.missionId ? ` · Mission ID ${op.missionId}` : ''}${op.txHash ? ` · tx ${truncateMiddle(op.txHash, 8, 6)}` : ''}`,
       });
+      if (res.missionToken && res.mission) {
+        setIssuedTokensModal({
+          title: 'TOKEN_MISSION generado para la nueva misión',
+          tokens: [
+            {
+              missionId: res.mission.id,
+              name: res.mission.name ?? trimmedName,
+              token: res.missionToken,
+              mcpConfig: res.mcpConfig,
+            },
+          ],
+        });
+      }
+      setRootName('');
       await refreshAll();
     } catch (err) {
       if (err instanceof ApiClientError) failRoot(`[${err.code}] ${err.message}`);
@@ -519,7 +563,15 @@ export function App() {
       failPayValidation('Payment description is required.');
       return;
     }
-    if (utf8ByteLength(descTrimmed) > 240) {
+    const descBytes = utf8ByteLength(descTrimmed);
+    if (payPublishOnChain) {
+      if (descBytes > 52) {
+        failPayValidation(
+          `On-chain description exceeds 52 UTF-8 bytes (${descBytes} / 52 bytes). Shorten the text before sending.`,
+        );
+        return;
+      }
+    } else if (descBytes > 240) {
       failPayValidation('Description must be 240 UTF-8 bytes or fewer.');
       return;
     }
@@ -533,32 +585,20 @@ export function App() {
       failPayValidation('Category must be 48 UTF-8 bytes or fewer.');
       return;
     }
-    if (refTrimmed && utf8ByteLength(refTrimmed) > 64) {
-      failPayValidation('Reference must be 64 UTF-8 bytes or fewer.');
+    const refLimit = payPublishOnChain ? 54 : 64;
+    if (refTrimmed && utf8ByteLength(refTrimmed) > refLimit) {
+      failPayValidation(`Reference must be ${refLimit} UTF-8 bytes or fewer.`);
       return;
     }
-    if (provTrimmed && utf8ByteLength(provTrimmed) > 80) {
-      failPayValidation('Provider must be 80 UTF-8 bytes or fewer.');
+    const provLimit = payPublishOnChain ? 55 : 80;
+    if (provTrimmed && utf8ByteLength(provTrimmed) > provLimit) {
+      failPayValidation(`Provider must be ${provLimit} UTF-8 bytes or fewer.`);
       return;
     }
-    if (invTrimmed && utf8ByteLength(invTrimmed) > 64) {
-      failPayValidation('Invoice ID must be 64 UTF-8 bytes or fewer.');
+    const invLimit = payPublishOnChain ? 54 : 64;
+    if (invTrimmed && utf8ByteLength(invTrimmed) > invLimit) {
+      failPayValidation(`Invoice ID must be ${invLimit} UTF-8 bytes or fewer.`);
       return;
-    }
-
-    const pubTrimmed = payPublicDescription.trim();
-    if (payPublishOnChain) {
-      if (!pubTrimmed) {
-        failPayValidation('Public description is required when publishing on-chain.');
-        return;
-      }
-      const pubBytes = utf8ByteLength(pubTrimmed);
-      if (pubBytes > 52) {
-        failPayValidation(
-          `Public description exceeds 52 UTF-8 bytes (${pubBytes} / 52 bytes). Shorten the text before sending.`,
-        );
-        return;
-      }
     }
 
     const details: OperationDetails = {
@@ -568,7 +608,7 @@ export function App() {
       ...(provTrimmed ? { provider: provTrimmed } : {}),
       ...(invTrimmed ? { invoiceId: invTrimmed } : {}),
       publishOnChain: payPublishOnChain,
-      ...(payPublishOnChain ? { publicDescription: pubTrimmed } : {}),
+      ...(payPublishOnChain ? { publicDescription: descTrimmed } : {}),
     };
 
     setPaySubmitting(true);
@@ -590,7 +630,6 @@ export function App() {
       setPayProvider('');
       setPayInvoiceId('');
       setPayPublishOnChain(false);
-      setPayPublicDescription('');
       setPayValidationError(null);
       setPayModalTarget(null);
       await refreshAll();
@@ -633,8 +672,8 @@ export function App() {
         .map((s) => s.trim())
         .filter(Boolean);
 
-      if (!draft.agentId.trim()) {
-        setDelegateError(`Child #${i + 1}: Agent ID is required.`);
+      if (!draft.name.trim()) {
+        setDelegateError(`Sub-misión #${i + 1}: el nombre es obligatorio.`);
         return;
       }
       if (!amt || !cap) {
@@ -669,7 +708,7 @@ export function App() {
       totalAllocated += BigInt(amt);
 
       children.push({
-        agentId: draft.agentId.trim(),
+        name: draft.name.trim(),
         amount: amt,
         policy: {
           maxPayment: cap,
@@ -700,6 +739,17 @@ export function App() {
         kind: 'success',
         text: `Delegated ${children.length} sub-mission(s) · ${op.paymentState}`,
       });
+      if (op.childMissions && op.childMissions.length > 0) {
+        setIssuedTokensModal({
+          title: `TOKEN_MISSION generados (${op.childMissions.length} sub-misiones)`,
+          tokens: op.childMissions.map((cm) => ({
+            missionId: cm.missionId,
+            name: cm.name,
+            token: cm.missionToken,
+            mcpConfig: cm.mcpConfig,
+          })),
+        });
+      }
       await refreshAll();
     } catch (err) {
       const msg =
@@ -766,6 +816,32 @@ export function App() {
     }
   };
 
+  const handleRotateMissionToken = async (mission: MissionView) => {
+    setTokenBusyId(mission.id);
+    try {
+      const res = await api.rotateMissionToken(mission.id);
+      setIssuedTokensModal({
+        title: `Nuevo TOKEN_MISSION — ${mission.name || truncateMiddle(mission.id, 8, 6)}`,
+        tokens: [
+          {
+            missionId: res.missionId,
+            name: mission.name ?? res.name,
+            token: res.missionToken,
+            mcpConfig: res.mcpConfig,
+          },
+        ],
+      });
+      setBanner({
+        kind: 'success',
+        text: `TOKEN_MISSION emitido para ${mission.name || truncateMiddle(mission.id, 8, 6)}. El anterior quedó revocado.`,
+      });
+    } catch (err) {
+      showError(err, 'No se pudo emitir el TOKEN_MISSION');
+    } finally {
+      setTokenBusyId(null);
+    }
+  };
+
   const handleCloseMission = async (mission: MissionView, mode: CloseMode = 'sponsored') => {
     setClosingId(mission.id);
     try {
@@ -793,14 +869,8 @@ export function App() {
   };
 
   const renderPaymentDetailsSection = () => {
-    const publicDescBytes = utf8ByteLength(payPublicDescription);
-    const publicDescTooLong = publicDescBytes > 52;
-    const cip20Messages = [
-      'Agent-Leash',
-      `operation:${payOperationId}`,
-      'type:Pay',
-      `description:${payPublicDescription.trim()}`,
-    ];
+    const descBytes = utf8ByteLength(payDescription.trim());
+    const descTooLongOnChain = payPublishOnChain && descBytes > 52;
 
     return (
       <div className="payment-details-box">
@@ -817,13 +887,24 @@ export function App() {
 
         <label className="field">
           <span>
-            Description <small className="field-hint">Required · private by default</small>
+            Description{' '}
+            {payPublishOnChain ? (
+              <small
+                className={`byte-counter ${descTooLongOnChain ? 'byte-counter--error' : ''}`}
+              >
+                {descBytes} / 52 bytes
+              </small>
+            ) : (
+              <small className="field-hint">Required · private by default</small>
+            )}
           </span>
           <input
             type="text"
             value={payDescription}
             onChange={(e) => setPayDescription(e.target.value)}
-            placeholder="e.g. Satellite imagery analysis"
+            placeholder={
+              payPublishOnChain ? 'e.g. Satellite imagery' : 'e.g. Satellite imagery analysis'
+            }
             required
           />
         </label>
@@ -875,42 +956,12 @@ export function App() {
             checked={payPublishOnChain}
             onChange={(e) => setPayPublishOnChain(e.target.checked)}
           />
-          <span>Publish description on-chain</span>
+          <span>Publish details on-chain (CIP-20)</span>
         </label>
 
         {payPublishOnChain && (
-          <div className="cip20-panel">
-            <div className="cip20-warning" role="alert">
-              Público y permanente — visible en Cardano
-            </div>
-
-            <label className="field">
-              <span>
-                Public description
-                <small
-                  className={`byte-counter ${publicDescTooLong ? 'byte-counter--error' : ''}`}
-                >
-                  {publicDescBytes} / 52 bytes
-                </small>
-              </span>
-              <input
-                type="text"
-                value={payPublicDescription}
-                onChange={(e) => setPayPublicDescription(e.target.value)}
-                placeholder="e.g. Satellite imagery"
-              />
-            </label>
-
-            <div className="cip20-preview">
-              <div className="cip20-preview__label">CIP-20 Preview (label 674 · msg)</div>
-              <ul className="cip20-preview__list">
-                {cip20Messages.map((line, idx) => (
-                  <li key={idx}>
-                    <code>{line}</code>
-                  </li>
-                ))}
-              </ul>
-            </div>
+          <div className="cip20-warning" role="alert">
+            Público y permanente en Cardano — envía descripción y campos completados
           </div>
         )}
 
@@ -944,7 +995,9 @@ export function App() {
           <div className="mission-card__top">
             <div className="mission-card__identity">
               <span className="depth-pill">{depthLabel}</span>
-              <strong className="agent-name">{m.agentId || truncateMiddle(m.agentPkh, 8, 6)}</strong>
+              <strong className="agent-name">
+                {m.name || m.agentId || truncateMiddle(m.id, 8, 6)}
+              </strong>
               <code className="mono-dim" title={m.id}>
                 {truncateMiddle(m.id, 8, 6)}
               </code>
@@ -1016,6 +1069,15 @@ export function App() {
             </button>
             <button
               type="button"
+              className="btn btn-sm btn-secondary"
+              disabled={!isActive || tokenBusyId === m.id}
+              onClick={() => void handleRotateMissionToken(m)}
+              title="Emitir o rotar TOKEN_MISSION para esta misión"
+            >
+              {tokenBusyId === m.id ? 'Generando…' : 'Token'}
+            </button>
+            <button
+              type="button"
               className="btn btn-sm btn-danger"
               disabled={!canClose || closingId === m.id}
               onClick={() => void handleCloseMission(m, 'sponsored')}
@@ -1054,12 +1116,12 @@ export function App() {
           </div>
 
           <label className="org-select-wrap">
-            <span className="org-select-label">Org</span>
+            <span className="org-select-label">Cliente</span>
             <select
               className="org-select"
               value={orgId}
               onChange={(e) => setOrgId(e.target.value)}
-              aria-label="Organization selector"
+              aria-label="Client selector"
             >
               {orgId && !orgs.some((o) => o.orgId === orgId) && <option value={orgId}>{orgId}</option>}
               {orgs.map((o) => (
@@ -1183,7 +1245,9 @@ export function App() {
               BigInt(t.amount ?? (BigInt(t.treasuryLovelace ?? '0') + BigInt(t.sponsorLovelace ?? '0')).toString()),
             0n,
           );
-          const byAgent = computedExposure.byAgent.filter((a) => BigInt(a.reserved) > 0n);
+          const byMission = (computedExposure.byMission ?? []).filter(
+            (m) => BigInt(m.reserved) > 0n,
+          );
           return (
             <div className="client-summary" aria-label="Vista del cliente">
               <div className="client-summary__item">
@@ -1193,17 +1257,14 @@ export function App() {
                 </span>
               </div>
               <div className="client-summary__item">
-                <span className="metric-label">Asignado a agentes</span>
+                <span className="metric-label">Asignado a misiones</span>
                 <span className="metric-value">{formatLovelaceAsAda(computedExposure.totalReserved)}</span>
-                {byAgent.length > 0 && (
+                {byMission.length > 0 && (
                   <ul className="client-summary__agents">
-                    {byAgent.map((a) => (
-                      <li key={a.agentId}>
-                        <span>{a.agentId}</span>
-                        <span>
-                          {formatLovelaceAsAda(a.reserved)} · {a.activeMissions} misión
-                          {a.activeMissions === 1 ? '' : 'es'}
-                        </span>
+                    {byMission.map((m) => (
+                      <li key={m.missionId}>
+                        <span>{m.name || truncateMiddle(m.missionId, 6, 4)}</span>
+                        <span>{formatLovelaceAsAda(m.reserved)}</span>
                       </li>
                     ))}
                   </ul>
@@ -1428,22 +1489,17 @@ export function App() {
 
             <form className="form-grid" onSubmit={(e) => void handleCreateRoot(e)}>
               <label className="field">
-                <span>Agente asignado</span>
-                {orgAgents.length > 0 ? (
-                  <select value={rootAgentId} onChange={(e) => setRootAgentId(e.target.value)} required>
-                    {orgAgents.map((a) => (
-                      <option key={a.agentId} value={a.agentId}>
-                        {a.agentId}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <span className="muted-note">
-                    {orgId} no tiene agentes. Creá uno en <strong>Debug · Wallets → Agentes</strong>.
-                  </span>
-                )}
+                <span>Nombre de la misión</span>
+                <input
+                  type="text"
+                  value={rootName}
+                  onChange={(e) => setRootName(e.target.value)}
+                  placeholder="Ej. Compras Fravega Q4"
+                  maxLength={80}
+                  required
+                />
                 <small className="muted-note">
-                  Quién podrá gastar este presupuesto. El ID de la misión lo genera la cadena al crearla.
+                  Al crearla se genera un <code>TOKEN_MISSION</code> único para entregarle al agente que la ejecute.
                 </small>
               </label>
 
@@ -1600,7 +1656,7 @@ export function App() {
                   ) : (
                     activeMissions.map((m) => (
                       <option key={m.id} value={m.id}>
-                        [{m.depth === 0 ? 'Root' : `D${m.depth}`}] {m.agentId || truncateMiddle(m.agentPkh, 6, 4)} — {formatLovelaceAsAda(m.spendable)}
+                        [{m.depth === 0 ? 'Root' : `D${m.depth}`}] {m.name || m.agentId || truncateMiddle(m.id, 6, 4)} — {formatLovelaceAsAda(m.spendable)}
                       </option>
                     ))
                   )}
@@ -1706,26 +1762,31 @@ export function App() {
               </div>
             </div>
 
-            {computedExposure.byAgent.length > 0 && (
+            {(computedExposure.byMission?.length ?? 0) > 0 && (
               <div className="sub-section">
-                <h3>Per-Agent Exposure</h3>
+                <h3>Exposición por misión</h3>
                 <div className="table-wrap">
                   <table>
                     <thead>
                       <tr>
-                        <th>Agent</th>
-                        <th>Active</th>
-                        <th>Reserved</th>
-                        <th>Spendable</th>
+                        <th>Misión</th>
+                        <th>Nivel</th>
+                        <th>Reservado</th>
+                        <th>Gastable</th>
+                        <th>Tope / tx</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {computedExposure.byAgent.map((row) => (
-                        <tr key={row.agentId}>
-                          <td>{row.agentId}</td>
-                          <td>{row.activeMissions}</td>
+                      {(computedExposure.byMission ?? []).map((row) => (
+                        <tr key={row.missionId}>
+                          <td>
+                            <strong>{row.name || truncateMiddle(row.missionId, 8, 6)}</strong>{' '}
+                            <code className="mono-dim">{truncateMiddle(row.missionId, 6, 4)}</code>
+                          </td>
+                          <td>{row.depth === 0 ? 'Root' : `D${row.depth}`}</td>
                           <td>{formatLovelaceAsAda(row.reserved)}</td>
                           <td>{formatLovelaceAsAda(row.spendable)}</td>
+                          <td>{formatLovelaceAsAda(row.maxPayment)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1961,7 +2022,7 @@ export function App() {
               <div>
                 <h2>Delegate Sub-Missions (1–4)</h2>
                 <p className="subtitle">
-                  Parent: {delegateTarget.agentId || truncateMiddle(delegateTarget.agentPkh, 8, 6)}{' '}
+                  Parent: {delegateTarget.name || delegateTarget.agentId || truncateMiddle(delegateTarget.id, 8, 6)}{' '}
                   · Spendable: {formatLovelaceAsAda(delegateTarget.spendable)} · Cap:{' '}
                   {formatLovelaceAsAda(delegateTarget.policy.maxPayment)}
                 </p>
@@ -2005,17 +2066,19 @@ export function App() {
 
                     <div className="field-row">
                       <label className="field">
-                        <span>Agent ID <small className="field-hint">(ej. B-1, A, B, C...)</small></span>
+                        <span>Nombre de la sub-misión</span>
                         <input
                           type="text"
-                          value={draft.agentId}
+                          value={draft.name}
                           onChange={(e) =>
                             setChildDrafts((prev) =>
                               prev.map((c) =>
-                                c.key === draft.key ? { ...c, agentId: e.target.value } : c,
+                                c.key === draft.key ? { ...c, name: e.target.value } : c,
                               ),
                             )
                           }
+                          placeholder={`Sub-misión #${idx + 1}`}
+                          maxLength={80}
                           required
                         />
                       </label>
@@ -2151,9 +2214,8 @@ export function App() {
               <div>
                 <h2>Direct Payment</h2>
                 <p className="subtitle">
-                  Mission: {payModalTarget.agentId || truncateMiddle(payModalTarget.agentPkh, 8, 6)}{' '}
-                  · Spendable: {formatLovelaceAsAda(payModalTarget.spendable)} · Cap:{' '}
-                  {formatLovelaceAsAda(payModalTarget.policy.maxPayment)}
+                  Mission: {payModalTarget.name || payModalTarget.agentId || truncateMiddle(payModalTarget.id, 8, 6)}{' '}
+                  · Spendable: {formatLovelaceAsAda(payModalTarget.spendable)}
                 </p>
               </div>
               <div className="unit-switch">
@@ -2307,6 +2369,69 @@ export function App() {
           </div>
         );
       })()}
+
+      {/* Issued TOKEN_MISSION Modal (shown once on CreateRoot / Delegate / Rotate) */}
+      {issuedTokensModal && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="TOKEN_MISSION generado">
+          <div className="modal-card">
+            <div className="panel-header">
+              <div>
+                <h2>{issuedTokensModal.title}</h2>
+                <p className="subtitle">
+                  Se muestra una sola vez. Dáselo al agente que operará la misión (preferiblemente en el header{' '}
+                  <code>Authorization: Bearer …</code>, no en el prompt).
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setIssuedTokensModal(null)}
+              >
+                Ya lo guardé, cerrar
+              </button>
+            </div>
+
+            <div className="form-grid">
+              {issuedTokensModal.tokens.map((item) => {
+                const mcpJson = item.mcpConfig ? JSON.stringify(item.mcpConfig, null, 2) : null;
+                return (
+                  <div key={item.missionId} className="secret-box">
+                    <div className="secret-box__head">
+                      <strong>{item.name || truncateMiddle(item.missionId, 8, 6)}</strong>
+                      <code className="mono-dim">{item.missionId}</code>
+                    </div>
+                    <div className="wallet-address-row">
+                      <code>{item.token}</code>
+                      <button
+                        type="button"
+                        className="copy-btn"
+                        onClick={() => void copyTokenText(`tok-${item.missionId}`, item.token)}
+                      >
+                        {copiedTokenKey === `tok-${item.missionId}` ? 'Copiado' : 'Copiar token'}
+                      </button>
+                    </div>
+                    {mcpJson && (
+                      <>
+                        <div className="debug-kv">
+                          <span>Configuración MCP (stdio)</span>
+                          <button
+                            type="button"
+                            className="copy-btn"
+                            onClick={() => void copyTokenText(`mcp-${item.missionId}`, mcpJson)}
+                          >
+                            {copiedTokenKey === `mcp-${item.missionId}` ? 'Copiado' : 'Copiar MCP'}
+                          </button>
+                        </div>
+                        <pre className="code-block">{mcpJson}</pre>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Operation Audit Detail Modal */}
       {selectedOperation && (() => {

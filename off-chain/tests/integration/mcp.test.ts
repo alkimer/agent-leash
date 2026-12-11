@@ -8,6 +8,7 @@ import { createApp } from '../../src/api/app.js';
 import {
   InMemoryChainProvider,
   LocalKeyRegistry,
+  TEST_DISTRIBUTOR,
   registerTestActorFixtures,
 } from '../../src/chain/index.js';
 import { DEFAULT_FUTURE_EXPIRY_MS, TEST_ACTORS } from '../../src/cli/fixtures.js';
@@ -36,6 +37,7 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
       initialTimeMs: 1_700_000_000_000,
     });
     chain.seedAddressUtxo(TEST_ACTORS.O.address, '200000000000');
+    chain.seedAddressUtxo(TEST_DISTRIBUTOR.address, '500000000000');
     for (let i = 0; i < 8; i += 1) {
       chain.seedAddressUtxo(TEST_ACTORS.S0.address, '50000000000');
     }
@@ -242,6 +244,119 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
     expect(x402Parsed.ok).toBe(false);
     if (!x402Parsed.ok) {
       expect(x402Parsed.error.code).toBe('X402_DISABLED');
+    }
+  });
+
+  it('supports end-to-end TOKEN_CLIENTE -> create_mission -> TOKEN_MISSION -> pay/delegate_budget over stdio', async () => {
+    const offChainDir = resolve(import.meta.dirname, '../..');
+    // Provision a client org via REST
+    const orgRes = await fetch(`${baseUrl}/api/orgs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orgId: 'mcp-client-e2e', name: 'MCP E2E' }),
+    });
+    const orgJson = (await orgRes.json()) as {
+      ok: boolean;
+      data: {
+        org: { treasuryAddress: string; sponsorAddress: string };
+        clientCredential: { token: string };
+      };
+    };
+    expect(orgJson.ok).toBe(true);
+    const clientToken = orgJson.data.clientCredential.token;
+    expect(clientToken).toMatch(/^al_cli_/);
+
+    // Seed funds via REST client wallets? Access chain via test-topups or direct?
+    // Wait: we can call POST /api/admin/test-topups in memory mode!
+    const topupRes = await fetch(`${baseUrl}/api/admin/test-topups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        topupId: randomUUID(),
+        orgId: 'mcp-client-e2e',
+        totalLovelace: '200000000',
+      }),
+    });
+    const topupJson = (await topupRes.json()) as { ok: boolean };
+    expect(topupJson.ok).toBe(true);
+
+    // 1. Connect Client MCP with TOKEN_CLIENTE
+    const clientTransport = new StdioClientTransport({
+      command: resolve(offChainDir, 'node_modules/.bin/tsx'),
+      args: [resolve(offChainDir, 'src/mcp/index.ts')],
+      env: {
+        ...process.env,
+        AGENT_LEASH_API_URL: `${baseUrl}/api`,
+        AGENT_LEASH_TOKEN: clientToken,
+        X402_ENABLED: 'false',
+      },
+    });
+    const clientMcp = new Client({ name: 'client-orch', version: '1.0.0' });
+    await clientMcp.connect(clientTransport);
+
+    try {
+      const clientTools = (await clientMcp.listTools()).tools.map((t) => t.name);
+      expect(clientTools).toContain('create_mission');
+      expect(clientTools).toContain('revoke_mission_token');
+      expect(clientTools).not.toContain('pay');
+
+      const createdRes = await clientMcp.callTool({
+        name: 'create_mission',
+        arguments: {
+          name: 'Misión MCP E2E',
+          amount: '50000000',
+          maxPayment: '10000000',
+          recipients: [TEST_ACTORS.V.address],
+          expiryMs: DEFAULT_FUTURE_EXPIRY_MS,
+          mayDelegate: true,
+          maxDepth: 2,
+        },
+      });
+      const created = parseToolJson<{
+        mission: MissionView;
+        missionToken: string;
+      }>(createdRes as { content: Array<{ type: string; text?: string }> });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+      expect(created.data.missionToken).toMatch(/^al_msn_/);
+      expect(created.data.mission.name).toBe('Misión MCP E2E');
+
+      // 2. Connect Mission MCP with TOKEN_MISSION
+      const missionTransport = new StdioClientTransport({
+        command: resolve(offChainDir, 'node_modules/.bin/tsx'),
+        args: [resolve(offChainDir, 'src/mcp/index.ts')],
+        env: {
+          ...process.env,
+          AGENT_LEASH_API_URL: `${baseUrl}/api`,
+          AGENT_LEASH_TOKEN: created.data.missionToken,
+          AGENT_LEASH_AGENT_LABEL: 'mcp-worker-1',
+          X402_ENABLED: 'false',
+        },
+      });
+      const missionMcp = new Client({ name: 'mission-worker', version: '1.0.0' });
+      await missionMcp.connect(missionTransport);
+      try {
+        const payRes = await missionMcp.callTool({
+          name: 'pay',
+          arguments: {
+            missionId: created.data.mission.id,
+            operationId: randomUUID(),
+            recipient: TEST_ACTORS.V.address,
+            amount: '3000000',
+          },
+        });
+        const paid = parseToolJson<Operation>(
+          payRes as { content: Array<{ type: string; text?: string }> },
+        );
+        expect(paid.ok).toBe(true);
+        if (!paid.ok) return;
+        expect(paid.data.paymentState).toBe('CONFIRMED');
+        expect(paid.data.agentLabel).toBe('mcp-worker-1');
+      } finally {
+        await missionMcp.close();
+      }
+    } finally {
+      await clientMcp.close();
     }
   });
 });

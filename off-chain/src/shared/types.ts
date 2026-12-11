@@ -59,7 +59,10 @@ export type OperationDetails = {
 export type RootRequest = {
   operationId: string;
   ownerAddress: Address;
-  agentId: string;
+  /** Human-readable mission name (ADR-002). */
+  name?: string;
+  /** Legacy optional agent identifier; omitted in ADR-002 (server derives a per-mission key). */
+  agentId?: string;
   amount: Lovelace;
   policy: Policy;
   details?: OperationDetails;
@@ -67,7 +70,10 @@ export type RootRequest = {
 
 /** Single child specification within a delegation request. */
 export type ChildRequest = {
-  agentId: string;
+  /** Human-readable sub-mission name (ADR-002). */
+  name?: string;
+  /** Legacy optional agent identifier; omitted in ADR-002 (server derives a per-mission key). */
+  agentId?: string;
   amount: Lovelace;
   policy: ChildPolicy;
 };
@@ -104,6 +110,8 @@ export type MissionView = {
   id: MissionId;
   rootId: MissionId;
   parentId: MissionId | null;
+  /** Free-text human-readable mission name (stored off-chain). */
+  name?: string;
   ownerPkh: KeyHash;
   ownerReturnAddress: Address;
   sponsorAddress: Address;
@@ -145,6 +153,8 @@ export type OperationKind = 'CREATE_ROOT' | 'PAY' | 'DELEGATE' | 'CLOSE' | 'PURC
 export type Operation = {
   operationId: string;
   orgId?: string;
+  /** Optional caller-supplied agent label (`x-agent-label` header) for auditability. */
+  agentLabel?: string;
   kind: OperationKind;
   missionId?: MissionId;
   childIds?: MissionId[];
@@ -214,8 +224,8 @@ export type Organization = {
   updatedAt: string;
 };
 
-/** Linked external Treasury / Owner wallet record. */
-export type OwnerWalletRecord = {
+/** Linked Treasury wallet record for a client organization (datum field remains `ownerPkh`). */
+export type ClientTreasuryRecord = {
   orgId: string;
   network: Network;
   ownerPkh: KeyHash;

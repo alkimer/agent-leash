@@ -39,7 +39,7 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
     keyring = await CustodialKeyring.create(store, 'preprod');
     // A legacy organization with simulated wallets (Phase 1 data)
     await store.ensureOrganization('legacy', 'Legacy');
-    await store.linkOwnerWallet({
+    await store.linkClientTreasury({
       orgId: 'legacy',
       network: 'preprod',
       ownerPkh: 'a'.repeat(56),
@@ -104,7 +104,7 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
     expect(sponsor.sponsorAddress).toBe(keyring.account('sponsor', sponsor.accountIndex).address);
 
     const agent = await call('POST', '/api/orgs/fravega/agents', {
-      token: created.json.data.ownerCredential.token,
+      token: created.json.data.clientCredential.token,
       body: { agentId: 'fravega-buyer' },
     });
     expect(agent.status).toBe(201);

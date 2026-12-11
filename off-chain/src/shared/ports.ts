@@ -90,6 +90,17 @@ export interface RiskExposureSummary {
     maxSinglePayment: Lovelace;
     missionCount: number;
   }>;
+  byMission?: Array<{
+    missionId: MissionId;
+    rootId: MissionId;
+    name?: string;
+    depth: number;
+    reserved: Lovelace;
+    spendable: Lovelace;
+    maxPayment: Lovelace;
+    maxSinglePayment: Lovelace;
+    expiryMs: number;
+  }>;
   assumptions: string[];
 }
 

@@ -72,9 +72,9 @@ async function seedMultiOrgActors(
     keyTag: 'devnet-fixture-O_B',
   });
 
-  // Link org-a and org-b owner wallets in SQLite
+  // Link org-a and org-b client Treasury wallets in SQLite
   await store.ensureOrganization('org-a', 'Organization A');
-  await store.linkOwnerWallet({
+  await store.linkClientTreasury({
     orgId: 'org-a',
     network,
     ownerPkh: TEST_ACTORS.O.keyHash,
@@ -82,7 +82,7 @@ async function seedMultiOrgActors(
   });
 
   await store.ensureOrganization('org-b', 'Organization B');
-  await store.linkOwnerWallet({
+  await store.linkClientTreasury({
     orgId: 'org-b',
     network,
     ownerPkh: ORG_B_OWNER_PKH,

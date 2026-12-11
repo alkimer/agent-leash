@@ -4,7 +4,8 @@
  * and C03 (SQLite store/locks/exposure).
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import path from 'node:path';
 import cors from 'cors';
 import express, {
   type Express,
@@ -23,6 +24,7 @@ import {
   MAX_RECIPIENTS_LIMIT,
   MIN_UTXO_LOVELACE,
   TEST_DISTRIBUTOR,
+  buildCip20Metadata,
   buildCloseTx,
   buildCreateRootTx,
   buildDelegateTx,
@@ -50,7 +52,7 @@ import {
   DelegateRequestSchema,
   EnsureSponsorSchema,
   ErrorCodes,
-  LinkOwnerWalletSchema,
+  LinkClientTreasurySchema,
   PayRequestSchema,
   RootRequestSchema,
   TopUpRequestSchema,
@@ -75,8 +77,8 @@ import {
   type WalletBalanceView,
 } from '../shared/index.js';
 import type { MissionTreeNode, SqliteMissionStore } from '../storage/index.js';
-import { createAccessMiddleware, getPrincipal, type Principal } from './access.js';
-import { deriveSimulatedAgentKey, registerOrgRoutes } from './orgs.js';
+import { createAccessMiddleware, generateToken, getPrincipal, type Principal } from './access.js';
+import { buildMcpConfig, deriveSimulatedAgentKey, registerOrgRoutes } from './orgs.js';
 import { registerRealChainRoutes } from './real-engine.js';
 
 export interface ApiDependencies {
@@ -186,6 +188,7 @@ function extractMissionViewFromOutput(
   output: BuiltTx['outputs'][number],
   agentId: string | undefined,
   observedAt: string,
+  name?: string,
 ): MissionView | null {
   if (!output.inlineDatumCbor) {
     return null;
@@ -203,11 +206,12 @@ function extractMissionViewFromOutput(
     id: datum.missionId,
     rootId: datum.rootId,
     parentId: datum.parentId,
+    ...(name ? { name } : {}),
     ownerPkh: datum.ownerPkh,
     ownerReturnAddress: datum.ownerReturnAddress,
     sponsorAddress: datum.sponsorAddress,
     agentPkh: datum.agentPkh,
-    ...(agentId ? { agentId } : {}),
+    ...(agentId && !agentId.startsWith('msn-') ? { agentId } : {}),
     depth: datum.depth,
     policy: datum.policy,
     asset: datum.asset,
@@ -374,10 +378,14 @@ export function createApp(deps: ApiDependencies): Express {
     principal: Principal,
     orgFilter?: string,
   ): Promise<Set<string> | undefined> => {
-    // Admins see everything unless they pick an organization (?orgId=, e.g. the dashboard selector).
+    // Admins see everything unless they pick a client (?orgId=, e.g. the dashboard selector).
     const scopedOrg =
-      principal.kind === 'owner' ? principal.orgId : principal.kind === 'agent' ? undefined : orgFilter;
-    if (principal.kind !== 'agent' && !scopedOrg) return undefined;
+      principal.kind === 'client'
+        ? principal.orgId
+        : principal.kind === 'mission' || principal.kind === 'agent'
+          ? undefined
+          : orgFilter;
+    if (principal.kind !== 'agent' && principal.kind !== 'mission' && !scopedOrg) return undefined;
     const all = await deps.store.listMissions();
     if (scopedOrg) {
       return new Set(
@@ -387,6 +395,13 @@ export function createApp(deps: ApiDependencies): Express {
               deps.store.findOrgIdForMission(deps.network, m.ownerReturnAddress, m.sponsorAddress) ===
               scopedOrg,
           )
+          .map((m) => m.id),
+      );
+    }
+    if (principal.kind === 'mission') {
+      return new Set(
+        all
+          .filter((m) => deps.store.isMissionDescendant(principal.missionId, m.id))
           .map((m) => m.id),
       );
     }
@@ -517,12 +532,14 @@ export function createApp(deps: ApiDependencies): Express {
     missionId?: string,
     orgId?: string,
     details?: OperationDetails,
+    agentLabel?: string,
   ): Operation => {
     const now = new Date().toISOString();
     const publicationRequested = Boolean(details?.publishOnChain);
     return {
       operationId,
       ...(orgId ? { orgId } : {}),
+      ...(agentLabel ? { agentLabel } : {}),
       kind,
       ...(missionId ? { missionId } : {}),
       paymentState: 'CREATED',
@@ -533,6 +550,42 @@ export function createApp(deps: ApiDependencies): Express {
       publicationState: publicationRequested ? 'PENDING' : 'NOT_REQUESTED',
       createdAt: now,
       updatedAt: now,
+    };
+  };
+
+  const mcpEntryPath =
+    deps.mcpEntryPath ?? path.resolve(process.cwd(), 'dist', 'mcp', 'index.js');
+  const apiUrlFor = (req: Request): string =>
+    deps.publicApiUrl ?? `${req.protocol}://${req.get('host') ?? '127.0.0.1:3001'}/api`;
+  const readAgentLabel = (req: Request): string | undefined => {
+    const raw = req.header('x-agent-label')?.trim();
+    return raw ? raw.slice(0, 64) : undefined;
+  };
+  const issueMissionCredential = (params: {
+    req: Request;
+    orgId: string;
+    missionId: string;
+    expiryMs: number;
+  }) => {
+    const tok = generateToken('mission');
+    const credential = deps.store.issueCredential({
+      credentialId: tok.credentialId,
+      orgId: params.orgId,
+      kind: 'mission',
+      missionId: params.missionId,
+      tokenHash: tok.tokenHash,
+      tokenPrefix: tok.tokenPrefix,
+      expiresAt: new Date(params.expiryMs).toISOString(),
+    });
+    return {
+      missionToken: tok.token,
+      missionCredential: { ...credential, token: tok.token },
+      mcpConfig: buildMcpConfig({
+        apiUrl: apiUrlFor(params.req),
+        mcpEntryPath,
+        token: tok.token,
+        missionId: params.missionId,
+      }),
     };
   };
 
@@ -618,14 +671,16 @@ export function createApp(deps: ApiDependencies): Express {
     }
 
     const publishedMetadata = extractCip20Metadata(confirmedTx);
-    const expectedMsg = [
-      'Agent-Leash',
-      `operation:${params.operationId.trim()}`,
-      `type:${params.kind}`,
-      `description:${(params.details.publicDescription ?? '').trim()}`,
-    ];
+    const expectedRes = buildCip20Metadata(
+      params.operationId,
+      params.kind,
+      params.details.publicDescription,
+      params.details,
+    );
+    const expectedMsg = expectedRes.ok ? expectedRes.data['674'].msg : null;
     const actualMsg = publishedMetadata?.['674']?.msg;
     const matched =
+      expectedMsg !== null &&
       Array.isArray(actualMsg) &&
       actualMsg.length === expectedMsg.length &&
       actualMsg.every((line, idx) => line === expectedMsg[idx]);
@@ -662,6 +717,8 @@ export function createApp(deps: ApiDependencies): Express {
       reconcile: reconcileOperationMetadata,
       runtimeSetting: getRuntimeSetting,
       statusCode: errorStatusCode,
+      ...(deps.publicApiUrl ? { publicApiUrl: deps.publicApiUrl } : {}),
+      mcpEntryPath,
     });
   }
 
@@ -701,15 +758,15 @@ export function createApp(deps: ApiDependencies): Express {
     sendResult(res, ok(updated));
   });
 
-  // Rehydrate owner (Treasury) actors of every organization so CreateRoot/Close can resolve them
-  for (const ownerWallet of deps.store.listOwnerWallets(deps.network)) {
-    if (!deps.registry.getActorByKeyHash(ownerWallet.ownerPkh)) {
+  // Rehydrate client Treasury actors of every organization so CreateRoot/Close can resolve them
+  for (const treasury of deps.store.listClientTreasuries(deps.network)) {
+    if (!deps.registry.getActorByKeyHash(treasury.ownerPkh)) {
       deps.registry.registerActor({
-        actorId: `owner:${ownerWallet.orgId}`,
+        actorId: `client:${treasury.orgId}`,
         role: 'owner',
-        keyHash: ownerWallet.ownerPkh,
-        address: ownerWallet.returnAddress,
-        keyTag: `custodial-treasury-${ownerWallet.orgId}`,
+        keyHash: treasury.ownerPkh,
+        address: treasury.returnAddress,
+        keyTag: `custodial-treasury-${treasury.orgId}`,
       });
     }
   }
@@ -727,7 +784,7 @@ export function createApp(deps: ApiDependencies): Express {
     }
   }
 
-  const resolveOrProvisionAgent = (agentId: string) => {
+  const resolveOrProvisionAgent = (agentId: string, orgId?: string) => {
     const existing = deps.registry.getActor(agentId);
     if (existing) {
       return existing;
@@ -735,7 +792,7 @@ export function createApp(deps: ApiDependencies): Express {
     if (deps.mode === 'preprod') {
       return undefined;
     }
-    const provisioned = deps.store.ensureAgent(agentId, () => deriveSimulatedAgentKey(agentId));
+    const provisioned = deps.store.ensureAgent(agentId, () => deriveSimulatedAgentKey(agentId), orgId);
     deps.registry.registerActor({
       actorId: provisioned.agentId,
       role: 'agent',
@@ -746,24 +803,34 @@ export function createApp(deps: ApiDependencies): Express {
     return deps.registry.getActor(provisioned.agentId);
   };
 
+  app.get('/api/auth/whoami', (_req: Request, res: Response) => {
+    const principal = getPrincipal(res);
+    sendResult(res, ok(principal));
+  });
+
   app.get('/api/agents', (_req: Request, res: Response) => {
     const principal = getPrincipal(res);
     if (realNetwork) {
-      // Only custodial HD agents of real organizations (no fixtures, no simulated keys).
+      // Only custodial HD agents of real clients (excluding internal per-mission keys `msn-*`).
       const real = deps.store
-        .listAgents(principal.kind === 'owner' ? principal.orgId : undefined)
-        .filter((a) => isCustodyRootRef(a.rootRef) && isRealOrg(a.orgId))
+        .listAgents(principal.kind === 'client' ? principal.orgId : undefined)
+        .filter((a) => !a.agentId.startsWith('msn-') && isCustodyRootRef(a.rootRef) && isRealOrg(a.orgId))
         .map((a) => ({ agentId: a.agentId, keyHash: a.keyHash, address: a.address, orgId: a.orgId }));
       sendResult(res, ok(real));
       return;
     }
     const orgAgentIds =
-      principal.kind === 'owner'
+      principal.kind === 'client'
         ? new Set(deps.store.listAgents(principal.orgId).map((a) => a.agentId))
         : undefined;
     const fromRegistry = deps.registry
       .listActors()
-      .filter((a) => a.role === 'agent' && (!orgAgentIds || orgAgentIds.has(a.actorId)))
+      .filter(
+        (a) =>
+          a.role === 'agent' &&
+          !a.actorId.startsWith('msn-') &&
+          (!orgAgentIds || orgAgentIds.has(a.actorId)),
+      )
       .map((a) => ({
         agentId: a.actorId,
         keyHash: a.keyHash,
@@ -860,7 +927,75 @@ export function createApp(deps: ApiDependencies): Express {
         sendResult(res, errCode(ErrorCodes.MISSION_NOT_FOUND, `Mission '${id}' not found`));
         return;
       }
+      const principal = getPrincipal(res);
+      if (principal.kind === 'mission' && !deps.store.isMissionDescendant(principal.missionId, mission.id)) {
+        sendResult(
+          res,
+          errCode(ErrorCodes.FORBIDDEN, 'Mission is outside the scope of this mission token'),
+        );
+        return;
+      }
       sendResult(res, ok(mission));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // Rotate / issue a fresh TOKEN_MISSION (al_msn_…) for an active mission (admin or client).
+  app.post('/api/missions/:id/token', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const id = paramString(req.params.id);
+      const mission = await deps.store.getMission(id);
+      if (!mission || (realNetwork && !isRealOrg(missionOrgId(mission)))) {
+        sendResult(res, errCode(ErrorCodes.MISSION_NOT_FOUND, `Mission '${id}' not found`));
+        return;
+      }
+      const orgId = missionOrgId(mission);
+      if (!orgId) {
+        sendResult(res, errCode(ErrorCodes.ORG_NOT_FOUND, `No client owns mission '${id}'`));
+        return;
+      }
+      const org = deps.store.getOrganization(orgId);
+      if (org?.status === 'ARCHIVED') {
+        sendResult(res, errCode(ErrorCodes.ORG_ARCHIVED, `Client '${orgId}' is archived`));
+        return;
+      }
+      if (mission.status !== 'ACTIVE') {
+        sendResult(res, errCode(ErrorCodes.MISSION_NOT_ACTIVE, `Mission '${id}' is ${mission.status}`));
+        return;
+      }
+      if (Date.now() >= mission.policy.expiryMs) {
+        sendResult(res, errCode(ErrorCodes.MISSION_EXPIRED, `Mission '${id}' has expired`));
+        return;
+      }
+      const issued = issueMissionCredential({
+        req,
+        orgId,
+        missionId: mission.id,
+        expiryMs: mission.policy.expiryMs,
+      });
+      sendResult(res, ok({ missionId: mission.id, ...(mission.name ? { name: mission.name } : {}), ...issued }), 201);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // Revoke the active TOKEN_MISSION (al_msn_…) of a mission without touching the on-chain UTxO.
+  app.post('/api/missions/:id/token/revoke', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const id = paramString(req.params.id);
+      const mission = await deps.store.getMission(id);
+      if (!mission || (realNetwork && !isRealOrg(missionOrgId(mission)))) {
+        sendResult(res, errCode(ErrorCodes.MISSION_NOT_FOUND, `Mission '${id}' not found`));
+        return;
+      }
+      const orgId = missionOrgId(mission);
+      if (!orgId) {
+        sendResult(res, errCode(ErrorCodes.ORG_NOT_FOUND, `No client owns mission '${id}'`));
+        return;
+      }
+      const revokedCount = deps.store.revokeMissionCredentials(orgId, mission.id);
+      sendResult(res, ok({ missionId: mission.id, revokedCount }));
     } catch (error) {
       next(error);
     }
@@ -902,18 +1037,26 @@ export function createApp(deps: ApiDependencies): Express {
       if (!owner) {
         sendResult(
           res,
-          errCode(ErrorCodes.VALIDATION_ERROR, 'No matching owner actor registered'),
+          errCode(ErrorCodes.VALIDATION_ERROR, 'No matching client Treasury actor registered'),
         );
         return;
       }
-      const agent = resolveOrProvisionAgent(payload.agentId);
+      const assignedAgentId = payload.agentId ?? `msn-${randomBytes(6).toString('hex')}`;
+      const agent = resolveOrProvisionAgent(assignedAgentId, orgId);
       if (!agent || agent.role !== 'agent') {
         sendResult(
           res,
           errCode(
             ErrorCodes.UNKNOWN_AGENT,
-            `Agent '${payload.agentId}' is not registered`,
+            `Agent '${assignedAgentId}' is not registered`,
           ),
+        );
+        return;
+      }
+      if (payload.policy.recipients.includes(agent.address)) {
+        sendResult(
+          res,
+          errCode(ErrorCodes.POLICY_VIOLATION, 'The mission agent cannot be one of its own recipients'),
         );
         return;
       }
@@ -924,6 +1067,7 @@ export function createApp(deps: ApiDependencies): Express {
         return;
       }
 
+      const agentLabel = readAgentLabel(req);
       const requestHash = hashRequestPayload({ ...payload, details: payload.details });
       const idem = await deps.store.createOperationIdempotent(
         owner.actorId,
@@ -933,6 +1077,7 @@ export function createApp(deps: ApiDependencies): Express {
           undefined,
           orgId,
           payload.details,
+          agentLabel,
         ),
         requestHash,
       );
@@ -1041,7 +1186,7 @@ export function createApp(deps: ApiDependencies): Express {
         const observedAt = new Date().toISOString();
         const missionOutput = built.data.outputs[0];
         const mission = missionOutput
-          ? extractMissionViewFromOutput(missionOutput, payload.agentId, observedAt)
+          ? extractMissionViewFromOutput(missionOutput, assignedAgentId, observedAt, payload.name)
           : null;
 
         const reconciled = await reconcileOperationMetadata({
@@ -1106,7 +1251,17 @@ export function createApp(deps: ApiDependencies): Express {
           return;
         }
 
-        sendResult(res, ok({ operation: updatedOp.data, mission }), 201);
+        const issued =
+          settlement.data.status === 'CONFIRMED' && mission
+            ? issueMissionCredential({
+                req,
+                orgId,
+                missionId: mission.id,
+                expiryMs: mission.policy.expiryMs,
+              })
+            : null;
+
+        sendResult(res, ok({ operation: updatedOp.data, mission, ...(issued ?? {}) }), 201);
       } finally {
         deps.store.releaseLocksForOperation(payload.operationId);
       }
@@ -1162,19 +1317,34 @@ export function createApp(deps: ApiDependencies): Express {
         }
 
         const childAgentPkhs: Record<string, KeyHash> = {};
-        for (const child of payload.children) {
-          const childActor = resolveOrProvisionAgent(child.agentId);
+        for (let i = 0; i < payload.children.length; i += 1) {
+          const child = payload.children[i]!;
+          const childAgentId = child.agentId ?? `msn-${randomBytes(6).toString('hex')}`;
+          const childActor = resolveOrProvisionAgent(childAgentId, orgId);
           if (!childActor || childActor.role !== 'agent') {
             sendResult(
               res,
               errCode(
                 ErrorCodes.UNKNOWN_AGENT,
-                `Child agent '${child.agentId}' is not registered`,
+                `Child agent '${childAgentId}' is not registered`,
               ),
             );
             return;
           }
-          childAgentPkhs[child.agentId] = childActor.keyHash;
+          if (child.policy.recipients.includes(childActor.address)) {
+            sendResult(
+              res,
+              errCode(
+                ErrorCodes.POLICY_VIOLATION,
+                `Child agent '${child.agentId ?? `#${i + 1}`}' cannot be its own recipient`,
+              ),
+            );
+            return;
+          }
+          if (child.agentId) {
+            childAgentPkhs[child.agentId] = childActor.keyHash;
+          }
+          childAgentPkhs[`__idx:${i}`] = childActor.keyHash;
         }
 
         const policyCheck = checkOnChainPublicationPolicy(payload.details);
@@ -1183,6 +1353,7 @@ export function createApp(deps: ApiDependencies): Express {
           return;
         }
 
+        const agentLabel = readAgentLabel(req);
         const requestHash = hashRequestPayload({
           missionId,
           ...payload,
@@ -1196,6 +1367,7 @@ export function createApp(deps: ApiDependencies): Express {
             missionId,
             orgId,
             payload.details,
+            agentLabel,
           ),
           requestHash,
         );
@@ -1335,12 +1507,14 @@ export function createApp(deps: ApiDependencies): Express {
           });
 
           const observedAt = new Date().toISOString();
+          const childIdList = built.data.childIds ?? [];
           if (settlement.data.status === 'CONFIRMED') {
-            const childIdList = built.data.childIds ?? [];
             const childAgentById = new Map<string, string>();
+            const childNameById = new Map<string, string>();
             childIdList.forEach((cid, idx) => {
               const reqChild = payload.children[idx];
-              if (reqChild) childAgentById.set(cid, reqChild.agentId);
+              if (reqChild?.agentId) childAgentById.set(cid, reqChild.agentId);
+              if (reqChild?.name) childNameById.set(cid, reqChild.name);
             });
 
             let parentUpdated = false;
@@ -1353,7 +1527,9 @@ export function createApp(deps: ApiDependencies): Express {
                 mid === parentMission.id
                   ? parentMission.agentId
                   : childAgentById.get(mid);
-              const view = extractMissionViewFromOutput(out, agentId, observedAt);
+              const name =
+                mid === parentMission.id ? parentMission.name : childNameById.get(mid);
+              const view = extractMissionViewFromOutput(out, agentId, observedAt, name);
               if (view) {
                 await deps.store.upsertMission(view);
                 if (mid === parentMission.id) parentUpdated = true;
@@ -1414,7 +1590,36 @@ export function createApp(deps: ApiDependencies): Express {
               : {}),
           });
 
-          sendResult(res, updatedOp);
+          if (!updatedOp.ok) {
+            sendResult(res, updatedOp);
+            return;
+          }
+
+          const childMissions =
+            settlement.data.status === 'CONFIRMED' && childIdList.length > 0
+              ? childIdList.map((cid, idx) => {
+                  const childReq = payload.children[idx]!;
+                  const issued = issueMissionCredential({
+                    req,
+                    orgId,
+                    missionId: cid,
+                    expiryMs: childReq.policy.expiryMs,
+                  });
+                  return {
+                    missionId: cid,
+                    ...(childReq.name ? { name: childReq.name } : {}),
+                    ...issued,
+                  };
+                })
+              : undefined;
+
+          sendResult(
+            res,
+            ok({
+              ...updatedOp.data,
+              ...(childMissions ? { childMissions } : {}),
+            }),
+          );
         } finally {
           deps.store.releaseLocksForOperation(payload.operationId);
         }
@@ -1471,6 +1676,7 @@ export function createApp(deps: ApiDependencies): Express {
         return;
       }
 
+      const agentLabel = readAgentLabel(req);
       const requestHash = hashRequestPayload({
         missionId,
         ...payload,
@@ -1484,6 +1690,7 @@ export function createApp(deps: ApiDependencies): Express {
           missionId,
           orgId,
           payload.details,
+          agentLabel,
         ),
         requestHash,
       );
@@ -1745,6 +1952,7 @@ export function createApp(deps: ApiDependencies): Express {
         return;
       }
 
+      const agentLabel = readAgentLabel(req);
       const requestHash = hashRequestPayload({
         missionId,
         ...payload,
@@ -1758,6 +1966,7 @@ export function createApp(deps: ApiDependencies): Express {
           missionId,
           orgId,
           payload.details,
+          agentLabel,
         ),
         requestHash,
       );
@@ -1838,6 +2047,7 @@ export function createApp(deps: ApiDependencies): Express {
             ? {
                 publishOnChain: true,
                 publicDescription: payload.details.publicDescription,
+                extraDetails: payload.details,
               }
             : {}),
         });
@@ -1911,6 +2121,7 @@ export function createApp(deps: ApiDependencies): Express {
             status: 'CLOSED',
             observedAt,
           });
+          deps.store.revokeMissionCredentials(orgId, mission.id);
           await deps.store.recordFee({
             orgId,
             network: deps.network,
@@ -2003,7 +2214,7 @@ export function createApp(deps: ApiDependencies): Express {
       const ops = await deps.store.listOperations(
         Object.keys(filter).length > 0 ? filter : undefined,
       );
-      if (principal.kind === 'agent') {
+      if (principal.kind === 'mission' || principal.kind === 'agent') {
         const visible = (await visibleMissionIds(principal, queryString(req.query.orgId))) ?? new Set<string>();
         sendResult(res, ok(ops.filter((op) => op.missionId && visible.has(op.missionId))));
         return;
@@ -2034,9 +2245,9 @@ export function createApp(deps: ApiDependencies): Express {
         const op = await deps.store.getOperation(operationId);
         const principal = getPrincipal(res);
         let hidden = false;
-        if (op && (principal.kind === 'owner' || principal.kind === 'agent')) {
+        if (op && (principal.kind === 'client' || principal.kind === 'mission' || principal.kind === 'agent')) {
           hidden = op.orgId !== principal.orgId;
-          if (!hidden && principal.kind === 'agent') {
+          if (!hidden && (principal.kind === 'mission' || principal.kind === 'agent')) {
             const visible = (await visibleMissionIds(principal, queryString(req.query.orgId))) ?? new Set<string>();
             hidden = !op.missionId || !visible.has(op.missionId);
           }
@@ -2055,22 +2266,22 @@ export function createApp(deps: ApiDependencies): Express {
     },
   );
 
-  app.get('/api/owner/wallets', async (req: Request, res: Response, next: NextFunction) => {
+  app.get('/api/client/wallets', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const orgId = queryString(req.query.orgId) ?? defaultOrgId;
-      const ownerWallet = await deps.store.getOwnerWallet(orgId, deps.network);
+      const clientTreasury = await deps.store.getClientTreasury(orgId, deps.network);
 
       let treasuryAddress: Address;
       let ownerPkh: KeyHash;
-      if (ownerWallet) {
-        treasuryAddress = ownerWallet.returnAddress;
-        ownerPkh = ownerWallet.ownerPkh;
+      if (clientTreasury) {
+        treasuryAddress = clientTreasury.returnAddress;
+        ownerPkh = clientTreasury.ownerPkh;
       } else if (orgId === defaultOrgId) {
         const fallbackOwner = resolveOwner();
         if (!fallbackOwner) {
           sendResult(
             res,
-            errCode(ErrorCodes.VALIDATION_ERROR, `No owner wallet linked for org '${orgId}'`),
+            errCode(ErrorCodes.VALIDATION_ERROR, `No Treasury wallet linked for client '${orgId}'`),
           );
           return;
         }
@@ -2079,7 +2290,7 @@ export function createApp(deps: ApiDependencies): Express {
       } else {
         sendResult(
           res,
-          errCode(ErrorCodes.VALIDATION_ERROR, `No owner wallet linked for org '${orgId}'`),
+          errCode(ErrorCodes.VALIDATION_ERROR, `No Treasury wallet linked for client '${orgId}'`),
         );
         return;
       }
@@ -2119,9 +2330,9 @@ export function createApp(deps: ApiDependencies): Express {
     }
   });
 
-  app.post('/api/owner/wallets/link', async (req: Request, res: Response, next: NextFunction) => {
+  app.post('/api/client/wallets/link', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const parsed = LinkOwnerWalletSchema.safeParse(req.body);
+      const parsed = LinkClientTreasurySchema.safeParse(req.body);
       if (!parsed.success) {
         sendResult(
           res,
@@ -2150,7 +2361,7 @@ export function createApp(deps: ApiDependencies): Express {
         defaultOrgId;
 
       await deps.store.ensureOrganization(orgId);
-      const ownerWallet = await deps.store.linkOwnerWallet({
+      const clientTreasury = await deps.store.linkClientTreasury({
         orgId,
         network: payload.network,
         ownerPkh: payload.ownerPkh,
@@ -2159,21 +2370,21 @@ export function createApp(deps: ApiDependencies): Express {
 
       if (!deps.registry.getActorByKeyHash(payload.ownerPkh)) {
         deps.registry.registerActor({
-          actorId: `owner:${orgId}`,
+          actorId: `client:${orgId}`,
           role: 'owner',
           keyHash: payload.ownerPkh,
           address: payload.returnAddress,
-          keyTag: `linked-owner-${orgId}`,
+          keyTag: `linked-client-${orgId}`,
         });
       }
 
-      sendResult(res, ok(ownerWallet));
+      sendResult(res, ok(clientTreasury));
     } catch (error) {
       next(error);
     }
   });
 
-  app.post('/api/owner/sponsor/ensure', async (req: Request, res: Response, next: NextFunction) => {
+  app.post('/api/client/sponsor/ensure', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = EnsureSponsorSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -2228,7 +2439,7 @@ export function createApp(deps: ApiDependencies): Express {
     }
   });
 
-  app.get('/api/owner/fees', async (req: Request, res: Response, next: NextFunction) => {
+  app.get('/api/client/fees', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const orgId = queryString(req.query.orgId) ?? defaultOrgId;
       const [fees, totalFeesPaid] = await Promise.all([
@@ -2278,9 +2489,9 @@ export function createApp(deps: ApiDependencies): Express {
 
       let treasuryAddress: Address | undefined;
       if (treasuryBig > 0n) {
-        const ownerWallet = await deps.store.getOwnerWallet(payload.orgId, deps.network);
-        if (ownerWallet) {
-          treasuryAddress = ownerWallet.returnAddress;
+        const clientTreasury = await deps.store.getClientTreasury(payload.orgId, deps.network);
+        if (clientTreasury) {
+          treasuryAddress = clientTreasury.returnAddress;
         } else if (payload.orgId === defaultOrgId) {
           treasuryAddress = resolveOwner()?.address;
         }
@@ -2289,7 +2500,7 @@ export function createApp(deps: ApiDependencies): Express {
             res,
             errCode(
               ErrorCodes.VALIDATION_ERROR,
-              `No owner wallet linked for org '${payload.orgId}'`,
+              `No Treasury wallet linked for client '${payload.orgId}'`,
             ),
           );
           return;
@@ -2415,7 +2626,7 @@ export function createApp(deps: ApiDependencies): Express {
     }
   });
 
-  app.get('/api/owner/topups', async (req: Request, res: Response, next: NextFunction) => {
+  app.get('/api/client/topups', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const orgId = queryString(req.query.orgId) ?? defaultOrgId;
       const topups = await deps.store.listTopUps(orgId, deps.network);

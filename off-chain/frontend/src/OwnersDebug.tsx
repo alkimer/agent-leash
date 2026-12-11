@@ -81,7 +81,7 @@ function SecretBox({ secret, onDismiss }: { secret: RevealedSecret; onDismiss: (
       {mcpJson && (
         <>
           <div className="debug-kv">
-            <span>Configuración MCP del agente (incluye el token)</span>
+            <span>Configuración MCP (incluye el token)</span>
             <CopyButton id="mcp" text={mcpJson} {...c} />
           </div>
           <pre className="code-block">{mcpJson}</pre>
@@ -134,8 +134,9 @@ export function OwnersView({
     try {
       const res = await api.createOrg(newOrgId.trim(), newName.trim());
       setSecret({
-        title: `API key del cliente ${res.org.orgId}`,
-        credential: res.ownerCredential,
+        title: `TOKEN_CLIENTE de ${res.org.orgId}`,
+        credential: res.clientCredential,
+        ...(res.mcpConfig ? { mcpConfig: res.mcpConfig } : {}),
         apiBaseUrl: res.apiBaseUrl,
       });
       onSuccess(`Cliente ${res.org.orgId} creado con su Treasury y su Sponsor.`);
@@ -246,10 +247,10 @@ export function OwnersView({
                         ? '—'
                         : 'Simulada (no opera en preprod)'}
                   </td>
-                  <td className="mono-dim">{o.treasuryAddress ? truncateMiddle(o.treasuryAddress, 12, 6) : '—'}</td>
+                  <td>{o.treasuryAddress ? truncateMiddle(o.treasuryAddress, 12, 6) : '—'}</td>
                   <td>{o.agentCount}</td>
                   <td>{o.activeMissionCount}</td>
-                  <td>{o.hasOwnerCredential ? 'Emitida' : '—'}</td>
+                  <td>{o.hasClientCredential ? 'Emitida' : '—'}</td>
                   <td className="owners-actions">
                     <button type="button" className="btn btn-sm btn-secondary" onClick={() => onOpenDebug(o.orgId)}>
                       Debug
@@ -287,7 +288,7 @@ export function OwnersView({
               {orgs.length === 0 && (
                 <tr>
                   <td colSpan={9} className="muted-note">
-                    No hay owners.
+                    No hay clientes.
                   </td>
                 </tr>
               )}
@@ -371,15 +372,51 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
     }
   };
 
-  const rotateOwner = async () => {
+  const rotateClient = async () => {
     setBusy(true);
     try {
-      const cred = await api.rotateOwnerCredential(orgId);
-      setSecret({ title: `Nueva API key del cliente ${orgId}`, credential: cred, apiBaseUrl: view?.handoff.apiBaseUrl });
-      onSuccess('API key del cliente emitida. La anterior quedó revocada.');
+      const cred = await api.rotateClientCredential(orgId);
+      setSecret({
+        title: `Nuevo TOKEN_CLIENTE de ${orgId}`,
+        credential: cred,
+        ...(cred.mcpConfig ? { mcpConfig: cred.mcpConfig } : {}),
+        apiBaseUrl: view?.handoff.apiBaseUrl,
+      });
+      onSuccess('TOKEN_CLIENTE emitido. El anterior quedó revocado.');
       await load();
     } catch (err) {
-      onError(err, 'No se pudo emitir la API key');
+      onError(err, 'No se pudo emitir el TOKEN_CLIENTE');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rotateMissionToken = async (missionId: string, label?: string) => {
+    setBusy(true);
+    try {
+      const res = await api.rotateMissionToken(missionId);
+      setSecret({
+        title: `Nuevo TOKEN_MISSION — ${label || truncateMiddle(missionId, 8, 6)}`,
+        credential: res.missionCredential,
+        mcpConfig: res.mcpConfig,
+      });
+      onSuccess(`TOKEN_MISSION emitido para ${label || truncateMiddle(missionId, 8, 6)}. El anterior quedó revocado.`);
+      await load();
+    } catch (err) {
+      onError(err, 'No se pudo emitir el TOKEN_MISSION');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revokeMissionToken = async (missionId: string, label?: string) => {
+    setBusy(true);
+    try {
+      await api.revokeMissionToken(missionId);
+      onSuccess(`TOKEN_MISSION revocado para ${label || truncateMiddle(missionId, 8, 6)}.`);
+      await load();
+    } catch (err) {
+      onError(err, 'No se pudo revocar el TOKEN_MISSION');
     } finally {
       setBusy(false);
     }
@@ -427,9 +464,9 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
         </div>
         {view.simulatedKeys ? (
           <div className="wallet-alert">
-            Las claves de este owner son <strong>simuladas</strong> (creado antes de las claves reales, o modo memoria).
+            Las claves de este cliente son <strong>simuladas</strong> (creado antes de las claves reales, o modo memoria).
             Las direcciones son válidas pero <strong>nadie puede firmar con ellas</strong>: no les envíes tADA. En preprod
-            no puede operar; creá un owner nuevo.
+            no puede operar; creá un cliente nuevo.
           </div>
         ) : (
           <div className="wallet-alert wallet-alert--info">
@@ -501,10 +538,88 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
         </div>
       </div>
 
-      {/* Agents */}
+      {/* Mission Tokens (ADR-002) */}
       <div className="panel">
         <div className="panel-header">
-          <h2>Agentes ({view.agents.length})</h2>
+          <h2>Tokens de misión ({view.missionTokens?.length ?? 0})</h2>
+          <span className="muted-note">
+            Cada misión tiene su propia clave derivada y su <code>TOKEN_MISSION</code> (<code>al_msn_…</code>).
+          </span>
+        </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Misión</th>
+                <th>Estado</th>
+                <th>Reservado</th>
+                <th>Token</th>
+                <th>Vence</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {(view.missionTokens ?? []).map((mt) => (
+                <tr key={mt.missionId}>
+                  <td>
+                    <div>
+                      <strong>{mt.name || truncateMiddle(mt.missionId, 8, 6)}</strong>
+                    </div>
+                    <code className="mono-dim" title={mt.missionId}>
+                      {truncateMiddle(mt.missionId, 8, 6)}
+                    </code>
+                  </td>
+                  <td>
+                    <span className={`status-badge status-badge--${mt.status.toLowerCase()}`}>
+                      {mt.status}
+                    </span>
+                  </td>
+                  <td>{formatLovelaceAsAda(mt.reserved)}</td>
+                  <td className="mono-dim">{mt.credential ? mt.credential.tokenPrefix : 'sin token activo'}</td>
+                  <td className="mono-dim">{new Date(mt.expiryMs).toLocaleString()}</td>
+                  <td className="owners-actions">
+                    {active && mt.status === 'ACTIVE' && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-secondary"
+                          disabled={busy}
+                          onClick={() => void rotateMissionToken(mt.missionId, mt.name)}
+                        >
+                          {mt.credential ? 'Rotar token' : 'Emitir token'}
+                        </button>
+                        {mt.credential && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={busy}
+                            onClick={() => void revokeMissionToken(mt.missionId, mt.name)}
+                          >
+                            Revocar
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {(view.missionTokens?.length ?? 0) === 0 && (
+                <tr>
+                  <td colSpan={6} className="muted-note">
+                    Este cliente todavía no tiene misiones.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Agents (legacy ADR-001) */}
+      {view.agents.length > 0 && (
+      <div className="panel">
+        <div className="panel-header">
+          <h2>Agentes heredados ({view.agents.length})</h2>
         </div>
         {active && (
           <form className="owners-form" onSubmit={(e) => void createAgent(e)}>
@@ -563,7 +678,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
               {view.agents.length === 0 && (
                 <tr>
                   <td colSpan={6} className="muted-note">
-                    Este owner todavía no tiene agentes.
+                    Este cliente todavía no tiene agentes heredados.
                   </td>
                 </tr>
               )}
@@ -571,6 +686,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
           </table>
         </div>
       </div>
+      )}
 
       {/* Handoff */}
       <div className="panel handoff">
@@ -586,44 +702,52 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
             </div>
           </li>
           <li>
-            <strong>API key del cliente</strong> — para el dashboard o la API del cliente (
-            <code>{view.handoff.owner.usage}</code>). Sirve solo para su organización: crear agentes, asignar
-            presupuestos (misiones), cerrarlas y ver saldos.
+            <strong>TOKEN_CLIENTE</strong> — para el dashboard, la API o el MCP del cliente (
+            <code>{view.handoff.client.usage}</code>). Permite crear misiones, cerrarlas y revocar tokens.
+            <div className="wallet-alert" style={{ marginTop: 6 }}>
+              Atención: el <code>TOKEN_CLIENTE</code> controla toda la Treasury del cliente. Usalo solo en un
+              orquestador de confianza; a los agentes trabajadores entregales únicamente un <code>TOKEN_MISSION</code>.
+            </div>
             <div className="debug-kv">
-              <span>Activa</span>
+              <span>Activo</span>
               <code>
-                {view.handoff.owner.credential
-                  ? `${view.handoff.owner.credential.tokenPrefix} (emitida ${new Date(
-                      view.handoff.owner.credential.createdAt,
+                {view.handoff.client.credential
+                  ? `${view.handoff.client.credential.tokenPrefix} (emitido ${new Date(
+                      view.handoff.client.credential.createdAt,
                     ).toLocaleString()})`
-                  : 'ninguna'}
+                  : 'ninguno'}
               </code>
               {active && (
-                <button type="button" className="btn btn-sm btn-secondary" disabled={busy} onClick={() => void rotateOwner()}>
-                  {view.handoff.owner.credential ? 'Rotar API key' : 'Emitir API key'}
+                <button type="button" className="btn btn-sm btn-secondary" disabled={busy} onClick={() => void rotateClient()}>
+                  {view.handoff.client.credential ? 'Rotar TOKEN_CLIENTE' : 'Emitir TOKEN_CLIENTE'}
                 </button>
               )}
             </div>
+            {view.handoff.client.mcpConfig && (
+              <pre className="code-block">{JSON.stringify(view.handoff.client.mcpConfig, null, 2)}</pre>
+            )}
           </li>
           <li>
-            <strong>Por cada agente: su token + la configuración MCP</strong> — el cliente se la da a cada agente. El
-            agente solo puede pagar o delegar dentro de los límites de <em>sus</em> misiones.
-            {view.handoff.agents.length === 0 && <p className="muted-note">Todavía no hay agentes.</p>}
-            {view.handoff.agents.map((a) => {
-              const json = JSON.stringify(a.mcpConfig, null, 2);
+            <strong>Por cada misión: su TOKEN_MISSION + configuración MCP</strong> — el cliente se lo da al agente
+            que ejecutará esa misión. Solo puede pagar o delegar dentro de los límites de <em>esa</em> misión.
+            {(view.handoff.missions?.length ?? 0) === 0 && (
+              <p className="muted-note">Todavía no hay misiones.</p>
+            )}
+            {(view.handoff.missions ?? []).map((m) => {
+              const json = JSON.stringify(m.mcpConfig, null, 2);
               return (
-                <div key={a.agentId} className="handoff-agent">
+                <div key={m.missionId} className="handoff-agent">
                   <div className="debug-kv">
-                    <span>{a.agentId}</span>
-                    <code>{a.credential ? a.credential.tokenPrefix : 'sin token'}</code>
-                    <CopyButton id={`mcp-${a.agentId}`} text={json} {...c} />
+                    <span>{m.name || truncateMiddle(m.missionId, 8, 6)}</span>
+                    <code>{m.credential ? m.credential.tokenPrefix : 'sin token'}</code>
+                    <CopyButton id={`mcp-msn-${m.missionId}`} text={json} {...c} />
                   </div>
                   <pre className="code-block">{json}</pre>
                 </div>
               );
             })}
             <p className="muted-note">
-              El token real se ve solo al crearlo o rotarlo; acá aparece como marcador.
+              El token real se ve solo al crear la misión o rotar su token; acá aparece como marcador.
             </p>
           </li>
         </ol>
@@ -656,13 +780,23 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
             <tbody>
               {view.credentials.map((cr) => (
                 <tr key={cr.credentialId}>
-                  <td>{cr.kind === 'owner' ? 'API key cliente' : 'Token agente'}</td>
-                  <td className="mono-dim">{cr.agentId ?? '—'}</td>
+                  <td>
+                    {cr.kind === 'client'
+                      ? 'TOKEN_CLIENTE'
+                      : cr.kind === 'mission'
+                        ? 'TOKEN_MISSION'
+                        : 'Token agente (legacy)'}
+                  </td>
+                  <td className="mono-dim">
+                    {cr.missionId ? truncateMiddle(cr.missionId, 8, 6) : cr.agentId ?? '—'}
+                  </td>
                   <td className="mono-dim">{cr.tokenPrefix}</td>
                   <td>{new Date(cr.createdAt).toLocaleString()}</td>
                   <td>
                     {cr.revokedAt ? (
                       <span className="status-badge status-badge--closed">Revocada</span>
+                    ) : cr.expiresAt && Date.parse(cr.expiresAt) <= Date.now() ? (
+                      <span className="status-badge status-badge--expired">Expirada</span>
                     ) : (
                       <span className="status-badge status-badge--active">Activa</span>
                     )}
@@ -682,7 +816,7 @@ const ROLE_LABELS: Record<string, string> = {
   treasury: 'Treasury · ADA disponibles',
   sponsor: 'Sponsor · fees + collateral',
   agent: 'Agente · solo firma',
-  'smoke-owner': 'Smoke · owner de prueba',
+  'smoke-owner': 'Smoke · cliente de prueba',
   'smoke-sponsor': 'Smoke · sponsor de prueba',
   'smoke-agent': 'Smoke · agente de prueba',
   'smoke-recipient': 'Smoke · destinatario de prueba',

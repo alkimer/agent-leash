@@ -300,7 +300,7 @@ describe('C03 SQLite Storage, Locks & Risk Exposure', () => {
     store.close();
   });
 
-  it('persists organizations and owner wallets per network', async () => {
+  it('persists organizations and client treasury wallets per network', async () => {
     const store = new SqliteMissionStore(':memory:');
 
     const org1 = await store.ensureOrganization('org-alpha', 'Alpha Corp');
@@ -310,7 +310,7 @@ describe('C03 SQLite Storage, Locks & Risk Exposure', () => {
     const org1Replay = await store.ensureOrganization('org-alpha');
     expect(org1Replay.name).toBe('Alpha Corp');
 
-    const linked = await store.linkOwnerWallet({
+    const linked = await store.linkClientTreasury({
       orgId: 'org-alpha',
       network: 'devnet',
       ownerPkh: '1'.repeat(56),
@@ -319,12 +319,12 @@ describe('C03 SQLite Storage, Locks & Risk Exposure', () => {
     expect(linked.ownerPkh).toBe('1'.repeat(56));
     expect(linked.returnAddress).toBe('addr_test1_owner_devnet');
 
-    const fetched = await store.getOwnerWallet('org-alpha', 'devnet');
+    const fetched = await store.getClientTreasury('org-alpha', 'devnet');
     expect(fetched?.returnAddress).toBe('addr_test1_owner_devnet');
-    expect(await store.getOwnerWallet('org-alpha', 'preprod')).toBeNull();
+    expect(await store.getClientTreasury('org-alpha', 'preprod')).toBeNull();
 
-    // Updating owner wallet for same (org, network) replaces it cleanly
-    const updated = await store.linkOwnerWallet({
+    // Updating client treasury wallet for same (org, network) replaces it cleanly
+    const updated = await store.linkClientTreasury({
       orgId: 'org-alpha',
       network: 'devnet',
       ownerPkh: '2'.repeat(56),
@@ -671,5 +671,62 @@ describe('C03 SQLite Storage, Locks & Risk Exposure', () => {
     expect(betaOps[0]?.details?.description).toBe('Compute inference');
 
     store.close();
+  });
+
+  it('migrates legacy 006 api_credentials (owner/al_own_) via 009_client_and_mission_tokens', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-leash-c03-009-'));
+    const dbPath = path.join(tmpDir, 'legacy006.sqlite');
+    try {
+      const legacyDb = new Database(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+        CREATE TABLE organizations (org_id TEXT PRIMARY KEY, name TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE api_credentials (
+          credential_id TEXT PRIMARY KEY,
+          org_id TEXT NOT NULL REFERENCES organizations(org_id),
+          kind TEXT NOT NULL CHECK (kind IN ('owner', 'agent')),
+          agent_id TEXT,
+          token_hash TEXT NOT NULL UNIQUE,
+          token_prefix TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          revoked_at TEXT
+        );
+      `);
+      legacyDb.prepare(`INSERT INTO organizations VALUES ('fravega', 'Fravega', '2026-01-01', '2026-01-01')`).run();
+      legacyDb.prepare(
+        `INSERT INTO api_credentials VALUES ('c1', 'fravega', 'owner', NULL, 'hash-old-own', 'al_own_abc…', '2026-01-01', NULL)`,
+      ).run();
+      legacyDb.close();
+
+      const store = new SqliteMissionStore(dbPath);
+      const mig = store.db
+        .prepare(`SELECT version FROM schema_migrations WHERE version = ?`)
+        .get('009_client_and_mission_tokens') as { version: string } | undefined;
+      expect(mig?.version).toBe('009_client_and_mission_tokens');
+
+      // Legacy al_own_ credential migrated to kind='client' and marked revoked
+      const creds = store.listCredentials('fravega');
+      expect(creds).toHaveLength(1);
+      expect(creds[0]?.kind).toBe('client');
+      expect(creds[0]?.revokedAt).toBeDefined();
+      expect(store.findActiveCredentialByHash('hash-old-own')).toBeNull();
+
+      // New mission credential works
+      const mCred = store.issueCredential({
+        credentialId: 'c2',
+        orgId: 'fravega',
+        kind: 'mission',
+        missionId: 'm'.repeat(64),
+        tokenHash: 'hash-msn-1',
+        tokenPrefix: 'al_msn_xyz…',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      expect(mCred.kind).toBe('mission');
+      expect(mCred.missionId).toBe('m'.repeat(64));
+      expect(store.findActiveCredentialByHash('hash-msn-1')?.kind).toBe('mission');
+      store.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

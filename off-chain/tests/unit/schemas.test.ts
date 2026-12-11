@@ -86,6 +86,21 @@ describe('Shared Zod Schemas (C00)', () => {
     });
     expect(rootRes.success).toBe(true);
 
+    const rootNoAgent = RootRequestSchema.safeParse({
+      operationId: VALID_UUID,
+      ownerAddress: VALID_ADDR_1,
+      name: 'Compras Q4',
+      amount: '100000000',
+      policy: {
+        maxPayment: '10000000',
+        recipients: [VALID_ADDR_2],
+        expiryMs: 4070908800000,
+        mayDelegate: true,
+        maxDepth: 3,
+      },
+    });
+    expect(rootNoAgent.success).toBe(true);
+
     const childTemplate = {
       agentId: 'agent-b',
       amount: '20000000',
@@ -96,6 +111,17 @@ describe('Shared Zod Schemas (C00)', () => {
         mayDelegate: true,
       },
     };
+    const childNamed = {
+      name: 'Sub-misión Compras',
+      amount: '20000000',
+      policy: {
+        maxPayment: '5000000',
+        recipients: [VALID_ADDR_2],
+        expiryMs: 4070908800000,
+        mayDelegate: true,
+      },
+    };
+    expect(DelegateRequestSchema.safeParse({ operationId: VALID_UUID, children: [childNamed] }).success).toBe(true);
     expect(DelegateRequestSchema.safeParse({ operationId: VALID_UUID, children: [childTemplate] }).success).toBe(true);
     expect(DelegateRequestSchema.safeParse({ operationId: VALID_UUID, children: [] }).success).toBe(false);
     expect(

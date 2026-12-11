@@ -95,7 +95,7 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     store = new SqliteMissionStore(':memory:');
 
     // Provision org-a (accountIndex 1) and org-b (accountIndex 2)
-    await store.linkOwnerWallet({
+    await store.linkClientTreasury({
       orgId: 'org-a',
       network: 'devnet',
       ownerPkh: TEST_ACTORS.O.keyHash,
@@ -116,7 +116,7 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     });
     orgASponsorAddress = sponsorA.sponsorAddress;
 
-    await store.linkOwnerWallet({
+    await store.linkClientTreasury({
       orgId: 'org-b',
       network: 'devnet',
       ownerPkh: OWNER_B_KEY_HASH,
@@ -167,10 +167,10 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
   it('1. provisions isolated org-a (accountIndex 1) and org-b (accountIndex 2) with live balances', async () => {
     const [resA, resB] = await Promise.all([
       getJson<{ ok: boolean; data: ClientWalletsView }>(
-        '/api/owner/wallets?orgId=org-a',
+        '/api/client/wallets?orgId=org-a',
       ),
       getJson<{ ok: boolean; data: ClientWalletsView }>(
-        '/api/owner/wallets?orgId=org-b',
+        '/api/client/wallets?orgId=org-b',
       ),
     ]);
 
@@ -244,10 +244,10 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     // Check live balance increase on org-a, and org-b unchanged
     const [resA, resB] = await Promise.all([
       getJson<{ ok: boolean; data: ClientWalletsView }>(
-        '/api/owner/wallets?orgId=org-a',
+        '/api/client/wallets?orgId=org-a',
       ),
       getJson<{ ok: boolean; data: ClientWalletsView }>(
-        '/api/owner/wallets?orgId=org-b',
+        '/api/client/wallets?orgId=org-b',
       ),
     ]);
 
@@ -277,7 +277,7 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     expect(secondTopup.status).toBe(200);
 
     const afterSecond = await getJson<{ ok: boolean; data: ClientWalletsView }>(
-      '/api/owner/wallets?orgId=org-a',
+      '/api/client/wallets?orgId=org-a',
     );
     orgATreasuryBeforeCreate = BigInt(
       afterSecond.json.data.treasury.confirmedLovelace,
@@ -316,10 +316,10 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
 
     const [resA, resB] = await Promise.all([
       getJson<{ ok: boolean; data: ClientWalletsView }>(
-        '/api/owner/wallets?orgId=org-a',
+        '/api/client/wallets?orgId=org-a',
       ),
       getJson<{ ok: boolean; data: ClientWalletsView }>(
-        '/api/owner/wallets?orgId=org-b',
+        '/api/client/wallets?orgId=org-b',
       ),
     ]);
 
@@ -342,9 +342,9 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     );
   });
 
-  it('4. Delegate and Pay deduct fees from org-a Sponsor and record fee_records in GET /api/owner/fees', async () => {
+  it('4. Delegate and Pay deduct fees from org-a Sponsor and record fee_records in GET /api/client/fees', async () => {
     const beforeOps = await getJson<{ ok: boolean; data: ClientWalletsView }>(
-      '/api/owner/wallets?orgId=org-a',
+      '/api/client/wallets?orgId=org-a',
     );
     const sponsorBefore = BigInt(beforeOps.json.data.sponsor!.confirmedLovelace);
 
@@ -388,7 +388,7 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     }
 
     const afterOps = await getJson<{ ok: boolean; data: ClientWalletsView }>(
-      '/api/owner/wallets?orgId=org-a',
+      '/api/client/wallets?orgId=org-a',
     );
     const sponsorAfter = BigInt(afterOps.json.data.sponsor!.confirmedLovelace);
     expect(sponsorAfter).toBeLessThan(sponsorBefore);
@@ -397,11 +397,11 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
       getJson<{
         ok: boolean;
         data: { orgId: string; fees: FeeRecord[]; totalFeesPaid: string };
-      }>('/api/owner/fees?orgId=org-a'),
+      }>('/api/client/fees?orgId=org-a'),
       getJson<{
         ok: boolean;
         data: { orgId: string; fees: FeeRecord[]; totalFeesPaid: string };
-      }>('/api/owner/fees?orgId=org-b'),
+      }>('/api/client/fees?orgId=org-b'),
     ]);
 
     expect(feesA.status).toBe(200);
@@ -476,7 +476,7 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     const walletsBeforeClose = await getJson<{
       ok: boolean;
       data: ClientWalletsView;
-    }>('/api/owner/wallets?orgId=org-a');
+    }>('/api/client/wallets?orgId=org-a');
     expect(walletsBeforeClose.json.data.sponsor?.utxoCount).toBe(0);
     expect(walletsBeforeClose.json.data.sponsor?.confirmedLovelace).toBe('0');
 
@@ -500,7 +500,7 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     const walletsAfterClose = await getJson<{
       ok: boolean;
       data: ClientWalletsView;
-    }>('/api/owner/wallets?orgId=org-a');
+    }>('/api/client/wallets?orgId=org-a');
     const treasuryAfterClose = BigInt(
       walletsAfterClose.json.data.treasury.confirmedLovelace,
     );

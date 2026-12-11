@@ -1,30 +1,39 @@
 /**
  * C06 — MCP over Streamable HTTP (remote connector), e.g. https://mcp-agentleash.neurentia.tech/mcp
  *
- * Stateless: every POST /mcp builds a fresh MCP server bound to the caller's own agent token
- * (`Authorization: Bearer al_agt_…`). The token is forwarded as-is to the REST API, which already
- * restricts an agent to its own missions (pay/delegate/read). Only agent tokens are accepted:
- * owner and admin tokens are refused, so this endpoint can never act as admin.
+ * Stateless: every POST /mcp builds a fresh MCP server bound to the caller's token:
+ *  - `Authorization: Bearer al_cli_…` (TOKEN_CLIENTE) → client orchestrator tools
+ *  - `Authorization: Bearer al_msn_…` (TOKEN_MISSION) → mission execution/delegation tools
+ *
+ * Admin (`al_adm_…`), legacy (`al_own_…` / `al_agt_…`), and missing tokens are refused.
+ * Optional header `x-agent-label` is forwarded for operation audit logs.
  *
  * Env: MCP_HTTP_HOST (127.0.0.1), MCP_HTTP_PORT (3102), AGENT_LEASH_API_URL (http://127.0.0.1:3101/api)
  */
 
 import express, { type Request, type Response } from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { createMcpServer } from './server.js';
+import { createMcpServer, type McpTokenKind } from './server.js';
 
-const AGENT_TOKEN_RE = /^al_agt_[A-Za-z0-9_-]{16,}$/;
-const VALIDATION_TTL_MS = 60_000;
+const CLIENT_TOKEN_RE = /^al_cli_[A-Za-z0-9_-]{16,}$/;
+const MISSION_TOKEN_RE = /^al_msn_[A-Za-z0-9_-]{16,}$/;
+const VALIDATION_TTL_MS = 30_000;
 
 export interface McpHttpOptions {
   apiUrl: string;
-  /** Verify the token against the API (GET /missions); injectable for tests. */
+  /** Verify the token against the API (`GET /auth/whoami`); injectable for tests. */
   validateToken?: (token: string) => Promise<boolean>;
 }
 
 function bearer(req: Request): string | undefined {
   const header = req.header('authorization') ?? '';
   return header.startsWith('Bearer ') ? header.slice(7).trim() : undefined;
+}
+
+function resolveTokenKind(token: string): McpTokenKind | null {
+  if (CLIENT_TOKEN_RE.test(token)) return 'client';
+  if (MISSION_TOKEN_RE.test(token)) return 'mission';
+  return null;
 }
 
 function jsonRpcError(res: Response, status: number, message: string): void {
@@ -40,10 +49,15 @@ export function createMcpHttpApp(options: McpHttpOptions): express.Express {
   const validate =
     options.validateToken ??
     (async (token: string) => {
-      const res = await fetch(`${options.apiUrl.replace(/\/+$/, '')}/missions`, {
+      const res = await fetch(`${options.apiUrl.replace(/\/+$/, '')}/auth/whoami`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      return res.ok;
+      if (!res.ok) return false;
+      const body = (await res.json()) as { ok?: boolean; data?: { kind?: string } };
+      return (
+        body?.ok === true &&
+        (body.data?.kind === 'client' || body.data?.kind === 'mission')
+      );
     });
 
   const isValid = async (token: string): Promise<boolean> => {
@@ -61,18 +75,29 @@ export function createMcpHttpApp(options: McpHttpOptions): express.Express {
 
   app.post('/mcp', async (req: Request, res: Response) => {
     const token = bearer(req);
-    if (!token || !AGENT_TOKEN_RE.test(token)) {
+    const tokenKind = token ? resolveTokenKind(token) : null;
+    if (!token || !tokenKind) {
       res.setHeader('WWW-Authenticate', 'Bearer realm="agent-leash-mcp"');
-      jsonRpcError(res, 401, 'Agent token required: Authorization: Bearer al_agt_…');
+      jsonRpcError(
+        res,
+        401,
+        'Client or mission token required: Authorization: Bearer al_cli_… | al_msn_…',
+      );
       return;
     }
     try {
       if (!(await isValid(token))) {
         res.setHeader('WWW-Authenticate', 'Bearer realm="agent-leash-mcp", error="invalid_token"');
-        jsonRpcError(res, 401, 'Invalid, revoked or archived agent token');
+        jsonRpcError(res, 401, 'Invalid, revoked or expired token');
         return;
       }
-      const server = createMcpServer({ apiUrl: options.apiUrl, agentToken: token });
+      const agentLabel = req.header('x-agent-label')?.trim() || undefined;
+      const server = createMcpServer({
+        apiUrl: options.apiUrl,
+        token,
+        tokenKind,
+        ...(agentLabel ? { agentLabel } : {}),
+      });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,

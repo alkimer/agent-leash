@@ -25,3 +25,5 @@ against: if the code and the spec disagree, one of them is wrong.
   generated project. Replace it with your own protocol's spec.
 - [`mission.md`](mission.md): the Agent-Leash mission protocol (budgets,
   agents, delegation, close) enforced by `on-chain/validators/mission.ak`.
+- [`clients.md`](clients.md): custodial client wallets, `TOKEN_CLIENTE` /
+  `TOKEN_MISSION` lifecycle, access scoping, and invariants (`CLI-01..09`).

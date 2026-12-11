@@ -13,9 +13,12 @@ allowlist, expiry), may split it into stricter **child missions**, and only the
 owner may close it and recover the remainder. A **sponsor** pays network fees
 and collateral so neither the agent nor the mission budget pays them.
 
-Under the custodial model ([ADR-001](../docs/adr/ADR-001-modelo-custodio.md))
-the owner key is a per-client Treasury key held by Agent-Leash; the validator
-does not change with that decision, it only sees keys.
+Under the custodial model ([ADR-001](../docs/adr/ADR-001-modelo-custodio.md),
+[ADR-002](../docs/adr/ADR-002-tokens-por-mision.md))
+`owner_pkh` / `owner_return_address` denote the per-client Treasury key held by
+Agent-Leash, and `agent_pkh` is a per-mission key derived automatically for each
+mission token (`TOKEN_MISSION`); the validator does not change with those
+decisions, it only sees keys. See [`clients.md`](clients.md).
 
 ## Actors
 

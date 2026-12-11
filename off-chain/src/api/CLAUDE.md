@@ -5,9 +5,10 @@
 ## Responsabilidad y alcance (P0)
 - **Propiedad:** `off-chain/src/api/` (servidor Express, validación Zod, middleware de auth local por bearer token, casos de uso y manejo de errores `ApiError` / `Result<T>`).
 - **Flujos expuestos:**
-  - Salud, manifest público por red y árbol/detalle de misiones (`GET`).
-  - `CreateRoot` y `Close` firmados por la API con la Treasury custodiada del owner (ADR-001; en preprod vía `real-engine.ts`).
-  - Operaciones autónomas de agente: `Pay`, `Delegate`, y `Purchase` (delegado a `C05` cuando `X402_ENABLED=true`).
+  - Salud, manifest público por red, `GET /api/auth/whoami` y árbol/detalle de misiones (`GET`).
+  - `CreateRoot` y `Close` firmados por la API con la Treasury custodiada del cliente (ADR-001/002; en preprod vía `real-engine.ts`). `CreateRoot` deriva una clave por misión y emite `TOKEN_MISSION` (`al_msn_…`).
+  - Operaciones autónomas de misión: `Pay`, `Delegate` (emite un `TOKEN_MISSION` por cada hija), y `Purchase` (delegado a `C05` cuando `X402_ENABLED=true`).
+  - Gestión de tokens de misión: `POST /api/missions/:id/token` (rotar) y `POST /api/missions/:id/token/revoke` (revocar).
   - Consulta de operaciones, reconciliación y exposición financiera.
 
 ## Reglas de seguridad

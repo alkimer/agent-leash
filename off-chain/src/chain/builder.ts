@@ -24,7 +24,12 @@ import {
   type Result,
   type RootRequest,
 } from '../shared/index.js';
-import { CIP20_LABEL, buildCip20Metadata, type Cip20Metadata } from './cip20.js';
+import {
+  CIP20_LABEL,
+  buildCip20Metadata,
+  type Cip20ExtraDetails,
+  type Cip20Metadata,
+} from './cip20.js';
 import {
   DEFAULT_POLICY_ID,
   DEFAULT_SCRIPT_ADDRESS,
@@ -77,6 +82,7 @@ export interface BuildCreateRootParams {
   feeLovelace?: Lovelace;
   publishOnChain?: boolean;
   publicDescription?: string;
+  extraDetails?: Cip20ExtraDetails;
   existingMetadata?: Record<string, unknown>;
 }
 
@@ -93,6 +99,7 @@ export interface BuildPayParams {
   feeLovelace?: Lovelace;
   publishOnChain?: boolean;
   publicDescription?: string;
+  extraDetails?: Cip20ExtraDetails;
   existingMetadata?: Record<string, unknown>;
 }
 
@@ -110,6 +117,7 @@ export interface BuildDelegateParams {
   feeLovelace?: Lovelace;
   publishOnChain?: boolean;
   publicDescription?: string;
+  extraDetails?: Cip20ExtraDetails;
   existingMetadata?: Record<string, unknown>;
 }
 
@@ -129,6 +137,7 @@ export interface BuildCloseParams {
   operationId?: string;
   publishOnChain?: boolean;
   publicDescription?: string;
+  extraDetails?: Cip20ExtraDetails;
   existingMetadata?: Record<string, unknown>;
 }
 
@@ -268,6 +277,7 @@ function resolveOptionalCip20Metadata(options: {
   type: string;
   publishOnChain?: boolean;
   publicDescription?: string;
+  extraDetails?: Cip20ExtraDetails;
   existingMetadata?: Record<string, unknown>;
   fallbackMetadata?: Cip20Metadata;
 }): Result<Cip20Metadata | undefined> {
@@ -298,6 +308,7 @@ function resolveOptionalCip20Metadata(options: {
     options.operationId,
     options.type,
     options.publicDescription,
+    options.extraDetails,
   );
 }
 
@@ -373,6 +384,7 @@ export function buildCreateRootTx(params: BuildCreateRootParams): Result<BuiltTx
     type: 'CREATE_ROOT',
     publishOnChain: params.publishOnChain ?? request.details?.publishOnChain,
     publicDescription: params.publicDescription ?? request.details?.publicDescription,
+    extraDetails: params.extraDetails ?? request.details,
     existingMetadata: params.existingMetadata,
   });
   if (!metadataRes.ok) {
@@ -589,6 +601,7 @@ export function buildPayTx(params: BuildPayParams): Result<BuiltTx> {
     type: 'PAY',
     publishOnChain: params.publishOnChain ?? request.details?.publishOnChain,
     publicDescription: params.publicDescription ?? request.details?.publicDescription,
+    extraDetails: params.extraDetails ?? request.details,
     existingMetadata: params.existingMetadata,
   });
   if (!metadataRes.ok) {
@@ -739,11 +752,13 @@ export function buildDelegateTx(params: BuildDelegateParams): Result<BuiltTx> {
       }
     }
 
-    const childAgentPkh = childAgentPkhs[child.agentId];
+    const childAgentPkh =
+      (child.agentId ? childAgentPkhs[child.agentId] : undefined) ??
+      childAgentPkhs[`__idx:${i}`];
     if (!childAgentPkh) {
       return errCode(
         ErrorCodes.UNKNOWN_AGENT,
-        `Missing keyHash for child agent '${child.agentId}'`,
+        `Missing keyHash for child agent '${child.agentId ?? `#${i}`}'`,
       );
     }
     if (
@@ -852,6 +867,7 @@ export function buildDelegateTx(params: BuildDelegateParams): Result<BuiltTx> {
     type: 'DELEGATE',
     publishOnChain: params.publishOnChain ?? request.details?.publishOnChain,
     publicDescription: params.publicDescription ?? request.details?.publicDescription,
+    extraDetails: params.extraDetails ?? request.details,
     existingMetadata: params.existingMetadata,
   });
   if (!metadataRes.ok) {
@@ -982,6 +998,7 @@ export function buildCloseTx(params: BuildCloseParams): Result<BuiltTx> {
     type: 'CLOSE',
     publishOnChain: params.publishOnChain,
     publicDescription: params.publicDescription,
+    extraDetails: params.extraDetails,
     existingMetadata: params.existingMetadata,
     fallbackMetadata: params.metadata,
   });

@@ -30,7 +30,7 @@ import {
   type Result,
   type RootRequest,
 } from '../shared/index.js';
-import { buildCip20Metadata, CIP20_LABEL } from './cip20.js';
+import { buildCip20Metadata, CIP20_LABEL, type Cip20ExtraDetails } from './cip20.js';
 import type { MissionDatum } from './codec.js';
 import {
   deriveOnChainChildMissionId,
@@ -351,10 +351,14 @@ export async function buildMeshCreateRootTx(
   }
 
   if (params.request.details?.publishOnChain && params.request.details.publicDescription) {
-    const cip20 = buildCip20Metadata('create_root', params.request.details.publicDescription);
-    if (cip20.ok) {
-      tx.metadataValue(CIP20_LABEL, cip20.data['674']);
-    }
+    const cip20 = buildCip20Metadata(
+      params.request.operationId,
+      'CREATE_ROOT',
+      params.request.details.publicDescription,
+      params.request.details,
+    );
+    if (!cip20.ok) return cip20;
+    tx.metadataValue(CIP20_LABEL, cip20.data['674']);
   }
 
   tx.requiredSignerHash(ownerPkh)
@@ -450,10 +454,14 @@ export async function buildMeshPayTx(params: MeshPayParams): Promise<Result<Mesh
     .txOut(params.request.recipient, [{ unit: 'lovelace', quantity: payAmount.toString() }]);
 
   if (params.request.details?.publishOnChain && params.request.details.publicDescription) {
-    const cip20 = buildCip20Metadata('pay', params.request.details.publicDescription);
-    if (cip20.ok) {
-      tx.metadataValue(CIP20_LABEL, cip20.data['674']);
-    }
+    const cip20 = buildCip20Metadata(
+      params.request.operationId,
+      'PAY',
+      params.request.details.publicDescription,
+      params.request.details,
+    );
+    if (!cip20.ok) return cip20;
+    tx.metadataValue(CIP20_LABEL, cip20.data['674']);
   }
 
   tx.requiredSignerHash(params.missionDatum.agentPkh)
@@ -560,11 +568,13 @@ export async function buildMeshDelegateTx(
     const childId = deriveOnChainChildMissionId(params.parentUtxo.ref, i);
     childIds.push(childId);
 
-    const childAgentPkh = params.childAgentPkhs[childReq.agentId];
+    const childAgentPkh =
+      (childReq.agentId ? params.childAgentPkhs[childReq.agentId] : undefined) ??
+      params.childAgentPkhs[`__idx:${i}`];
     if (!childAgentPkh) {
       return errCode(
         ErrorCodes.VALIDATION_ERROR,
-        `Missing agent keyHash for child agent '${childReq.agentId}'`,
+        `Missing agent keyHash for child agent '${childReq.agentId ?? `#${i}`}'`,
       );
     }
 
@@ -600,10 +610,14 @@ export async function buildMeshDelegateTx(
   }
 
   if (params.request.details?.publishOnChain && params.request.details.publicDescription) {
-    const cip20 = buildCip20Metadata('delegate', params.request.details.publicDescription);
-    if (cip20.ok) {
-      tx.metadataValue(CIP20_LABEL, cip20.data['674']);
-    }
+    const cip20 = buildCip20Metadata(
+      params.request.operationId,
+      'DELEGATE',
+      params.request.details.publicDescription,
+      params.request.details,
+    );
+    if (!cip20.ok) return cip20;
+    tx.metadataValue(CIP20_LABEL, cip20.data['674']);
   }
 
   tx.requiredSignerHash(params.parentDatum.agentPkh)
@@ -623,8 +637,10 @@ export interface MeshCloseParams {
   missionUtxo: ChainUtxo;
   sponsorAddress: Address;
   sponsorUtxos: ChainUtxo[];
+  operationId?: string;
   publicDescription?: string;
   publishOnChain?: boolean;
+  extraDetails?: Cip20ExtraDetails;
   blueprintPath?: string;
 }
 
@@ -686,10 +702,14 @@ export async function buildMeshCloseTx(params: MeshCloseParams): Promise<Result<
     ]);
 
   if (params.publishOnChain && params.publicDescription) {
-    const cip20 = buildCip20Metadata('close', params.publicDescription);
-    if (cip20.ok) {
-      tx.metadataValue(CIP20_LABEL, cip20.data['674']);
-    }
+    const cip20 = buildCip20Metadata(
+      params.operationId ?? params.mission.id,
+      'CLOSE',
+      params.publicDescription,
+      params.extraDetails,
+    );
+    if (!cip20.ok) return cip20;
+    tx.metadataValue(CIP20_LABEL, cip20.data['674']);
   }
 
   tx.requiredSignerHash(params.missionDatum.ownerPkh)

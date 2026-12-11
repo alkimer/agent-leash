@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS missions (
   id TEXT PRIMARY KEY,
   root_id TEXT NOT NULL,
   parent_id TEXT,
+  name TEXT,
   owner_pkh TEXT NOT NULL,
   owner_return_address TEXT NOT NULL,
   sponsor_address TEXT NOT NULL,
@@ -180,16 +181,19 @@ CREATE TABLE IF NOT EXISTS treasury_wallets (
   UNIQUE(network, root_ref, account_index)
 );
 
--- API credentials handed to owners (one active per org) and agents (one active per agent).
+-- API credentials handed to clients (one active per org) and missions (one active per mission).
+-- Legacy agent credentials ('agent') are kept for backward compatibility.
 -- Only the SHA-256 hash of the token is stored; the plaintext is shown once at issuance.
 CREATE TABLE IF NOT EXISTS api_credentials (
   credential_id TEXT PRIMARY KEY,
   org_id TEXT NOT NULL REFERENCES organizations(org_id),
-  kind TEXT NOT NULL CHECK (kind IN ('owner', 'agent')),
+  kind TEXT NOT NULL CHECK (kind IN ('client', 'mission', 'agent')),
   agent_id TEXT,
+  mission_id TEXT,
   token_hash TEXT NOT NULL UNIQUE,
   token_prefix TEXT NOT NULL,
   created_at TEXT NOT NULL,
+  expires_at TEXT,
   revoked_at TEXT
 );
 
@@ -262,6 +266,7 @@ const OPERATION_METADATA_MIGRATION_VERSION = '005_operation_metadata';
 const OWNERS_CREDENTIALS_MIGRATION_VERSION = '006_owners_credentials';
 const KEY_ROOTS_MIGRATION_VERSION = '007_custodial_key_roots';
 const HOUSE_WALLETS_MIGRATION_VERSION = '008_house_wallets';
+const CLIENT_MISSION_TOKENS_MIGRATION_VERSION = '009_client_and_mission_tokens';
 
 function addMissingColumns(
   db: SqliteDatabase,
@@ -280,6 +285,7 @@ function addMissingColumns(
 
 const OPERATION_METADATA_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
   { name: 'org_id', ddl: 'org_id TEXT' },
+  { name: 'agent_label', ddl: 'agent_label TEXT' },
   { name: 'details_json', ddl: 'details_json TEXT' },
   { name: 'publication_requested', ddl: 'publication_requested INTEGER NOT NULL DEFAULT 0' },
   { name: 'publication_state', ddl: "publication_state TEXT NOT NULL DEFAULT 'NOT_REQUESTED'" },
@@ -375,7 +381,66 @@ export function applySchema(db: SqliteDatabase): void {
   ]);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_agents_org_id ON agents(org_id)`);
 
+  // 009_client_and_mission_tokens: free-text mission name + client/mission credentials
+  addMissingColumns(db, 'missions', [{ name: 'name', ddl: 'name TEXT' }]);
+
   const now = new Date().toISOString();
+  const has009 = db
+    .prepare(`SELECT 1 FROM schema_migrations WHERE version = ?`)
+    .get(CLIENT_MISSION_TOKENS_MIGRATION_VERSION);
+  if (!has009) {
+    const tableRow = db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_credentials'`)
+      .get() as { sql: string } | undefined;
+    const needsRebuild =
+      tableRow?.sql &&
+      (!tableRow.sql.includes("'client'") ||
+        !tableRow.sql.includes('mission_id') ||
+        !tableRow.sql.includes('expires_at'));
+    if (needsRebuild) {
+      const migrateCreds = db.transaction(() => {
+        db.exec(`
+          CREATE TABLE api_credentials_v2 (
+            credential_id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL REFERENCES organizations(org_id),
+            kind TEXT NOT NULL CHECK (kind IN ('client', 'mission', 'agent')),
+            agent_id TEXT,
+            mission_id TEXT,
+            token_hash TEXT NOT NULL UNIQUE,
+            token_prefix TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT,
+            revoked_at TEXT
+          );
+          INSERT INTO api_credentials_v2 (
+            credential_id, org_id, kind, agent_id, mission_id,
+            token_hash, token_prefix, created_at, expires_at, revoked_at
+          )
+          SELECT
+            credential_id,
+            org_id,
+            CASE WHEN kind = 'owner' THEN 'client' ELSE kind END,
+            agent_id,
+            NULL,
+            token_hash,
+            token_prefix,
+            created_at,
+            NULL,
+            CASE
+              WHEN token_prefix LIKE 'al_own_%' AND revoked_at IS NULL THEN '${now}'
+              ELSE revoked_at
+            END
+          FROM api_credentials;
+          DROP TABLE api_credentials;
+          ALTER TABLE api_credentials_v2 RENAME TO api_credentials;
+          CREATE INDEX IF NOT EXISTS idx_api_credentials_org ON api_credentials(org_id, kind);
+        `);
+      });
+      migrateCreds();
+    }
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_api_credentials_mission ON api_credentials(mission_id)`);
+
   const insertMigration = db.prepare(
     `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
   );
@@ -387,6 +452,7 @@ export function applySchema(db: SqliteDatabase): void {
   insertMigration.run(OWNERS_CREDENTIALS_MIGRATION_VERSION, now);
   insertMigration.run(KEY_ROOTS_MIGRATION_VERSION, now);
   insertMigration.run(HOUSE_WALLETS_MIGRATION_VERSION, now);
+  insertMigration.run(CLIENT_MISSION_TOKENS_MIGRATION_VERSION, now);
 
   const insertConfig = db.prepare(
     `INSERT OR IGNORE INTO runtime_config (key, value, description, updated_at) VALUES (?, ?, ?, ?)`,

@@ -48,6 +48,37 @@ describe('C02 CIP-20 optional descriptive metadata & reconciliation', () => {
       ]);
     }
 
+    const withExtra = buildCip20Metadata(
+      '550e8400-e29b-41d4-a716-446655440000',
+      'PAY',
+      'Análisis satelital',
+      {
+        category: 'Data Processing',
+        reference: 'TASK-0042',
+        provider: 'Satellite API',
+        invoiceId: 'INV-2026-001',
+      },
+    );
+    expect(withExtra.ok).toBe(true);
+    if (withExtra.ok) {
+      expect(withExtra.data['674'].msg).toEqual([
+        'Agent-Leash',
+        'operation:550e8400-e29b-41d4-a716-446655440000',
+        'type:PAY',
+        'description:Análisis satelital',
+        'category:Data Processing',
+        'reference:TASK-0042',
+        'provider:Satellite API',
+        'invoiceId:INV-2026-001',
+      ]);
+    }
+
+    // Extra field exceeding 64 bytes with prefix ('reference:' 10 + 55 = 65 > 64) -> rejected
+    const tooLongRef = buildCip20Metadata('op-1', 'PAY', 'ok', {
+      reference: 'r'.repeat(55),
+    });
+    expect(tooLongRef.ok).toBe(false);
+
     // 53 ASCII bytes -> 'description:' (12) + 53 = 65 UTF-8 bytes > 64 -> rejected
     const tooLongAscii = buildCip20Metadata('op-1', 'PAY', 'a'.repeat(53));
     expect(tooLongAscii.ok).toBe(false);

@@ -17,4 +17,5 @@
 ## Fronteras (trabajo en paralelo)
 - Comunicarse únicamente con `C04` vía HTTP (`/api/...`); no construir transacciones ni leer SQLite desde el frontend.
 
-- **Nombre en la UI:** la pestaña y los textos dicen **Clients / cliente** (antes "Owners"). En el código, la API y la base el concepto sigue siendo `org`/`owner` (decisión del 11/12/2026, solo renombre visible).
+- **Nombre en la UI y código:** se usa **Clients / cliente** (`client`) en UI, API y docs (ADR-002). Solo los campos del datum on-chain (`owner_pkh`, `owner_return_address`) conservan su nombre por estabilidad del blueprint.
+- **Tokens por misión (ADR-002):** `CreateRoot` pide **Nombre de la misión** (sin selector de agente) y muestra el `TOKEN_MISSION` (`al_msn_…`) + configuración MCP una sola vez en un modal. `Delegate` emite un `TOKEN_MISSION` distinto por cada sub-misión.

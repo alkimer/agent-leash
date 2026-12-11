@@ -91,7 +91,7 @@ describe('Integration: Metadata & Audit (MD-T01..MD-T27)', () => {
 
     store = new SqliteMissionStore(':memory:');
 
-    await store.linkOwnerWallet({
+    await store.linkClientTreasury({
       orgId: 'org-a',
       network: 'devnet',
       ownerPkh: TEST_ACTORS.O.keyHash,
@@ -112,7 +112,7 @@ describe('Integration: Metadata & Audit (MD-T01..MD-T27)', () => {
     });
     orgASponsorAddress = sponsorA.sponsorAddress;
 
-    await store.linkOwnerWallet({
+    await store.linkClientTreasury({
       orgId: 'org-b',
       network: 'devnet',
       ownerPkh: OWNER_B_KEY_HASH,
@@ -440,7 +440,7 @@ describe('Integration: Metadata & Audit (MD-T01..MD-T27)', () => {
     );
     expect(reenableCfg.status).toBe(200);
 
-    // MD-T10: private invoiceId / provider / description never appear in publishedMetadata
+    // MD-T10: publishOnChain=true publishes publicDescription + category/reference/provider/invoiceId
     const opIdPublic = randomUUID();
     const publicRes = await postJson<{ ok: boolean; data: Operation }>(
       `/api/missions/${orgARootId}/pay`,
@@ -451,9 +451,9 @@ describe('Integration: Metadata & Audit (MD-T01..MD-T27)', () => {
         details: {
           description: 'Pago confidencial interno',
           category: 'cloud-compute',
-          reference: 'REF-CONFIDENTIAL-77',
-          provider: 'SecretCloud SA',
-          invoiceId: 'INV-PRIVATE-9001',
+          reference: 'REF-PUBLIC-77',
+          provider: 'Cloud SA',
+          invoiceId: 'INV-PUBLIC-9001',
           publishOnChain: true,
           publicDescription: 'Servicio de cómputo',
         },
@@ -466,9 +466,10 @@ describe('Integration: Metadata & Audit (MD-T01..MD-T27)', () => {
     expect(serializedMeta).toContain(`operation:${opIdPublic}`);
     expect(serializedMeta).toContain('type:PAY');
     expect(serializedMeta).toContain('description:Servicio de cómputo');
-    expect(serializedMeta).not.toContain('INV-PRIVATE-9001');
-    expect(serializedMeta).not.toContain('SecretCloud SA');
-    expect(serializedMeta).not.toContain('REF-CONFIDENTIAL-77');
+    expect(serializedMeta).toContain('category:cloud-compute');
+    expect(serializedMeta).toContain('reference:REF-PUBLIC-77');
+    expect(serializedMeta).toContain('provider:Cloud SA');
+    expect(serializedMeta).toContain('invoiceId:INV-PUBLIC-9001');
     expect(serializedMeta).not.toContain('Pago confidencial interno');
   });
 
@@ -630,7 +631,7 @@ describe('Integration: Metadata & Audit (MD-T01..MD-T27)', () => {
     expect(await chain.listAddressUtxos(orgASponsorAddress)).toHaveLength(0);
 
     const walletsBeforeClose = await getJson<{ ok: boolean; data: ClientWalletsView }>(
-      '/api/owner/wallets?orgId=org-a',
+      '/api/client/wallets?orgId=org-a',
     );
     const treasuryBeforeClose = BigInt(
       walletsBeforeClose.json.data.treasury.confirmedLovelace,
@@ -648,7 +649,7 @@ describe('Integration: Metadata & Audit (MD-T01..MD-T27)', () => {
     expect(closeRes.json.data.paymentState).toBe('CONFIRMED');
 
     const walletsAfterClose = await getJson<{ ok: boolean; data: ClientWalletsView }>(
-      '/api/owner/wallets?orgId=org-a',
+      '/api/client/wallets?orgId=org-a',
     );
     const treasuryAfterClose = BigInt(
       walletsAfterClose.json.data.treasury.confirmedLovelace,

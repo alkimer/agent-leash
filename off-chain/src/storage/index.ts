@@ -11,11 +11,13 @@ export {
 export {
   computeRiskExposure,
   type DetailedRiskExposure,
+  type MissionExposure,
   type RootExposure,
 } from './exposure.js';
 export {
   SqliteMissionStore,
   type AgentRecord,
+  type ClientTreasuryRecord,
   type CustodyWalletRecord,
   type HouseWalletRecord,
   type CreateTopUpInput,
@@ -31,7 +33,6 @@ export {
   type OperationDetails,
   type OperationStatePatch,
   type OrganizationRecord,
-  type OwnerWalletRecord,
   type PublicationState,
   type RecordFeeInput,
   type SponsorWalletRecord,

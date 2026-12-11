@@ -39,16 +39,17 @@ en `/home/agentleash/agent-leash` y `systemctl start agent-leash-api`.
 opera a la vez desde la Mac y desde el VPS con las mismas billeteras, las operaciones chocan (UTxOs ya
 gastados) y las dos bases quedan con datos distintos. El VPS es la instancia principal.
 
-## MCP remoto (agentes)
+## MCP remoto (clientes y misiones)
 
 - Endpoint: `POST https://mcp-agentleash.neurentia.tech/mcp`, sin estado. Cada pedido lleva
-  `Authorization: Bearer al_agt_…`, el token del agente (Debug · Wallets → Agentes). Ese sitio de nginx
-  **no** inyecta el token admin. Owner/admin tokens son rechazados (401).
-- Herramientas: `get_missions`, `get_mission`, `get_exposure`, `delegate_budget`, `pay`, `get_operation`,
-  `purchase_service`. Nunca: crear misiones raíz, cerrar, admin, firmar transacciones arbitrarias.
-- Claude Code: `claude mcp add --transport http agent-leash https://mcp-agentleash.neurentia.tech/mcp --header "Authorization: Bearer al_agt_…"`
+  `Authorization: Bearer al_msn_…` (`TOKEN_MISSION`) o `Authorization: Bearer al_cli_…`
+  (`TOKEN_CLIENTE`). Ese sitio de nginx **no** inyecta el token admin. Tokens `al_adm_…`, `al_own_…`
+  y `al_agt_…` son rechazados (401).
+- Herramientas según token (ADR-002):
+  - `TOKEN_CLIENTE` (`al_cli_…`): `create_mission`, `list_missions`, `get_mission`, `close_mission`, `revoke_mission_token`, `rotate_mission_token`, `get_balance`, `get_operation`.
+  - `TOKEN_MISSION` (`al_msn_…`): `get_missions`, `get_mission`, `get_exposure`, `delegate_budget`, `pay`, `get_operation`, `purchase_service`.
+- Claude Code: `claude mcp add --transport http agent-leash https://mcp-agentleash.neurentia.tech/mcp --header "Authorization: Bearer al_msn_…"`
 - Conectores de claude.ai (web): requieren OAuth; no implementado todavía.
-- Agente de prueba creado: `fravega-mcp` (token en `data/private/preprod/agent-token-fravega-mcp` del servidor).
 
 ## Notas del servidor
 

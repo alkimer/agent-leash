@@ -15,13 +15,28 @@ export interface RootExposure {
   activeMissionCount: number;
 }
 
+export interface MissionExposure {
+  missionId: MissionId;
+  rootId: MissionId;
+  name?: string;
+  depth: number;
+  reserved: Lovelace;
+  spendable: Lovelace;
+  maxPayment: Lovelace;
+  maxSinglePayment: Lovelace;
+  expiryMs: number;
+}
+
 export interface DetailedRiskExposure extends RiskExposureSummary {
   byRoot: RootExposure[];
+  byMission: MissionExposure[];
 }
 
 interface ActiveMissionRow {
   id: string;
   root_id: string;
+  name: string | null;
+  depth: number;
   agent_pkh: string;
   agent_id: string | null;
   policy_json: string;
@@ -57,7 +72,7 @@ export function computeRiskExposure(
 ): DetailedRiskExposure {
   const rows = db
     .prepare(
-      `SELECT id, root_id, agent_pkh, agent_id, policy_json, reserved, spendable, utxo_tx_hash, utxo_output_index
+      `SELECT id, root_id, name, depth, agent_pkh, agent_id, policy_json, reserved, spendable, utxo_tx_hash, utxo_output_index
        FROM missions
        WHERE status = 'ACTIVE'`,
     )
@@ -66,6 +81,7 @@ export function computeRiskExposure(
   const seenUtxos = new Set<string>();
   const agentMap = new Map<KeyHash, AgentAccumulator>();
   const rootMap = new Map<MissionId, RootAccumulator>();
+  const byMission: MissionExposure[] = [];
 
   let totalReserved = 0n;
   let totalSpendable = 0n;
@@ -94,6 +110,18 @@ export function computeRiskExposure(
     totalReserved += reserved;
     totalSpendable += spendable;
     activeMissionCount += 1;
+
+    byMission.push({
+      missionId: row.id,
+      rootId: row.root_id,
+      ...(row.name ? { name: row.name } : {}),
+      depth: row.depth,
+      reserved: reserved.toString(),
+      spendable: spendable.toString(),
+      maxPayment: policy.maxPayment,
+      maxSinglePayment: effectiveSingleMax.toString(),
+      expiryMs: policy.expiryMs,
+    });
 
     const existingAgent = agentMap.get(row.agent_pkh);
     if (existingAgent) {
@@ -149,6 +177,8 @@ export function computeRiskExposure(
       activeMissionCount: entry.activeMissionCount,
     }));
 
+  byMission.sort((a, b) => a.depth - b.depth || a.missionId.localeCompare(b.missionId));
+
   return {
     network,
     observedAt: new Date().toISOString(),
@@ -157,6 +187,7 @@ export function computeRiskExposure(
     activeMissionCount,
     byAgent,
     byRoot,
+    byMission,
     assumptions: [
       'Only ACTIVE mission UTxOs are summed; historical, CLOSED, EXPIRED, and UNKNOWN missions are excluded.',
       'Parent and child balances are not double-counted because each ACTIVE mission UTxO reserved balance reflects post-delegation remaining lovelace.',

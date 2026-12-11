@@ -10,6 +10,17 @@ import { ErrorCodes, errCode, ok, type Result } from '../shared/index.js';
 export const CIP20_LABEL = '674' as const;
 export const CIP20_MAX_LINE_BYTES = 64;
 export const CIP20_PUBLIC_DESCRIPTION_MAX_BYTES = 52;
+export const CIP20_CATEGORY_MAX_BYTES = 55;
+export const CIP20_REFERENCE_MAX_BYTES = 54;
+export const CIP20_PROVIDER_MAX_BYTES = 55;
+export const CIP20_INVOICE_ID_MAX_BYTES = 54;
+
+export interface Cip20ExtraDetails {
+  category?: string;
+  reference?: string;
+  provider?: string;
+  invoiceId?: string;
+}
 
 export interface Cip20Metadata {
   '674': {
@@ -68,13 +79,14 @@ function validateCip20Line(line: string, label: string): Result<string> {
 /**
  * Build CIP-20 metadata (`674`) for an Agent-Leash operation.
  *
- * Format: `{ '674': { msg: ['Agent-Leash', 'operation:<uuid>', 'type:<type>', ('description:<publicDescription>')?] } }`
+ * Format: `{ '674': { msg: ['Agent-Leash', 'operation:<uuid>', 'type:<type>', ('description:<publicDescription>')?, ('category:...')?, ('reference:...')?, ('provider:...')?, ('invoiceId:...')?] } }`
  * Validates every string is `<= 64` UTF-8 bytes and rejects control characters or empty values.
  */
 export function buildCip20Metadata(
   operationUuid: string,
   type: string,
   publicDescription?: string,
+  extraDetails?: Cip20ExtraDetails,
 ): Result<Cip20Metadata> {
   const trimmedOp = operationUuid.trim();
   const trimmedType = type.trim();
@@ -100,6 +112,23 @@ export function buildCip20Metadata(
       );
     }
     lines.push({ value: `description:${trimmedDesc}`, label: 'description' });
+  }
+
+  if (extraDetails) {
+    const optionalPairs: Array<[string, string | undefined]> = [
+      ['category', extraDetails.category],
+      ['reference', extraDetails.reference],
+      ['provider', extraDetails.provider],
+      ['invoiceId', extraDetails.invoiceId],
+    ];
+    for (const [key, raw] of optionalPairs) {
+      if (raw !== undefined) {
+        const trimmed = raw.trim();
+        if (trimmed) {
+          lines.push({ value: `${key}:${trimmed}`, label: key });
+        }
+      }
+    }
   }
 
   const msg: string[] = [];

@@ -28,8 +28,8 @@ sudo -u agentleash -H env PATH=$NODE_BIN:/usr/bin:/bin npm ci --no-audit --no-fu
 cd frontend
 sudo -u agentleash -H env PATH=$NODE_BIN:/usr/bin:/bin npm ci --no-audit --no-fund --loglevel=error
 sudo -u agentleash -H env PATH=$NODE_BIN:/usr/bin:/bin npm run build --silent >/dev/null
-systemctl restart agent-leash-api
-for i in \$(seq 1 30); do curl -sf http://127.0.0.1:3101/api/health >/dev/null && break; sleep 1; done
-systemctl is-active agent-leash-api"
+systemctl restart agent-leash-api agent-leash-mcp
+for i in \$(seq 1 30); do curl -sf http://127.0.0.1:3101/api/health >/dev/null && curl -sf http://127.0.0.1:3102/health >/dev/null && break; sleep 1; done
+systemctl is-active agent-leash-api agent-leash-mcp"
 
 echo "✓ Listo: https://agentleash.neurentia.tech"

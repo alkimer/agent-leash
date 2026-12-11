@@ -56,7 +56,7 @@ export const ErrorCodes = {
   TOPUP_NOT_ALLOWED: 'TOPUP_NOT_ALLOWED',
   WALLET_NETWORK_MISMATCH: 'WALLET_NETWORK_MISMATCH',
 
-  // Organizations (owners) & credentials
+  // Clients (organizations) & credentials
   ORG_NOT_FOUND: 'ORG_NOT_FOUND',
   ORG_CONFLICT: 'ORG_CONFLICT',
   ORG_ARCHIVED: 'ORG_ARCHIVED',

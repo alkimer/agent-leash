@@ -11,9 +11,11 @@
  * (`ORG_KEYS_SIMULATED`): their addresses have no private key behind them.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import path from 'node:path';
 import type { Express, NextFunction, Request, Response } from 'express';
 import {
+  CUSTODY_ROOT_REFS,
   buildMeshCloseTx,
   buildMeshCreateRootTx,
   buildMeshDelegateTx,
@@ -53,7 +55,8 @@ import {
   type Result,
 } from '../shared/index.js';
 import type { AgentRecord, SqliteMissionStore } from '../storage/index.js';
-import { getPrincipal } from './access.js';
+import { generateToken, getPrincipal } from './access.js';
+import { buildMcpConfig } from './orgs.js';
 
 /** Minimum ADA kept in a mission continuation output (matches the validator's accounting). */
 const MIN_CONTINUATION = 1_500_000n;
@@ -71,6 +74,7 @@ export interface RealEngineContext {
     missionId?: string,
     orgId?: string,
     details?: OperationDetails,
+    agentLabel?: string,
   ) => Operation;
   checkPublication: (details?: OperationDetails) => Result<void>;
   reconcile: (params: {
@@ -87,6 +91,8 @@ export interface RealEngineContext {
   }>;
   runtimeSetting: (key: string, fallback: string) => string;
   statusCode: (code: string) => number;
+  publicApiUrl?: string;
+  mcpEntryPath?: string;
   /** Tx confirmation polling (defaults: 60 attempts every 3 s ≈ 3 min). */
   confirmAttempts?: number;
   confirmIntervalMs?: number;
@@ -116,6 +122,57 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
   const { store, network, chain, keyring } = ctx;
   const meshProvider = new DemeterMeshProvider(chain);
   const script = getAppliedMissionScript();
+  const mcpEntryPath = ctx.mcpEntryPath ?? path.resolve(process.cwd(), 'dist', 'mcp', 'index.js');
+
+  const apiUrlFor = (req: Request): string =>
+    ctx.publicApiUrl ?? `${req.protocol}://${req.get('host') ?? '127.0.0.1:3001'}/api`;
+
+  const readAgentLabel = (req: Request): string | undefined => {
+    const raw = req.header('x-agent-label')?.trim();
+    return raw ? raw.slice(0, 64) : undefined;
+  };
+
+  const issueMissionCredential = (params: {
+    req: Request;
+    orgId: string;
+    missionId: string;
+    expiryMs: number;
+  }) => {
+    const tok = generateToken('mission');
+    const credential = store.issueCredential({
+      credentialId: tok.credentialId,
+      orgId: params.orgId,
+      kind: 'mission',
+      missionId: params.missionId,
+      tokenHash: tok.tokenHash,
+      tokenPrefix: tok.tokenPrefix,
+      expiresAt: new Date(params.expiryMs).toISOString(),
+    });
+    return {
+      missionToken: tok.token,
+      missionCredential: { ...credential, token: tok.token },
+      mcpConfig: buildMcpConfig({
+        apiUrl: apiUrlFor(params.req),
+        mcpEntryPath,
+        token: tok.token,
+        missionId: params.missionId,
+      }),
+    };
+  };
+
+  const provisionPerMissionHdKey = (orgId: string): Result<AgentRecord> => {
+    const keyId = `msn-${randomBytes(6).toString('hex')}`;
+    const created = store.createHdAgent({
+      agentId: keyId,
+      orgId,
+      rootRef: CUSTODY_ROOT_REFS.agent,
+      deriveFn: (accountIndex) => keyring.account('agent', accountIndex),
+    });
+    if (!created) {
+      return errCode(ErrorCodes.INTERNAL_ERROR, 'Could not allocate custodial mission key');
+    }
+    return ok(created);
+  };
 
   const send = <T>(res: Response, result: Result<T>, status = 200) => {
     res.status(result.ok ? status : ctx.statusCode(result.error.code)).json(result);
@@ -143,7 +200,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
     if (!treasury || !sponsor || !isCustodyRootRef(treasury.rootRef) || !isCustodyRootRef(sponsor.rootRef)) {
       return errCode(
         ErrorCodes.ORG_KEYS_SIMULATED,
-        `Organization '${orgId}' has simulated wallets with no real keys; it cannot operate on ${network}. Create a new owner.`,
+        `Client '${orgId}' has simulated wallets with no real keys; it cannot operate on ${network}. Create a new client.`,
       );
     }
     return ok({
@@ -206,7 +263,10 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
   };
 
   /** Rebuild mission rows from the mission outputs a confirmed transaction created. */
-  const syncMissionOutputs = async (txHash: string): Promise<MissionView[]> => {
+  const syncMissionOutputs = async (
+    txHash: string,
+    namesByMissionId?: ReadonlyMap<string, string>,
+  ): Promise<MissionView[]> => {
     let outputs: ChainUtxo[] = [];
     for (let attempt = 0; attempt < 10; attempt += 1) {
       outputs = await chain.getTxOutputs(txHash);
@@ -221,15 +281,17 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
       if (!out.assets[`${script.policyId}${datum.missionId}`]) continue;
       const reserved = BigInt(out.lovelace);
       const agent = agentByPkh(datum.agentPkh);
+      const name = namesByMissionId?.get(datum.missionId);
       const view: MissionView = {
         id: datum.missionId,
         rootId: datum.rootId,
         parentId: datum.parentId,
+        ...(name ? { name } : {}),
         ownerPkh: datum.ownerPkh,
         ownerReturnAddress: datum.ownerReturnAddress,
         sponsorAddress: datum.sponsorAddress,
         agentPkh: datum.agentPkh,
-        ...(agent ? { agentId: agent.agentId } : {}),
+        ...(agent && !agent.agentId.startsWith('msn-') ? { agentId: agent.agentId } : {}),
         depth: datum.depth,
         policy: datum.policy,
         asset: 'lovelace',
@@ -344,6 +406,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
       kind: OperationKind;
       missionId?: string;
       orgId: string;
+      agentLabel?: string;
       details?: OperationDetails;
       payload: unknown;
       sponsorAddress: Address;
@@ -353,7 +416,14 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
   ): Promise<void> => {
     const idem = await store.createOperationIdempotent(
       params.actorId,
-      ctx.makeInitialOperation(params.operationId, params.kind, params.missionId, params.orgId, params.details),
+      ctx.makeInitialOperation(
+        params.operationId,
+        params.kind,
+        params.missionId,
+        params.orgId,
+        params.details,
+        params.agentLabel,
+      ),
       requestHash(params.payload),
     );
     if (!idem.ok) {
@@ -396,7 +466,9 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         return;
       }
       const payload = parsed.data;
-      const agent = hdAgent(store.getAgent(payload.agentId), keys.data.orgId, payload.agentId);
+      const agent = payload.agentId
+        ? hdAgent(store.getAgent(payload.agentId), keys.data.orgId, payload.agentId)
+        : provisionPerMissionHdKey(keys.data.orgId);
       if (!agent.ok) {
         send(res, agent);
         return;
@@ -411,13 +483,15 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         return;
       }
 
+      const agentLabel = readAgentLabel(req);
       await withOperation(
         res,
         {
           operationId: payload.operationId,
-          actorId: `owner:${keys.data.orgId}`,
+          actorId: `client:${keys.data.orgId}`,
           kind: 'CREATE_ROOT',
           orgId: keys.data.orgId,
+          ...(agentLabel ? { agentLabel } : {}),
           ...(payload.details ? { details: payload.details } : {}),
           payload,
           sponsorAddress: sponsor.address,
@@ -462,9 +536,31 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             send(res, result);
             return;
           }
-          const views = result.data.confirmed ? await syncMissionOutputs(result.data.txHash) : [];
+          const namesByMissionId = payload.name
+            ? new Map([[built.data.missionId, payload.name]])
+            : undefined;
+          const views = result.data.confirmed
+            ? await syncMissionOutputs(result.data.txHash, namesByMissionId)
+            : [];
           const mission = views.find((m) => m.id === built.data.missionId) ?? null;
-          send(res, ok({ operation: result.data.operation, mission }), 201);
+          const issued =
+            result.data.confirmed && mission
+              ? issueMissionCredential({
+                  req,
+                  orgId: keys.data.orgId,
+                  missionId: mission.id,
+                  expiryMs: mission.policy.expiryMs,
+                })
+              : null;
+          send(
+            res,
+            ok({
+              operation: result.data.operation,
+              mission,
+              ...(issued ?? {}),
+            }),
+            201,
+          );
         },
       );
     } catch (error) {
@@ -503,6 +599,10 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         return;
       }
       const principal = getPrincipal(res);
+      if (principal.kind === 'mission' && principal.missionId !== mission.id) {
+        send(res, errCode(ErrorCodes.FORBIDDEN, 'Mission token may only spend its own mission'));
+        return;
+      }
       if (principal.kind === 'agent' && principal.agentId !== agent.data.agentId) {
         send(res, errCode(ErrorCodes.FORBIDDEN, 'Mission is not assigned to this agent'));
         return;
@@ -530,6 +630,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         return;
       }
 
+      const agentLabel = readAgentLabel(req);
       await withOperation(
         res,
         {
@@ -538,6 +639,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
           kind: 'PAY',
           missionId: mission.id,
           orgId,
+          ...(agentLabel ? { agentLabel } : {}),
           ...(payload.details ? { details: payload.details } : {}),
           payload: { missionId: mission.id, ...payload },
           sponsorAddress: keys.data.sponsor.address,
@@ -618,24 +720,41 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         return;
       }
       const principal = getPrincipal(res);
+      if (principal.kind === 'mission' && principal.missionId !== mission.id) {
+        send(res, errCode(ErrorCodes.FORBIDDEN, 'Mission token may only delegate its own mission'));
+        return;
+      }
       if (principal.kind === 'agent' && principal.agentId !== parent.data.agentId) {
         send(res, errCode(ErrorCodes.FORBIDDEN, 'Mission is not assigned to this agent'));
         return;
       }
       const childAgentPkhs: Record<string, string> = {};
-      for (const child of payload.children) {
-        const childAgent = hdAgent(store.getAgent(child.agentId), orgId, child.agentId);
+      for (let i = 0; i < payload.children.length; i += 1) {
+        const child = payload.children[i]!;
+        const childAgent = child.agentId
+          ? hdAgent(store.getAgent(child.agentId), orgId, child.agentId)
+          : provisionPerMissionHdKey(orgId);
         if (!childAgent.ok) {
           send(res, childAgent);
           return;
         }
         if (child.policy.recipients.includes(childAgent.data.address)) {
-          send(res, errCode(ErrorCodes.POLICY_VIOLATION, `Agent '${child.agentId}' cannot be its own recipient`));
+          send(
+            res,
+            errCode(
+              ErrorCodes.POLICY_VIOLATION,
+              `Mission agent '${child.agentId ?? `#${i + 1}`}' cannot be its own recipient`,
+            ),
+          );
           return;
         }
-        childAgentPkhs[child.agentId] = childAgent.data.keyHash;
+        if (child.agentId) {
+          childAgentPkhs[child.agentId] = childAgent.data.keyHash;
+        }
+        childAgentPkhs[`__idx:${i}`] = childAgent.data.keyHash;
       }
 
+      const agentLabel = readAgentLabel(req);
       await withOperation(
         res,
         {
@@ -644,6 +763,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
           kind: 'DELEGATE',
           missionId: mission.id,
           orgId,
+          ...(agentLabel ? { agentLabel } : {}),
           payload: { missionId: mission.id, ...payload },
           sponsorAddress: keys.data.sponsor.address,
           onReplay: async (op) => send(res, ok(op)),
@@ -683,8 +803,39 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             send(res, result);
             return;
           }
-          if (result.data.confirmed) await syncMissionOutputs(result.data.txHash);
-          send(res, ok(result.data.operation));
+          const namesByMissionId = new Map<string, string>();
+          const childIds = built.data.childIds ?? [];
+          childIds.forEach((cid, idx) => {
+            const cName = payload.children[idx]?.name;
+            if (cName) namesByMissionId.set(cid, cName);
+          });
+          if (result.data.confirmed) {
+            await syncMissionOutputs(result.data.txHash, namesByMissionId);
+          }
+          const childMissions =
+            result.data.confirmed && childIds.length > 0
+              ? childIds.map((cid, idx) => {
+                  const childReq = payload.children[idx]!;
+                  const issued = issueMissionCredential({
+                    req,
+                    orgId,
+                    missionId: cid,
+                    expiryMs: childReq.policy.expiryMs,
+                  });
+                  return {
+                    missionId: cid,
+                    ...(childReq.name ? { name: childReq.name } : {}),
+                    ...issued,
+                  };
+                })
+              : undefined;
+          send(
+            res,
+            ok({
+              ...result.data.operation,
+              ...(childMissions ? { childMissions } : {}),
+            }),
+          );
         },
       );
     } catch (error) {
@@ -730,14 +881,16 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         return;
       }
 
+      const agentLabel = readAgentLabel(req);
       await withOperation(
         res,
         {
           operationId: payload.operationId,
-          actorId: `owner:${orgId}`,
+          actorId: `client:${orgId}`,
           kind: 'CLOSE',
           missionId: mission.id,
           orgId,
+          ...(agentLabel ? { agentLabel } : {}),
           ...(payload.details ? { details: payload.details } : {}),
           payload: { missionId: mission.id, ...payload },
           sponsorAddress: keys.data.sponsor.address,
@@ -752,8 +905,13 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             missionUtxo: utxo,
             sponsorAddress: keys.data.sponsor.address,
             sponsorUtxos,
+            operationId: payload.operationId,
             ...(payload.details?.publishOnChain === true && payload.details.publicDescription
-              ? { publishOnChain: true, publicDescription: payload.details.publicDescription }
+              ? {
+                  publishOnChain: true,
+                  publicDescription: payload.details.publicDescription,
+                  extraDetails: payload.details,
+                }
               : {}),
           });
           if (!built.ok) {
@@ -784,6 +942,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
               spendable: '0',
               observedAt: new Date().toISOString(),
             });
+            store.revokeMissionCredentials(orgId, mission.id);
           }
           send(res, ok(result.data.operation));
         },
@@ -966,7 +1125,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
   app.post('/api/missions/:id/purchase', (_req: Request, res: Response) => {
     send(res, errCode(ErrorCodes.X402_DISABLED, `x402 purchase is not available on ${network} yet`));
   });
-  app.post('/api/owner/wallets/link', (_req: Request, res: Response) => {
+  app.post('/api/client/wallets/link', (_req: Request, res: Response) => {
     send(
       res,
       errCode(ErrorCodes.FORBIDDEN, 'Linking external wallets is disabled in the custodial model (ADR-001)'),
