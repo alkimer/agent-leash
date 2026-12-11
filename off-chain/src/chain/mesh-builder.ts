@@ -1,0 +1,699 @@
+/**
+ * C02 Mesh Transaction Builder — Real Cardano Plutus V3 transaction construction
+ * using `@meshsdk/core` (`MeshTxBuilder`) for Yaci DevNet and Demeter `preprod`.
+ *
+ * Matches `on-chain/validators/mission.ak` ABI, validity bounds, and accounting.
+ */
+
+import {
+  MeshTxBuilder,
+  type Asset,
+  type IEvaluator,
+  type IFetcher,
+  type ISubmitter,
+  type Protocol,
+  type UTxO,
+} from '@meshsdk/core';
+import {
+  ErrorCodes,
+  errCode,
+  ok,
+  type Address,
+  type ChainUtxo,
+  type DelegateRequest,
+  type KeyHash,
+  type Lovelace,
+  type MissionId,
+  type MissionView,
+  type OutRef,
+  type PayRequest,
+  type Result,
+  type RootRequest,
+} from '../shared/index.js';
+import { buildCip20Metadata, CIP20_LABEL } from './cip20.js';
+import type { MissionDatum } from './codec.js';
+import {
+  deriveOnChainChildMissionId,
+  deriveOnChainRootMissionId,
+  extractPaymentKeyHash,
+  getAppliedMissionScript,
+  plutusBurnMissionRedeemer,
+  plutusCloseSpendRedeemer,
+  plutusCreateRootMintRedeemer,
+  plutusDelegateSpendRedeemer,
+  plutusMintChildrenRedeemer,
+  plutusMissionDatum,
+  plutusPayRedeemer,
+  preprodMsToSlot,
+} from './mesh-codec.js';
+import { DemeterBlockfrostProvider } from './provider.js';
+
+const DEFAULT_VALIDITY_WINDOW_SLOTS = 900; // ~15 minutes on Cardano
+
+function toMeshAssets(lovelace: Lovelace, assets: Record<string, Lovelace>): Asset[] {
+  const result: Asset[] = [{ unit: 'lovelace', quantity: lovelace }];
+  for (const [unit, quantity] of Object.entries(assets)) {
+    result.push({ unit, quantity });
+  }
+  return result;
+}
+
+export function chainUtxoToMeshUtxo(u: ChainUtxo): UTxO {
+  return {
+    input: {
+      txHash: u.ref.txHash,
+      outputIndex: u.ref.outputIndex,
+    },
+    output: {
+      address: u.address,
+      amount: toMeshAssets(u.lovelace, u.assets),
+      plutusData: u.inlineDatumCbor,
+      scriptRef: u.scriptRef,
+    },
+  };
+}
+
+/**
+ * Adapts `DemeterBlockfrostProvider` to MeshJS `IFetcher`, `IEvaluator`, and `ISubmitter`
+ * so `MeshTxBuilder` works seamlessly with Demeter's `project_id` header auth.
+ */
+export class DemeterMeshProvider implements IFetcher, IEvaluator, ISubmitter {
+  constructor(private readonly blockfrost: DemeterBlockfrostProvider) {}
+
+  async fetchAccountInfo(): Promise<never> {
+    throw new Error('fetchAccountInfo not implemented in DemeterMeshProvider');
+  }
+
+  async fetchAddressTxs(): Promise<never> {
+    throw new Error('fetchAddressTxs not implemented in DemeterMeshProvider');
+  }
+
+  async fetchCostModels(): Promise<never> {
+    throw new Error('fetchCostModels not implemented in DemeterMeshProvider');
+  }
+
+  async fetchAddressUTxOs(address: string, asset?: string): Promise<UTxO[]> {
+    const utxos = await this.blockfrost.listAddressUtxos(address);
+    const mapped = utxos.map(chainUtxoToMeshUtxo);
+    if (!asset) {
+      return mapped;
+    }
+    return mapped.filter((u) => u.output.amount.some((a) => a.unit === asset));
+  }
+
+  async fetchAssetAddresses(): Promise<never> {
+    throw new Error('fetchAssetAddresses not implemented in DemeterMeshProvider');
+  }
+
+  async fetchAssetMetadata(): Promise<never> {
+    throw new Error('fetchAssetMetadata not implemented in DemeterMeshProvider');
+  }
+
+  async fetchBlockInfo(): Promise<never> {
+    throw new Error('fetchBlockInfo not implemented in DemeterMeshProvider');
+  }
+
+  async fetchCollectionAssets(): Promise<never> {
+    throw new Error('fetchCollectionAssets not implemented in DemeterMeshProvider');
+  }
+
+  async fetchHandle(): Promise<never> {
+    throw new Error('fetchHandle not implemented in DemeterMeshProvider');
+  }
+
+  async fetchHandleAddress(): Promise<never> {
+    throw new Error('fetchHandleAddress not implemented in DemeterMeshProvider');
+  }
+
+  async fetchProtocolParameters(): Promise<Protocol> {
+    const p = (await this.blockfrost.protocolParams()) as Record<string, unknown>;
+    return {
+      epoch: Number(p.epoch ?? 0),
+      minFeeA: Number(p.min_fee_a ?? 44),
+      minFeeB: Number(p.min_fee_b ?? 155381),
+      maxBlockSize: Number(p.max_block_size ?? 90112),
+      maxTxSize: Number(p.max_tx_size ?? 16384),
+      maxBlockHeaderSize: Number(p.max_block_header_size ?? 1100),
+      keyDeposit: Number(p.key_deposit ?? 2000000),
+      poolDeposit: Number(p.pool_deposit ?? 500000000),
+      decentralisation: Number(p.decentralisation_param ?? 0),
+      minPoolCost: String(p.min_pool_cost ?? '170000000'),
+      priceMem: Number(p.price_mem ?? 0.0577),
+      priceStep: Number(p.price_step ?? 0.0000721),
+      maxTxExMem: String(p.max_tx_ex_mem ?? '14000000'),
+      maxTxExSteps: String(p.max_tx_ex_steps ?? '10000000000'),
+      maxBlockExMem: String(p.max_block_ex_mem ?? '62000000'),
+      maxBlockExSteps: String(p.max_block_ex_steps ?? '20000000000'),
+      maxValSize: Number(p.max_val_size ?? 5000),
+      collateralPercent: Number(p.collateral_percent ?? 150),
+      maxCollateralInputs: Number(p.max_collateral_inputs ?? 3),
+      coinsPerUtxoSize: Number(p.coins_per_utxo_size ?? 4310),
+      minFeeRefScriptCostPerByte: Number(p.min_fee_ref_script_cost_per_byte ?? 15),
+    };
+  }
+
+  async fetchTxInfo(): Promise<never> {
+    throw new Error('fetchTxInfo not implemented in DemeterMeshProvider');
+  }
+
+  async fetchUTxOs(hash: string, index?: number): Promise<UTxO[]> {
+    if (index !== undefined) {
+      const utxo = await this.blockfrost.getUtxo({ txHash: hash, outputIndex: index });
+      return utxo ? [chainUtxoToMeshUtxo(utxo)] : [];
+    }
+    throw new Error('fetchUTxOs without index not implemented in DemeterMeshProvider');
+  }
+
+  async fetchGovernanceProposal(): Promise<never> {
+    throw new Error('fetchGovernanceProposal not implemented in DemeterMeshProvider');
+  }
+
+  async get(): Promise<never> {
+    throw new Error('get() not implemented in DemeterMeshProvider');
+  }
+
+  async evaluateTx(tx: string) {
+    const res = await this.blockfrost.evaluate(tx);
+    if (!res.ok) {
+      throw new Error(res.error ?? 'Script evaluation failed');
+    }
+    return (res.exUnits ?? []).map((eu) => ({
+      index: eu.index,
+      tag: (eu.purpose.toUpperCase() === 'MINT' ? 'MINT' : 'SPEND') as 'MINT' | 'SPEND',
+      budget: {
+        mem: eu.mem,
+        steps: eu.steps,
+      },
+    }));
+  }
+
+  async submitTx(tx: string): Promise<string> {
+    return this.blockfrost.submit(tx);
+  }
+}
+
+export interface MeshBuiltTx {
+  txHex: string;
+  missionId: MissionId;
+  childIds?: MissionId[];
+  datum?: MissionDatum;
+}
+
+function selectAdaUtxo(utxos: ChainUtxo[], minLovelace: bigint): ChainUtxo | null {
+  const adaOnly = utxos.filter((u) => Object.keys(u.assets).length === 0);
+  const candidates = adaOnly.length > 0 ? adaOnly : utxos;
+  return candidates.find((u) => BigInt(u.lovelace) >= minLovelace) ?? null;
+}
+
+function selectCollateralUtxo(utxos: ChainUtxo[]): ChainUtxo | null {
+  const adaOnly = utxos.filter(
+    (u) => Object.keys(u.assets).length === 0 && BigInt(u.lovelace) >= 5_000_000n,
+  );
+  return adaOnly[0] ?? selectAdaUtxo(utxos, 3_000_000n);
+}
+
+function computeValidityWindow(
+  currentSlot: number,
+  expiryMs: number,
+): Result<{ invalidBefore: number; invalidHereafter: number }> {
+  const expirySlot = preprodMsToSlot(expiryMs);
+  const invalidBefore = Math.max(0, currentSlot - 60);
+  const invalidHereafter = Math.min(currentSlot + DEFAULT_VALIDITY_WINDOW_SLOTS, expirySlot);
+  if (invalidHereafter <= invalidBefore) {
+    return errCode(
+      ErrorCodes.MISSION_EXPIRED,
+      `Mission expiry slot (${expirySlot}) is not after current slot (${currentSlot})`,
+    );
+  }
+  return ok({ invalidBefore, invalidHereafter });
+}
+
+function createBuilder(meshProvider: DemeterMeshProvider): MeshTxBuilder {
+  return new MeshTxBuilder({
+    fetcher: meshProvider,
+    evaluator: meshProvider,
+    submitter: meshProvider,
+    verbose: false,
+  });
+}
+
+export interface MeshCreateRootParams {
+  meshProvider: DemeterMeshProvider;
+  request: RootRequest;
+  ownerAddress: Address;
+  agentAddress: Address;
+  sponsorAddress: Address;
+  ownerUtxos: ChainUtxo[];
+  sponsorUtxos: ChainUtxo[];
+  currentSlot: number;
+  blueprintPath?: string;
+}
+
+/**
+ * Build an unsigned real Plutus V3 `CreateRoot` transaction.
+ * Requires partial signature from `owner` and signature from `sponsor`.
+ */
+export async function buildMeshCreateRootTx(
+  params: MeshCreateRootParams,
+): Promise<Result<MeshBuiltTx>> {
+  const script = getAppliedMissionScript(params.blueprintPath);
+  const ownerPkh = extractPaymentKeyHash(params.ownerAddress);
+  const agentPkh = extractPaymentKeyHash(params.agentAddress);
+  const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
+
+  const amount = BigInt(params.request.amount);
+  const seedUtxo = selectAdaUtxo(params.ownerUtxos, amount);
+  if (!seedUtxo) {
+    return errCode(
+      ErrorCodes.INSUFFICIENT_FUNDS,
+      `Owner has no UTxO covering ${amount.toString()} lovelace`,
+    );
+  }
+
+  const collateral = selectCollateralUtxo(params.sponsorUtxos);
+  const sponsorFunding =
+    params.sponsorUtxos.find(
+      (u) =>
+        Object.keys(u.assets).length === 0 &&
+        BigInt(u.lovelace) >= 2_500_000n &&
+        (u.ref.txHash !== collateral?.ref.txHash ||
+          u.ref.outputIndex !== collateral?.ref.outputIndex),
+    ) ?? selectAdaUtxo(params.sponsorUtxos, 2_500_000n);
+
+  if (!collateral || !sponsorFunding) {
+    return errCode(
+      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
+      'Sponsor needs funded ADA UTxO(s) for fee and collateral',
+    );
+  }
+
+  const expiryMs = params.request.policy.expiryMs;
+  const window = computeValidityWindow(params.currentSlot, expiryMs);
+  if (!window.ok) {
+    return window;
+  }
+
+  const missionId = deriveOnChainRootMissionId(seedUtxo.ref);
+  const datum: MissionDatum = {
+    version: 1,
+    missionId,
+    rootId: missionId,
+    parentId: null,
+    ownerPkh,
+    ownerReturnAddress: params.ownerAddress,
+    sponsorAddress: params.sponsorAddress,
+    agentPkh,
+    depth: 0,
+    policy: {
+      maxPayment: params.request.policy.maxPayment,
+      recipients: [...params.request.policy.recipients],
+      expiryMs,
+      mayDelegate: params.request.policy.mayDelegate,
+      maxDepth: params.request.policy.maxDepth,
+    },
+    asset: 'lovelace',
+  };
+
+  const tx = createBuilder(params.meshProvider)
+    .txIn(
+      seedUtxo.ref.txHash,
+      seedUtxo.ref.outputIndex,
+      toMeshAssets(seedUtxo.lovelace, seedUtxo.assets),
+      seedUtxo.address,
+    )
+    .txIn(
+      sponsorFunding.ref.txHash,
+      sponsorFunding.ref.outputIndex,
+      toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
+      sponsorFunding.address,
+    )
+    .txInCollateral(
+      collateral.ref.txHash,
+      collateral.ref.outputIndex,
+      toMeshAssets(collateral.lovelace, collateral.assets),
+      collateral.address,
+    )
+    .mintPlutusScriptV3()
+    .mint('1', script.policyId, missionId)
+    .mintingScript(script.scriptCbor)
+    .mintRedeemerValue(plutusCreateRootMintRedeemer(seedUtxo.ref), 'Mesh')
+    .txOut(script.scriptAddress, [
+      { unit: 'lovelace', quantity: amount.toString() },
+      { unit: `${script.policyId}${missionId}`, quantity: '1' },
+    ])
+    .txOutInlineDatumValue(plutusMissionDatum(datum), 'Mesh');
+
+  const ownerChange = BigInt(seedUtxo.lovelace) - amount;
+  if (ownerChange > 0n) {
+    tx.txOut(params.ownerAddress, [{ unit: 'lovelace', quantity: ownerChange.toString() }]);
+  }
+
+  if (params.request.details?.publishOnChain && params.request.details.publicDescription) {
+    const cip20 = buildCip20Metadata('create_root', params.request.details.publicDescription);
+    if (cip20.ok) {
+      tx.metadataValue(CIP20_LABEL, cip20.data['674']);
+    }
+  }
+
+  tx.requiredSignerHash(ownerPkh)
+    .requiredSignerHash(sponsorPkh)
+    .invalidBefore(window.data.invalidBefore)
+    .invalidHereafter(window.data.invalidHereafter)
+    .changeAddress(params.sponsorAddress);
+
+  const txHex = await tx.complete();
+  return ok({ txHex, missionId, datum });
+}
+
+export interface MeshPayParams {
+  meshProvider: DemeterMeshProvider;
+  request: PayRequest;
+  mission: MissionView;
+  missionDatum: MissionDatum;
+  missionUtxo: ChainUtxo;
+  sponsorAddress: Address;
+  sponsorUtxos: ChainUtxo[];
+  currentSlot: number;
+  blueprintPath?: string;
+}
+
+/**
+ * Build an unsigned real Plutus V3 `Pay` transaction.
+ * Requires signatures from `agent` and `sponsor`.
+ */
+export async function buildMeshPayTx(params: MeshPayParams): Promise<Result<MeshBuiltTx>> {
+  const script = getAppliedMissionScript(params.blueprintPath);
+  const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
+
+  const collateral = selectCollateralUtxo(params.sponsorUtxos);
+  const sponsorFunding =
+    params.sponsorUtxos.find(
+      (u) =>
+        Object.keys(u.assets).length === 0 &&
+        BigInt(u.lovelace) >= 2_500_000n &&
+        (u.ref.txHash !== collateral?.ref.txHash ||
+          u.ref.outputIndex !== collateral?.ref.outputIndex),
+    ) ?? selectAdaUtxo(params.sponsorUtxos, 2_500_000n);
+
+  if (!collateral || !sponsorFunding) {
+    return errCode(
+      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
+      'Sponsor needs funded ADA UTxO(s) for fee and collateral',
+    );
+  }
+
+  const expiryMs = Number(params.missionDatum.policy.expiryMs);
+  const window = computeValidityWindow(params.currentSlot, expiryMs);
+  if (!window.ok) {
+    return window;
+  }
+
+  const payAmount = BigInt(params.request.amount);
+  const remaining = BigInt(params.missionUtxo.lovelace) - payAmount;
+  if (remaining < 1_500_000n) {
+    return errCode(
+      ErrorCodes.INSUFFICIENT_FUNDS,
+      `Remaining mission lovelace (${remaining.toString()}) below min-UTxO`,
+    );
+  }
+
+  const tx = createBuilder(params.meshProvider)
+    .spendingPlutusScriptV3()
+    .txIn(
+      params.missionUtxo.ref.txHash,
+      params.missionUtxo.ref.outputIndex,
+      toMeshAssets(params.missionUtxo.lovelace, params.missionUtxo.assets),
+      params.missionUtxo.address,
+    )
+    .txInInlineDatumPresent()
+    .txInRedeemerValue(plutusPayRedeemer(params.request.recipient, params.request.amount), 'Mesh')
+    .txInScript(script.scriptCbor)
+    .txIn(
+      sponsorFunding.ref.txHash,
+      sponsorFunding.ref.outputIndex,
+      toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
+      sponsorFunding.address,
+    )
+    .txInCollateral(
+      collateral.ref.txHash,
+      collateral.ref.outputIndex,
+      toMeshAssets(collateral.lovelace, collateral.assets),
+      collateral.address,
+    )
+    .txOut(script.scriptAddress, [
+      { unit: 'lovelace', quantity: remaining.toString() },
+      { unit: `${script.policyId}${params.mission.id}`, quantity: '1' },
+    ])
+    .txOutInlineDatumValue(plutusMissionDatum(params.missionDatum), 'Mesh')
+    .txOut(params.request.recipient, [{ unit: 'lovelace', quantity: payAmount.toString() }]);
+
+  if (params.request.details?.publishOnChain && params.request.details.publicDescription) {
+    const cip20 = buildCip20Metadata('pay', params.request.details.publicDescription);
+    if (cip20.ok) {
+      tx.metadataValue(CIP20_LABEL, cip20.data['674']);
+    }
+  }
+
+  tx.requiredSignerHash(params.missionDatum.agentPkh)
+    .requiredSignerHash(sponsorPkh)
+    .invalidBefore(window.data.invalidBefore)
+    .invalidHereafter(window.data.invalidHereafter)
+    .changeAddress(params.sponsorAddress);
+
+  const txHex = await tx.complete();
+  return ok({ txHex, missionId: params.mission.id, datum: params.missionDatum });
+}
+
+export interface MeshDelegateParams {
+  meshProvider: DemeterMeshProvider;
+  request: DelegateRequest;
+  parentMission: MissionView;
+  parentDatum: MissionDatum;
+  parentUtxo: ChainUtxo;
+  childAgentPkhs: Record<string, KeyHash>;
+  sponsorAddress: Address;
+  sponsorUtxos: ChainUtxo[];
+  currentSlot: number;
+  blueprintPath?: string;
+}
+
+/**
+ * Build an unsigned real Plutus V3 `Delegate` transaction (1..4 children).
+ * Requires signatures from parent `agent` and `sponsor`.
+ */
+export async function buildMeshDelegateTx(
+  params: MeshDelegateParams,
+): Promise<Result<MeshBuiltTx>> {
+  const script = getAppliedMissionScript(params.blueprintPath);
+  const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
+  const childCount = params.request.children.length;
+
+  const collateral = selectCollateralUtxo(params.sponsorUtxos);
+  const sponsorFunding =
+    params.sponsorUtxos.find(
+      (u) =>
+        Object.keys(u.assets).length === 0 &&
+        BigInt(u.lovelace) >= 3_000_000n &&
+        (u.ref.txHash !== collateral?.ref.txHash ||
+          u.ref.outputIndex !== collateral?.ref.outputIndex),
+    ) ?? selectAdaUtxo(params.sponsorUtxos, 3_000_000n);
+
+  if (!collateral || !sponsorFunding) {
+    return errCode(
+      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
+      'Sponsor needs funded ADA UTxO(s) for fee and collateral',
+    );
+  }
+
+  const parentExpiryMs = Number(params.parentDatum.policy.expiryMs);
+  const window = computeValidityWindow(params.currentSlot, parentExpiryMs);
+  if (!window.ok) {
+    return window;
+  }
+
+  let totalChildLovelace = 0n;
+  for (const child of params.request.children) {
+    totalChildLovelace += BigInt(child.amount);
+  }
+  const parentRemaining = BigInt(params.parentUtxo.lovelace) - totalChildLovelace;
+  if (parentRemaining < 1_500_000n) {
+    return errCode(
+      ErrorCodes.INSUFFICIENT_FUNDS,
+      `Parent remaining lovelace (${parentRemaining.toString()}) below min-UTxO`,
+    );
+  }
+
+  const tx = createBuilder(params.meshProvider)
+    .spendingPlutusScriptV3()
+    .txIn(
+      params.parentUtxo.ref.txHash,
+      params.parentUtxo.ref.outputIndex,
+      toMeshAssets(params.parentUtxo.lovelace, params.parentUtxo.assets),
+      params.parentUtxo.address,
+    )
+    .txInInlineDatumPresent()
+    .txInRedeemerValue(plutusDelegateSpendRedeemer(childCount), 'Mesh')
+    .txInScript(script.scriptCbor)
+    .txIn(
+      sponsorFunding.ref.txHash,
+      sponsorFunding.ref.outputIndex,
+      toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
+      sponsorFunding.address,
+    )
+    .txInCollateral(
+      collateral.ref.txHash,
+      collateral.ref.outputIndex,
+      toMeshAssets(collateral.lovelace, collateral.assets),
+      collateral.address,
+    )
+    .txOut(script.scriptAddress, [
+      { unit: 'lovelace', quantity: parentRemaining.toString() },
+      { unit: `${script.policyId}${params.parentMission.id}`, quantity: '1' },
+    ])
+    .txOutInlineDatumValue(plutusMissionDatum(params.parentDatum), 'Mesh');
+
+  const childIds: MissionId[] = [];
+  for (let i = 0; i < childCount; i += 1) {
+    const childReq = params.request.children[i]!;
+    const childId = deriveOnChainChildMissionId(params.parentUtxo.ref, i);
+    childIds.push(childId);
+
+    const childAgentPkh = params.childAgentPkhs[childReq.agentId];
+    if (!childAgentPkh) {
+      return errCode(
+        ErrorCodes.VALIDATION_ERROR,
+        `Missing agent keyHash for child agent '${childReq.agentId}'`,
+      );
+    }
+
+    const childDatum: MissionDatum = {
+      version: 1,
+      missionId: childId,
+      rootId: params.parentDatum.rootId,
+      parentId: params.parentDatum.missionId,
+      ownerPkh: params.parentDatum.ownerPkh,
+      ownerReturnAddress: params.parentDatum.ownerReturnAddress,
+      sponsorAddress: params.parentDatum.sponsorAddress,
+      agentPkh: childAgentPkh,
+      depth: params.parentDatum.depth + 1,
+      policy: {
+        maxPayment: childReq.policy.maxPayment,
+        recipients: [...childReq.policy.recipients],
+        expiryMs: childReq.policy.expiryMs,
+        mayDelegate: childReq.policy.mayDelegate,
+        maxDepth: params.parentDatum.policy.maxDepth,
+      },
+      asset: 'lovelace',
+    };
+
+    tx.mintPlutusScriptV3()
+      .mint('1', script.policyId, childId)
+      .mintingScript(script.scriptCbor)
+      .mintRedeemerValue(plutusMintChildrenRedeemer(params.parentUtxo.ref, childCount), 'Mesh')
+      .txOut(script.scriptAddress, [
+        { unit: 'lovelace', quantity: childReq.amount },
+        { unit: `${script.policyId}${childId}`, quantity: '1' },
+      ])
+      .txOutInlineDatumValue(plutusMissionDatum(childDatum), 'Mesh');
+  }
+
+  if (params.request.details?.publishOnChain && params.request.details.publicDescription) {
+    const cip20 = buildCip20Metadata('delegate', params.request.details.publicDescription);
+    if (cip20.ok) {
+      tx.metadataValue(CIP20_LABEL, cip20.data['674']);
+    }
+  }
+
+  tx.requiredSignerHash(params.parentDatum.agentPkh)
+    .requiredSignerHash(sponsorPkh)
+    .invalidBefore(window.data.invalidBefore)
+    .invalidHereafter(window.data.invalidHereafter)
+    .changeAddress(params.sponsorAddress);
+
+  const txHex = await tx.complete();
+  return ok({ txHex, missionId: params.parentMission.id, childIds });
+}
+
+export interface MeshCloseParams {
+  meshProvider: DemeterMeshProvider;
+  mission: MissionView;
+  missionDatum: MissionDatum;
+  missionUtxo: ChainUtxo;
+  sponsorAddress: Address;
+  sponsorUtxos: ChainUtxo[];
+  publicDescription?: string;
+  publishOnChain?: boolean;
+  blueprintPath?: string;
+}
+
+/**
+ * Build an unsigned real Plutus V3 `Close` transaction (burns mission token and
+ * returns all mission ADA to `owner_return_address`).
+ * Requires signatures from `owner` and `sponsor`.
+ */
+export async function buildMeshCloseTx(params: MeshCloseParams): Promise<Result<MeshBuiltTx>> {
+  const script = getAppliedMissionScript(params.blueprintPath);
+  const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
+
+  const collateral = selectCollateralUtxo(params.sponsorUtxos);
+  const sponsorFunding =
+    params.sponsorUtxos.find(
+      (u) =>
+        Object.keys(u.assets).length === 0 &&
+        BigInt(u.lovelace) >= 2_500_000n &&
+        (u.ref.txHash !== collateral?.ref.txHash ||
+          u.ref.outputIndex !== collateral?.ref.outputIndex),
+    ) ?? selectAdaUtxo(params.sponsorUtxos, 2_500_000n);
+
+  if (!collateral || !sponsorFunding) {
+    return errCode(
+      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
+      'Sponsor needs funded ADA UTxO(s) for fee and collateral',
+    );
+  }
+
+  const tx = createBuilder(params.meshProvider)
+    .spendingPlutusScriptV3()
+    .txIn(
+      params.missionUtxo.ref.txHash,
+      params.missionUtxo.ref.outputIndex,
+      toMeshAssets(params.missionUtxo.lovelace, params.missionUtxo.assets),
+      params.missionUtxo.address,
+    )
+    .txInInlineDatumPresent()
+    .txInRedeemerValue(plutusCloseSpendRedeemer(), 'Mesh')
+    .txInScript(script.scriptCbor)
+    .mintPlutusScriptV3()
+    .mint('-1', script.policyId, params.mission.id)
+    .mintingScript(script.scriptCbor)
+    .mintRedeemerValue(plutusBurnMissionRedeemer(params.missionUtxo.ref), 'Mesh')
+    .txIn(
+      sponsorFunding.ref.txHash,
+      sponsorFunding.ref.outputIndex,
+      toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
+      sponsorFunding.address,
+    )
+    .txInCollateral(
+      collateral.ref.txHash,
+      collateral.ref.outputIndex,
+      toMeshAssets(collateral.lovelace, collateral.assets),
+      collateral.address,
+    )
+    .txOut(params.missionDatum.ownerReturnAddress, [
+      { unit: 'lovelace', quantity: params.missionUtxo.lovelace },
+    ]);
+
+  if (params.publishOnChain && params.publicDescription) {
+    const cip20 = buildCip20Metadata('close', params.publicDescription);
+    if (cip20.ok) {
+      tx.metadataValue(CIP20_LABEL, cip20.data['674']);
+    }
+  }
+
+  tx.requiredSignerHash(params.missionDatum.ownerPkh)
+    .requiredSignerHash(sponsorPkh)
+    .changeAddress(params.sponsorAddress);
+
+  const txHex = await tx.complete();
+  return ok({ txHex, missionId: params.mission.id });
+}

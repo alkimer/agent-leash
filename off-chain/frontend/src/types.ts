@@ -1,0 +1,291 @@
+/**
+ * Frontend domain types aligned with off-chain/src/shared/types.ts
+ * and REST API responses for Agent-Leash.
+ */
+
+export type Lovelace = string;
+export type MissionId = string;
+export type Address = string;
+export type KeyHash = string;
+export type Network = 'devnet' | 'preprod';
+
+export type OutRef = {
+  txHash: string;
+  outputIndex: number;
+};
+
+export type Policy = {
+  maxPayment: Lovelace;
+  recipients: Address[];
+  expiryMs: number;
+  mayDelegate: boolean;
+  maxDepth: number;
+};
+
+export type ChildPolicy = Omit<Policy, 'maxDepth'>;
+
+export type PublicationState =
+  | 'NOT_REQUESTED'
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'NOT_CONFIRMED'
+  | 'MISMATCH';
+
+export type OperationDetails = {
+  description: string;
+  category?: string;
+  reference?: string;
+  provider?: string;
+  invoiceId?: string;
+  publishOnChain?: boolean;
+  publicDescription?: string;
+};
+
+export type Cip20Metadata = {
+  '674': {
+    msg: string[];
+  };
+};
+
+export type RootRequest = {
+  operationId: string;
+  ownerAddress?: Address;
+  agentId: string;
+  amount: Lovelace;
+  policy: Policy;
+  details?: OperationDetails;
+};
+
+export type ChildRequest = {
+  agentId: string;
+  amount: Lovelace;
+  policy: ChildPolicy;
+};
+
+export type DelegateRequest = {
+  operationId: string;
+  children: ChildRequest[];
+  details?: OperationDetails;
+};
+
+export type PayRequest = {
+  operationId: string;
+  recipient: Address;
+  amount: Lovelace;
+  details?: OperationDetails;
+};
+
+export type CloseMode = 'sponsored' | 'sovereign';
+
+export type CloseRequest = {
+  operationId: string;
+  mode?: CloseMode;
+  details?: OperationDetails;
+};
+
+export type MissionStatus = 'ACTIVE' | 'EXPIRED' | 'CLOSED' | 'UNKNOWN';
+
+export type MissionView = {
+  id: MissionId;
+  rootId: MissionId;
+  parentId: MissionId | null;
+  ownerPkh: KeyHash;
+  ownerReturnAddress: Address;
+  sponsorAddress: Address;
+  agentPkh: KeyHash;
+  agentId?: string;
+  depth: number;
+  policy: Policy;
+  asset: 'lovelace';
+  reserved: Lovelace;
+  minContinuation: Lovelace;
+  spendable: Lovelace;
+  utxo: OutRef | null;
+  status: MissionStatus;
+  observedAt: string;
+  asOfBlock?: string;
+};
+
+export type PaymentState =
+  | 'CREATED'
+  | 'BUILT'
+  | 'SIGNED'
+  | 'SUBMITTED'
+  | 'CONFIRMED'
+  | 'REJECTED'
+  | 'EXPIRED'
+  | 'FAILED'
+  | 'UNKNOWN';
+
+export type ServiceState =
+  | 'NOT_REQUESTED'
+  | 'REQUIREMENTS_RECEIVED'
+  | 'PENDING'
+  | 'COMPLETED'
+  | 'FAILED';
+
+export type OperationKind = 'CREATE_ROOT' | 'PAY' | 'DELEGATE' | 'CLOSE' | 'PURCHASE';
+
+export type ApiError = {
+  code: string;
+  message: string;
+  retryable: boolean;
+};
+
+export type Operation = {
+  operationId: string;
+  orgId?: string;
+  kind: OperationKind;
+  missionId?: MissionId;
+  childIds?: MissionId[];
+  paymentState: PaymentState;
+  serviceState: ServiceState;
+  txHash?: string;
+  fee?: Lovelace;
+  confirmedFeeLovelace?: Lovelace;
+  amount?: Lovelace;
+  rail?: 'direct' | 'x402';
+  details?: OperationDetails;
+  publicationRequested?: boolean;
+  publicationState?: PublicationState;
+  metadataVerifiedAt?: string;
+  publishedMetadata?: Cip20Metadata;
+  result?: {
+    message: string;
+  };
+  error?: ApiError;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type Result<T> =
+  | { ok: true; data: T }
+  | { ok: false; error: ApiError };
+
+export type NetworkManifest = {
+  protocolVersion: number;
+  network: Network;
+  networkIdentity: {
+    networkId: number;
+    protocolMagic: number;
+  };
+  scriptHash: string;
+  policyId: string;
+  scriptAddress: Address | '';
+  blueprintHash: string;
+  operationalCaps: {
+    maxRootAmountLovelace: Lovelace;
+    maxFeeLovelace: Lovelace;
+    maxCollateralLovelace: Lovelace;
+    maxChildrenPerDelegate: number;
+    maxDepth: number;
+    maxRecipients: number;
+  };
+};
+
+export type HealthResponse = {
+  ok: boolean;
+  network?: Network;
+  mode?: string;
+  timestamp?: string;
+  [key: string]: unknown;
+};
+
+export type AgentExposure = {
+  agentId: string;
+  agentPkh?: KeyHash;
+  reserved: Lovelace;
+  spendable: Lovelace;
+  activeMissions: number;
+};
+
+export type ExposureResponse = {
+  totalReserved: Lovelace;
+  totalSpendable: Lovelace;
+  activeMissions: number;
+  byAgent: AgentExposure[];
+  observedAt?: string;
+};
+
+export type OwnerMode = 'demo' | 'cip30';
+
+export type BalanceFreshness = 'LIVE' | 'STALE' | 'UNKNOWN';
+
+export type WalletBalanceView = {
+  address: Address;
+  confirmedLovelace: Lovelace;
+  freeLovelace: Lovelace;
+  reservedLovelace: Lovelace;
+  utxoCount: number;
+  freshness: BalanceFreshness;
+};
+
+export type ClientWalletsView = {
+  orgId: string;
+  network: Network;
+  treasury: WalletBalanceView & {
+    ownerPkh: KeyHash;
+  };
+  sponsor:
+    | (WalletBalanceView & {
+        accountIndex: number;
+        paymentPkh: KeyHash;
+        totalFeesPaid: Lovelace;
+      })
+    | null;
+  observedAt: string;
+};
+
+export type TopUpRecord = {
+  topupId: string;
+  orgId: string;
+  network: Network;
+  treasuryLovelace: Lovelace;
+  sponsorLovelace: Lovelace;
+  simulatedUsdCents: number;
+  simulatedMarkupCents: number;
+  txHash?: string;
+  status: PaymentState;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type TopUpRequest = {
+  topupId: string;
+  orgId: string;
+  treasuryLovelace: Lovelace;
+  sponsorLovelace: Lovelace;
+};
+
+export type FeeCostType = 'NETWORK_FEE' | 'COLLATERAL_LOSS' | 'SOVEREIGN_FEE';
+
+export type FeeRecord = {
+  id: string;
+  network: Network;
+  txHash: string;
+  orgId: string;
+  operationId: string;
+  sponsorAddress: Address;
+  feeLovelace: Lovelace;
+  costType: FeeCostType;
+  status: PaymentState;
+  createdAt: string;
+};
+
+export type LinkOwnerWalletRequest = {
+  network: Network;
+  ownerPkh: KeyHash;
+  returnAddress: Address;
+  signature?: string;
+  key?: string;
+};
+
+export type OwnerWalletRecord = {
+  orgId: string;
+  network: Network;
+  ownerPkh: KeyHash;
+  returnAddress: Address;
+  linkedAt: string;
+  verifiedAt?: string;
+};
+

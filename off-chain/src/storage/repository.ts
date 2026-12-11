@@ -1,0 +1,1438 @@
+import { ErrorCodes, errCode, ok } from '../shared/errors.js';
+import type { MissionStorePort } from '../shared/ports.js';
+import type {
+  Address,
+  ApiError,
+  Cip20Metadata,
+  KeyHash,
+  Lovelace,
+  MissionId,
+  MissionStatus,
+  MissionView,
+  Network,
+  Operation,
+  OperationKind,
+  PaymentState,
+  Policy,
+  Result,
+  ServiceState,
+} from '../shared/types.js';
+import { computeRiskExposure, type DetailedRiskExposure } from './exposure.js';
+import {
+  acquireLock,
+  listLockedKeys,
+  releaseLock,
+  releaseLocksForOperation,
+  type LockKind,
+  type LockRecord,
+} from './locks.js';
+import { applySchema, initDatabase, type SqliteDatabase } from './schema.js';
+
+export type PublicationState =
+  | 'NOT_REQUESTED'
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'NOT_CONFIRMED'
+  | 'MISMATCH';
+
+export interface OperationDetails {
+  description: string;
+  category?: string;
+  reference?: string;
+  provider?: string;
+  invoiceId?: string;
+  publishOnChain?: boolean;
+  publicDescription?: string;
+}
+
+export type StoredOperation = Operation & {
+  orgId?: string;
+  details?: OperationDetails;
+  publicationRequested?: boolean;
+  publicationState?: PublicationState;
+  confirmedFeeLovelace?: Lovelace;
+  metadataVerifiedAt?: string;
+  publishedMetadata?: Cip20Metadata;
+};
+
+export interface MissionTreeNode {
+  mission: MissionView;
+  children: MissionTreeNode[];
+}
+
+export interface OperationStatePatch {
+  paymentState?: PaymentState;
+  serviceState?: ServiceState;
+  missionId?: MissionId;
+  childIds?: MissionId[];
+  txHash?: string;
+  fee?: Lovelace;
+  amount?: Lovelace;
+  rail?: 'direct' | 'x402';
+  result?: { message: string };
+  error?: ApiError;
+  preparedTxCbor?: string;
+  orgId?: string;
+  details?: OperationDetails;
+  publicationRequested?: boolean;
+  publicationState?: PublicationState;
+  confirmedFeeLovelace?: Lovelace;
+  metadataVerifiedAt?: string;
+  publishedMetadata?: Cip20Metadata;
+  updatedAt?: string;
+}
+
+interface MissionRow {
+  id: string;
+  root_id: string;
+  parent_id: string | null;
+  owner_pkh: string;
+  owner_return_address: string;
+  sponsor_address: string;
+  agent_pkh: string;
+  agent_id: string | null;
+  depth: number;
+  policy_json: string;
+  reserved: string;
+  min_continuation: string;
+  spendable: string;
+  utxo_tx_hash: string | null;
+  utxo_output_index: number | null;
+  status: string;
+  observed_at: string;
+  as_of_block: string | null;
+}
+
+interface OperationRow {
+  operation_id: string;
+  actor_id: string;
+  org_id: string | null;
+  kind: string;
+  request_hash: string | null;
+  mission_id: string | null;
+  child_ids_json: string | null;
+  payment_state: string;
+  service_state: string;
+  tx_hash: string | null;
+  fee: string | null;
+  amount: string | null;
+  rail: string | null;
+  result_json: string | null;
+  error_json: string | null;
+  prepared_tx_cbor: string | null;
+  details_json: string | null;
+  publication_requested: number;
+  publication_state: string;
+  confirmed_fee_lovelace: string | null;
+  metadata_verified_at: string | null;
+  published_metadata_json: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function rowToMission(row: MissionRow): MissionView {
+  return {
+    id: row.id,
+    rootId: row.root_id,
+    parentId: row.parent_id,
+    ownerPkh: row.owner_pkh,
+    ownerReturnAddress: row.owner_return_address,
+    sponsorAddress: row.sponsor_address,
+    agentPkh: row.agent_pkh,
+    ...(row.agent_id !== null ? { agentId: row.agent_id } : {}),
+    depth: row.depth,
+    policy: JSON.parse(row.policy_json) as Policy,
+    asset: 'lovelace',
+    reserved: row.reserved,
+    minContinuation: row.min_continuation,
+    spendable: row.spendable,
+    utxo:
+      row.utxo_tx_hash !== null && row.utxo_output_index !== null
+        ? { txHash: row.utxo_tx_hash, outputIndex: row.utxo_output_index }
+        : null,
+    status: row.status as MissionStatus,
+    observedAt: row.observed_at,
+    ...(row.as_of_block !== null ? { asOfBlock: row.as_of_block } : {}),
+  };
+}
+
+function rowToOperation(row: OperationRow): StoredOperation {
+  return {
+    operationId: row.operation_id,
+    ...(row.org_id !== null ? { orgId: row.org_id } : {}),
+    kind: row.kind as OperationKind,
+    ...(row.mission_id !== null ? { missionId: row.mission_id } : {}),
+    ...(row.child_ids_json !== null
+      ? { childIds: JSON.parse(row.child_ids_json) as MissionId[] }
+      : {}),
+    paymentState: row.payment_state as PaymentState,
+    serviceState: row.service_state as ServiceState,
+    ...(row.tx_hash !== null ? { txHash: row.tx_hash } : {}),
+    ...(row.fee !== null ? { fee: row.fee } : {}),
+    ...(row.amount !== null ? { amount: row.amount } : {}),
+    ...(row.rail !== null ? { rail: row.rail as 'direct' | 'x402' } : {}),
+    ...(row.result_json !== null
+      ? { result: JSON.parse(row.result_json) as { message: string } }
+      : {}),
+    ...(row.error_json !== null
+      ? { error: JSON.parse(row.error_json) as ApiError }
+      : {}),
+    ...(row.details_json !== null
+      ? { details: JSON.parse(row.details_json) as OperationDetails }
+      : {}),
+    publicationRequested: row.publication_requested === 1,
+    publicationState: (row.publication_state || 'NOT_REQUESTED') as PublicationState,
+    ...(row.confirmed_fee_lovelace !== null
+      ? { confirmedFeeLovelace: row.confirmed_fee_lovelace }
+      : {}),
+    ...(row.metadata_verified_at !== null
+      ? { metadataVerifiedAt: row.metadata_verified_at }
+      : {}),
+    ...(row.published_metadata_json !== null
+      ? {
+          publishedMetadata: JSON.parse(row.published_metadata_json) as Cip20Metadata,
+        }
+      : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export interface OrganizationRecord {
+  orgId: string;
+  name?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OwnerWalletRecord {
+  orgId: string;
+  network: Network;
+  ownerPkh: KeyHash;
+  returnAddress: Address;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DerivedSponsorWallet {
+  sponsorAddress: Address;
+  sponsorPkh: KeyHash;
+  derivationPath?: string;
+}
+
+export interface SponsorWalletRecord {
+  sponsorId: number;
+  orgId: string;
+  network: Network;
+  rootRef: string;
+  accountIndex: number;
+  sponsorAddress: Address;
+  sponsorPkh: KeyHash;
+  derivationPath?: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TopUpRecord {
+  topupId: string;
+  orgId: string;
+  network: Network;
+  actorId: string;
+  sponsorAddress: Address;
+  fromAddress?: Address;
+  amount: Lovelace;
+  state: PaymentState;
+  txHash?: string;
+  fee?: Lovelace;
+  preparedTxCbor?: string;
+  error?: ApiError;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateTopUpInput {
+  topupId: string;
+  orgId: string;
+  network: Network;
+  actorId: string;
+  requestHash: string;
+  sponsorAddress: Address;
+  fromAddress?: Address;
+  amount: Lovelace;
+  state?: PaymentState;
+  txHash?: string;
+  fee?: Lovelace;
+  preparedTxCbor?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface TopUpStatePatch {
+  state?: PaymentState;
+  txHash?: string;
+  fee?: Lovelace;
+  preparedTxCbor?: string;
+  error?: ApiError;
+  updatedAt?: string;
+}
+
+export type FeeCostType = 'tx_fee' | 'service_fee' | 'min_ada' | string;
+
+export interface FeeRecord {
+  id: number;
+  orgId: string;
+  network: Network;
+  txHash: string;
+  costType: FeeCostType;
+  amount: Lovelace;
+  operationId?: string;
+  missionId?: MissionId;
+  sponsorAddress?: Address;
+  recordedAt: string;
+}
+
+export interface RecordFeeInput {
+  orgId: string;
+  network: Network;
+  txHash: string;
+  costType: FeeCostType;
+  amount: Lovelace;
+  operationId?: string;
+  missionId?: MissionId;
+  sponsorAddress?: Address;
+  recordedAt?: string;
+}
+
+interface OrganizationRow {
+  org_id: string;
+  name: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface OwnerWalletRow {
+  org_id: string;
+  network: string;
+  owner_pkh: string;
+  return_address: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface SponsorWalletRow {
+  sponsor_id: number;
+  org_id: string;
+  network: string;
+  root_ref: string;
+  account_index: number;
+  sponsor_address: string;
+  sponsor_pkh: string;
+  derivation_path: string | null;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface TopUpRow {
+  topup_id: string;
+  org_id: string;
+  network: string;
+  actor_id: string;
+  request_hash: string;
+  sponsor_address: string;
+  from_address: string | null;
+  amount: string;
+  state: string;
+  tx_hash: string | null;
+  fee: string | null;
+  prepared_tx_cbor: string | null;
+  error_json: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface FeeRecordRow {
+  id: number;
+  org_id: string;
+  network: string;
+  tx_hash: string;
+  cost_type: string;
+  amount: string;
+  operation_id: string | null;
+  mission_id: string | null;
+  sponsor_address: string | null;
+  recorded_at: string;
+}
+
+function rowToOrganization(row: OrganizationRow): OrganizationRecord {
+  return {
+    orgId: row.org_id,
+    ...(row.name !== null ? { name: row.name } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToOwnerWallet(row: OwnerWalletRow): OwnerWalletRecord {
+  return {
+    orgId: row.org_id,
+    network: row.network as Network,
+    ownerPkh: row.owner_pkh,
+    returnAddress: row.return_address,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToSponsorWallet(row: SponsorWalletRow): SponsorWalletRecord {
+  return {
+    sponsorId: row.sponsor_id,
+    orgId: row.org_id,
+    network: row.network as Network,
+    rootRef: row.root_ref,
+    accountIndex: row.account_index,
+    sponsorAddress: row.sponsor_address,
+    sponsorPkh: row.sponsor_pkh,
+    ...(row.derivation_path !== null ? { derivationPath: row.derivation_path } : {}),
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToTopUp(row: TopUpRow): TopUpRecord {
+  return {
+    topupId: row.topup_id,
+    orgId: row.org_id,
+    network: row.network as Network,
+    actorId: row.actor_id,
+    sponsorAddress: row.sponsor_address,
+    ...(row.from_address !== null ? { fromAddress: row.from_address } : {}),
+    amount: row.amount,
+    state: row.state as PaymentState,
+    ...(row.tx_hash !== null ? { txHash: row.tx_hash } : {}),
+    ...(row.fee !== null ? { fee: row.fee } : {}),
+    ...(row.prepared_tx_cbor !== null ? { preparedTxCbor: row.prepared_tx_cbor } : {}),
+    ...(row.error_json !== null ? { error: JSON.parse(row.error_json) as ApiError } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToFeeRecord(row: FeeRecordRow): FeeRecord {
+  return {
+    id: row.id,
+    orgId: row.org_id,
+    network: row.network as Network,
+    txHash: row.tx_hash,
+    costType: row.cost_type,
+    amount: row.amount,
+    ...(row.operation_id !== null ? { operationId: row.operation_id } : {}),
+    ...(row.mission_id !== null ? { missionId: row.mission_id } : {}),
+    ...(row.sponsor_address !== null ? { sponsorAddress: row.sponsor_address } : {}),
+    recordedAt: row.recorded_at,
+  };
+}
+
+/**
+ * SQLite-backed implementation of MissionStorePort with idempotent operation creation,
+ * exclusive UTxO/sponsor locks, mission tree projection, and BigInt risk exposure.
+ */
+export class SqliteMissionStore implements MissionStorePort {
+  private readonly database: SqliteDatabase;
+  private readonly ownsConnection: boolean;
+
+  constructor(dbPathOrDb: string | SqliteDatabase = process.env.DB_PATH || ':memory:') {
+    if (typeof dbPathOrDb === 'string') {
+      this.database = initDatabase(dbPathOrDb);
+      this.ownsConnection = true;
+    } else {
+      applySchema(dbPathOrDb);
+      this.database = dbPathOrDb;
+      this.ownsConnection = false;
+    }
+  }
+
+  get db(): SqliteDatabase {
+    return this.database;
+  }
+
+  close(): void {
+    if (this.ownsConnection && this.database.open) {
+      this.database.close();
+    }
+  }
+
+  async upsertMission(mission: MissionView): Promise<void> {
+    this.database
+      .prepare(
+        `INSERT INTO missions (
+          id, root_id, parent_id, owner_pkh, owner_return_address, sponsor_address,
+          agent_pkh, agent_id, depth, policy_json, reserved, min_continuation, spendable,
+          utxo_tx_hash, utxo_output_index, status, observed_at, as_of_block
+        ) VALUES (
+          @id, @root_id, @parent_id, @owner_pkh, @owner_return_address, @sponsor_address,
+          @agent_pkh, @agent_id, @depth, @policy_json, @reserved, @min_continuation, @spendable,
+          @utxo_tx_hash, @utxo_output_index, @status, @observed_at, @as_of_block
+        )
+        ON CONFLICT(id) DO UPDATE SET
+          root_id = excluded.root_id,
+          parent_id = excluded.parent_id,
+          owner_pkh = excluded.owner_pkh,
+          owner_return_address = excluded.owner_return_address,
+          sponsor_address = excluded.sponsor_address,
+          agent_pkh = excluded.agent_pkh,
+          agent_id = excluded.agent_id,
+          depth = excluded.depth,
+          policy_json = excluded.policy_json,
+          reserved = excluded.reserved,
+          min_continuation = excluded.min_continuation,
+          spendable = excluded.spendable,
+          utxo_tx_hash = excluded.utxo_tx_hash,
+          utxo_output_index = excluded.utxo_output_index,
+          status = excluded.status,
+          observed_at = excluded.observed_at,
+          as_of_block = excluded.as_of_block`,
+      )
+      .run({
+        id: mission.id,
+        root_id: mission.rootId,
+        parent_id: mission.parentId,
+        owner_pkh: mission.ownerPkh,
+        owner_return_address: mission.ownerReturnAddress,
+        sponsor_address: mission.sponsorAddress,
+        agent_pkh: mission.agentPkh,
+        agent_id: mission.agentId ?? null,
+        depth: mission.depth,
+        policy_json: JSON.stringify(mission.policy),
+        reserved: mission.reserved,
+        min_continuation: mission.minContinuation,
+        spendable: mission.spendable,
+        utxo_tx_hash: mission.utxo?.txHash ?? null,
+        utxo_output_index: mission.utxo?.outputIndex ?? null,
+        status: mission.status,
+        observed_at: mission.observedAt,
+        as_of_block: mission.asOfBlock ?? null,
+      });
+  }
+
+  async getMission(id: MissionId): Promise<MissionView | null> {
+    const row = this.database
+      .prepare(`SELECT * FROM missions WHERE id = ?`)
+      .get(id) as MissionRow | undefined;
+
+    return row ? rowToMission(row) : null;
+  }
+
+  async listMissions(filter?: {
+    rootId?: MissionId;
+    status?: MissionStatus;
+  }): Promise<MissionView[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (filter?.rootId) {
+      clauses.push('root_id = ?');
+      params.push(filter.rootId);
+    }
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.database
+      .prepare(
+        `SELECT * FROM missions ${where} ORDER BY depth ASC, observed_at ASC, id ASC`,
+      )
+      .all(...params) as MissionRow[];
+
+    return rows.map(rowToMission);
+  }
+
+  async getMissionTree(rootId?: MissionId): Promise<MissionTreeNode[]> {
+    const missions = await this.listMissions(rootId ? { rootId } : undefined);
+    const nodeMap = new Map<MissionId, MissionTreeNode>();
+
+    for (const mission of missions) {
+      nodeMap.set(mission.id, { mission, children: [] });
+    }
+
+    const roots: MissionTreeNode[] = [];
+    for (const node of nodeMap.values()) {
+      const parentId = node.mission.parentId;
+      if (parentId && nodeMap.has(parentId)) {
+        nodeMap.get(parentId)!.children.push(node);
+      } else {
+        roots.push(node);
+      }
+    }
+
+    return roots;
+  }
+
+  async getOperation(operationId: string): Promise<StoredOperation | null> {
+    const row = this.database
+      .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+      .get(operationId) as OperationRow | undefined;
+
+    return row ? rowToOperation(row) : null;
+  }
+
+  async listOperations(filter?: {
+    actorId?: string;
+    orgId?: string;
+    missionId?: MissionId;
+    paymentState?: PaymentState;
+  }): Promise<StoredOperation[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (filter?.actorId) {
+      clauses.push('actor_id = ?');
+      params.push(filter.actorId);
+    }
+    if (filter?.orgId) {
+      clauses.push('org_id = ?');
+      params.push(filter.orgId);
+    }
+    if (filter?.missionId) {
+      clauses.push('mission_id = ?');
+      params.push(filter.missionId);
+    }
+    if (filter?.paymentState) {
+      clauses.push('payment_state = ?');
+      params.push(filter.paymentState);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.database
+      .prepare(
+        `SELECT * FROM operations ${where} ORDER BY created_at DESC, operation_id ASC`,
+      )
+      .all(...params) as OperationRow[];
+
+    return rows.map(rowToOperation);
+  }
+
+  async saveOperation(
+    op: StoredOperation,
+    requestHash?: string,
+    actorId: string = 'system',
+    preparedTxCbor?: string,
+  ): Promise<void> {
+    const pubRequestedSet = op.publicationRequested !== undefined ? 1 : 0;
+    const pubStateSet = op.publicationState !== undefined ? 1 : 0;
+
+    this.database
+      .prepare(
+        `INSERT INTO operations (
+          operation_id, actor_id, org_id, kind, request_hash, mission_id, child_ids_json,
+          payment_state, service_state, tx_hash, fee, amount, rail,
+          result_json, error_json, prepared_tx_cbor,
+          details_json, publication_requested, publication_state,
+          confirmed_fee_lovelace, metadata_verified_at, published_metadata_json,
+          created_at, updated_at
+        ) VALUES (
+          @operation_id, @actor_id, @org_id, @kind, @request_hash, @mission_id, @child_ids_json,
+          @payment_state, @service_state, @tx_hash, @fee, @amount, @rail,
+          @result_json, @error_json, @prepared_tx_cbor,
+          @details_json, @publication_requested, @publication_state,
+          @confirmed_fee_lovelace, @metadata_verified_at, @published_metadata_json,
+          @created_at, @updated_at
+        )
+        ON CONFLICT(operation_id) DO UPDATE SET
+          org_id = COALESCE(excluded.org_id, operations.org_id),
+          kind = excluded.kind,
+          request_hash = COALESCE(excluded.request_hash, operations.request_hash),
+          mission_id = excluded.mission_id,
+          child_ids_json = excluded.child_ids_json,
+          payment_state = excluded.payment_state,
+          service_state = excluded.service_state,
+          tx_hash = excluded.tx_hash,
+          fee = excluded.fee,
+          amount = excluded.amount,
+          rail = excluded.rail,
+          result_json = excluded.result_json,
+          error_json = excluded.error_json,
+          prepared_tx_cbor = COALESCE(excluded.prepared_tx_cbor, operations.prepared_tx_cbor),
+          details_json = COALESCE(excluded.details_json, operations.details_json),
+          publication_requested = CASE
+            WHEN @pub_requested_set = 1 THEN excluded.publication_requested
+            ELSE operations.publication_requested
+          END,
+          publication_state = CASE
+            WHEN @pub_state_set = 1 THEN excluded.publication_state
+            ELSE operations.publication_state
+          END,
+          confirmed_fee_lovelace = COALESCE(excluded.confirmed_fee_lovelace, operations.confirmed_fee_lovelace),
+          metadata_verified_at = COALESCE(excluded.metadata_verified_at, operations.metadata_verified_at),
+          published_metadata_json = COALESCE(excluded.published_metadata_json, operations.published_metadata_json),
+          updated_at = excluded.updated_at`,
+      )
+      .run({
+        operation_id: op.operationId,
+        actor_id: actorId,
+        org_id: op.orgId ?? null,
+        kind: op.kind,
+        request_hash: requestHash ?? null,
+        mission_id: op.missionId ?? null,
+        child_ids_json: op.childIds ? JSON.stringify(op.childIds) : null,
+        payment_state: op.paymentState,
+        service_state: op.serviceState,
+        tx_hash: op.txHash ?? null,
+        fee: op.fee ?? null,
+        amount: op.amount ?? null,
+        rail: op.rail ?? null,
+        result_json: op.result ? JSON.stringify(op.result) : null,
+        error_json: op.error ? JSON.stringify(op.error) : null,
+        prepared_tx_cbor: preparedTxCbor ?? null,
+        details_json: op.details ? JSON.stringify(op.details) : null,
+        publication_requested: op.publicationRequested ? 1 : 0,
+        publication_state: op.publicationState ?? 'NOT_REQUESTED',
+        confirmed_fee_lovelace: op.confirmedFeeLovelace ?? null,
+        metadata_verified_at: op.metadataVerifiedAt ?? null,
+        published_metadata_json: op.publishedMetadata
+          ? JSON.stringify(op.publishedMetadata)
+          : null,
+        pub_requested_set: pubRequestedSet,
+        pub_state_set: pubStateSet,
+        created_at: op.createdAt,
+        updated_at: op.updatedAt,
+      });
+  }
+
+  /**
+   * Create an operation idempotently.
+   * Same (actorId, operationId, canonicalRequestHash) returns the existing operation with created=false.
+   * Mismatched actor or canonicalRequestHash returns IDEMPOTENCY_CONFLICT.
+   */
+  async createOperationIdempotent(
+    actorId: string,
+    op: StoredOperation,
+    canonicalRequestHash: string,
+    preparedTxCbor?: string,
+  ): Promise<Result<{ operation: StoredOperation; created: boolean }>> {
+    const txn = this.database.transaction(
+      (): Result<{ operation: StoredOperation; created: boolean }> => {
+        const existing = this.database
+          .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+          .get(op.operationId) as OperationRow | undefined;
+
+        if (existing) {
+          if (
+            existing.actor_id !== actorId ||
+            existing.request_hash !== canonicalRequestHash ||
+            existing.kind !== op.kind
+          ) {
+            return errCode(
+              ErrorCodes.IDEMPOTENCY_CONFLICT,
+              `Operation "${op.operationId}" already exists with a different actor, kind, or request payload.`,
+            );
+          }
+          return ok({
+            operation: rowToOperation(existing),
+            created: false,
+          });
+        }
+
+        this.database
+          .prepare(
+            `INSERT INTO operations (
+              operation_id, actor_id, org_id, kind, request_hash, mission_id, child_ids_json,
+              payment_state, service_state, tx_hash, fee, amount, rail,
+              result_json, error_json, prepared_tx_cbor,
+              details_json, publication_requested, publication_state,
+              confirmed_fee_lovelace, metadata_verified_at, published_metadata_json,
+              created_at, updated_at
+            ) VALUES (
+              @operation_id, @actor_id, @org_id, @kind, @request_hash, @mission_id, @child_ids_json,
+              @payment_state, @service_state, @tx_hash, @fee, @amount, @rail,
+              @result_json, @error_json, @prepared_tx_cbor,
+              @details_json, @publication_requested, @publication_state,
+              @confirmed_fee_lovelace, @metadata_verified_at, @published_metadata_json,
+              @created_at, @updated_at
+            )`,
+          )
+          .run({
+            operation_id: op.operationId,
+            actor_id: actorId,
+            org_id: op.orgId ?? null,
+            kind: op.kind,
+            request_hash: canonicalRequestHash,
+            mission_id: op.missionId ?? null,
+            child_ids_json: op.childIds ? JSON.stringify(op.childIds) : null,
+            payment_state: op.paymentState,
+            service_state: op.serviceState,
+            tx_hash: op.txHash ?? null,
+            fee: op.fee ?? null,
+            amount: op.amount ?? null,
+            rail: op.rail ?? null,
+            result_json: op.result ? JSON.stringify(op.result) : null,
+            error_json: op.error ? JSON.stringify(op.error) : null,
+            prepared_tx_cbor: preparedTxCbor ?? null,
+            details_json: op.details ? JSON.stringify(op.details) : null,
+            publication_requested: op.publicationRequested ? 1 : 0,
+            publication_state: op.publicationState ?? 'NOT_REQUESTED',
+            confirmed_fee_lovelace: op.confirmedFeeLovelace ?? null,
+            metadata_verified_at: op.metadataVerifiedAt ?? null,
+            published_metadata_json: op.publishedMetadata
+              ? JSON.stringify(op.publishedMetadata)
+              : null,
+            created_at: op.createdAt,
+            updated_at: op.updatedAt,
+          });
+
+        const inserted = this.database
+          .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+          .get(op.operationId) as OperationRow;
+
+        return ok({ operation: rowToOperation(inserted), created: true });
+      },
+    );
+
+    return txn();
+  }
+
+  /**
+   * Update operation lifecycle state and metadata atomically.
+   * Prevents illegal regression from CONFIRMED back to CREATED.
+   */
+  async updateOperationState(
+    operationId: string,
+    patch: OperationStatePatch,
+  ): Promise<Result<StoredOperation>> {
+    const txn = this.database.transaction((): Result<StoredOperation> => {
+      const existing = this.database
+        .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+        .get(operationId) as OperationRow | undefined;
+
+      if (!existing) {
+        return errCode(
+          ErrorCodes.VALIDATION_ERROR,
+          `Operation "${operationId}" not found.`,
+        );
+      }
+
+      if (
+        existing.payment_state === 'CONFIRMED' &&
+        patch.paymentState === 'CREATED'
+      ) {
+        return errCode(
+          ErrorCodes.POLICY_VIOLATION,
+          `Operation "${operationId}" cannot transition from CONFIRMED to CREATED.`,
+        );
+      }
+
+      const updatedAt = patch.updatedAt ?? new Date().toISOString();
+
+      this.database
+        .prepare(
+          `UPDATE operations SET
+            payment_state = COALESCE(@payment_state, payment_state),
+            service_state = COALESCE(@service_state, service_state),
+            mission_id = COALESCE(@mission_id, mission_id),
+            child_ids_json = COALESCE(@child_ids_json, child_ids_json),
+            tx_hash = COALESCE(@tx_hash, tx_hash),
+            fee = COALESCE(@fee, fee),
+            amount = COALESCE(@amount, amount),
+            rail = COALESCE(@rail, rail),
+            result_json = COALESCE(@result_json, result_json),
+            error_json = COALESCE(@error_json, error_json),
+            prepared_tx_cbor = COALESCE(@prepared_tx_cbor, prepared_tx_cbor),
+            org_id = COALESCE(@org_id, org_id),
+            details_json = COALESCE(@details_json, details_json),
+            publication_requested = COALESCE(@publication_requested, publication_requested),
+            publication_state = COALESCE(@publication_state, publication_state),
+            confirmed_fee_lovelace = COALESCE(@confirmed_fee_lovelace, confirmed_fee_lovelace),
+            metadata_verified_at = COALESCE(@metadata_verified_at, metadata_verified_at),
+            published_metadata_json = COALESCE(@published_metadata_json, published_metadata_json),
+            updated_at = @updated_at
+          WHERE operation_id = @operation_id`,
+        )
+        .run({
+          operation_id: operationId,
+          payment_state: patch.paymentState ?? null,
+          service_state: patch.serviceState ?? null,
+          mission_id: patch.missionId ?? null,
+          child_ids_json:
+            patch.childIds !== undefined ? JSON.stringify(patch.childIds) : null,
+          tx_hash: patch.txHash ?? null,
+          fee: patch.fee ?? null,
+          amount: patch.amount ?? null,
+          rail: patch.rail ?? null,
+          result_json:
+            patch.result !== undefined ? JSON.stringify(patch.result) : null,
+          error_json:
+            patch.error !== undefined ? JSON.stringify(patch.error) : null,
+          prepared_tx_cbor: patch.preparedTxCbor ?? null,
+          org_id: patch.orgId ?? null,
+          details_json:
+            patch.details !== undefined ? JSON.stringify(patch.details) : null,
+          publication_requested:
+            patch.publicationRequested !== undefined
+              ? patch.publicationRequested
+                ? 1
+                : 0
+              : null,
+          publication_state: patch.publicationState ?? null,
+          confirmed_fee_lovelace: patch.confirmedFeeLovelace ?? null,
+          metadata_verified_at: patch.metadataVerifiedAt ?? null,
+          published_metadata_json:
+            patch.publishedMetadata !== undefined
+              ? JSON.stringify(patch.publishedMetadata)
+              : null,
+          updated_at: updatedAt,
+        });
+
+      const updated = this.database
+        .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+        .get(operationId) as OperationRow;
+
+      return ok(rowToOperation(updated));
+    });
+
+    return txn();
+  }
+
+  async getPreparedTxCbor(operationId: string): Promise<string | null> {
+    const row = this.database
+      .prepare(`SELECT prepared_tx_cbor FROM operations WHERE operation_id = ?`)
+      .get(operationId) as { prepared_tx_cbor: string | null } | undefined;
+
+    return row?.prepared_tx_cbor ?? null;
+  }
+
+  async getRiskExposureSummary(network: Network): Promise<DetailedRiskExposure> {
+    return computeRiskExposure(this.database, network);
+  }
+
+  acquireLock(
+    lockKey: string,
+    operationId: string,
+    kind?: LockKind,
+  ): Result<LockRecord> {
+    return acquireLock(this.database, lockKey, operationId, kind);
+  }
+
+  releaseLock(
+    lockKey: string,
+    operationId: string,
+  ): Result<{ released: boolean }> {
+    return releaseLock(this.database, lockKey, operationId);
+  }
+
+  releaseLocksForOperation(operationId: string): number {
+    return releaseLocksForOperation(this.database, operationId);
+  }
+
+  listLockedUtxoKeys(): string[] {
+    return listLockedKeys(this.database);
+  }
+
+  private ensureOrganizationSync(orgId: string, name?: string): OrganizationRecord {
+    const now = new Date().toISOString();
+    this.database
+      .prepare(
+        `INSERT INTO organizations (org_id, name, created_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(org_id) DO UPDATE SET
+           name = COALESCE(excluded.name, organizations.name),
+           updated_at = CASE
+             WHEN excluded.name IS NOT NULL AND excluded.name IS NOT organizations.name
+               THEN excluded.updated_at
+             ELSE organizations.updated_at
+           END`,
+      )
+      .run(orgId, name ?? null, now, now);
+
+    const row = this.database
+      .prepare(`SELECT * FROM organizations WHERE org_id = ?`)
+      .get(orgId) as OrganizationRow;
+
+    return rowToOrganization(row);
+  }
+
+  async ensureOrganization(orgId: string, name?: string): Promise<OrganizationRecord> {
+    const txn = this.database.transaction(() => this.ensureOrganizationSync(orgId, name));
+    return txn();
+  }
+
+  async linkOwnerWallet(params: {
+    orgId: string;
+    network: Network;
+    ownerPkh: KeyHash;
+    returnAddress: Address;
+  }): Promise<OwnerWalletRecord> {
+    const txn = this.database.transaction((): OwnerWalletRecord => {
+      this.ensureOrganizationSync(params.orgId);
+      const now = new Date().toISOString();
+
+      this.database
+        .prepare(
+          `INSERT INTO owner_wallets (
+            org_id, network, owner_pkh, return_address, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(network, org_id) DO UPDATE SET
+            owner_pkh = excluded.owner_pkh,
+            return_address = excluded.return_address,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          params.orgId,
+          params.network,
+          params.ownerPkh,
+          params.returnAddress,
+          now,
+          now,
+        );
+
+      const row = this.database
+        .prepare(`SELECT * FROM owner_wallets WHERE network = ? AND org_id = ?`)
+        .get(params.network, params.orgId) as OwnerWalletRow;
+
+      return rowToOwnerWallet(row);
+    });
+
+    return txn();
+  }
+
+  async getOwnerWallet(
+    orgId: string,
+    network: Network,
+  ): Promise<OwnerWalletRecord | null> {
+    const row = this.database
+      .prepare(`SELECT * FROM owner_wallets WHERE network = ? AND org_id = ?`)
+      .get(network, orgId) as OwnerWalletRow | undefined;
+
+    return row ? rowToOwnerWallet(row) : null;
+  }
+
+  async getNextAccountIndex(network: Network, rootRef: string): Promise<number> {
+    const row = this.database
+      .prepare(
+        `SELECT COALESCE(MAX(account_index), 0) + 1 AS next_index
+         FROM sponsor_wallets
+         WHERE network = ? AND root_ref = ?`,
+      )
+      .get(network, rootRef) as { next_index: number };
+
+    return Math.max(1, row.next_index);
+  }
+
+  async getSponsorWallet(
+    orgId: string,
+    network: Network,
+  ): Promise<SponsorWalletRecord | null> {
+    const row = this.database
+      .prepare(`SELECT * FROM sponsor_wallets WHERE network = ? AND org_id = ?`)
+      .get(network, orgId) as SponsorWalletRow | undefined;
+
+    return row ? rowToSponsorWallet(row) : null;
+  }
+
+  async ensureSponsorWallet(params: {
+    orgId: string;
+    network: Network;
+    rootRef: string;
+    deriveFn: (accountIndex: number) => DerivedSponsorWallet;
+  }): Promise<SponsorWalletRecord> {
+    const txn = this.database.transaction((): SponsorWalletRecord => {
+      const existing = this.database
+        .prepare(
+          `SELECT * FROM sponsor_wallets WHERE network = ? AND org_id = ? AND status = 'ACTIVE'`,
+        )
+        .get(params.network, params.orgId) as SponsorWalletRow | undefined;
+
+      if (existing) {
+        return rowToSponsorWallet(existing);
+      }
+
+      this.ensureOrganizationSync(params.orgId);
+
+      const nextRow = this.database
+        .prepare(
+          `SELECT COALESCE(MAX(account_index), 0) + 1 AS next_index
+           FROM sponsor_wallets
+           WHERE network = ? AND root_ref = ?`,
+        )
+        .get(params.network, params.rootRef) as { next_index: number };
+
+      const accountIndex = Math.max(1, nextRow.next_index);
+      const derived = params.deriveFn(accountIndex);
+      const now = new Date().toISOString();
+
+      this.database
+        .prepare(
+          `INSERT INTO sponsor_wallets (
+            org_id, network, root_ref, account_index, sponsor_address, sponsor_pkh,
+            derivation_path, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
+        )
+        .run(
+          params.orgId,
+          params.network,
+          params.rootRef,
+          accountIndex,
+          derived.sponsorAddress,
+          derived.sponsorPkh,
+          derived.derivationPath ?? null,
+          now,
+          now,
+        );
+
+      const inserted = this.database
+        .prepare(`SELECT * FROM sponsor_wallets WHERE network = ? AND org_id = ?`)
+        .get(params.network, params.orgId) as SponsorWalletRow;
+
+      return rowToSponsorWallet(inserted);
+    });
+
+    return txn.immediate();
+  }
+
+  async createTopUpIdempotent(
+    input: CreateTopUpInput,
+  ): Promise<Result<{ topup: TopUpRecord; created: boolean }>> {
+    const txn = this.database.transaction(
+      (): Result<{ topup: TopUpRecord; created: boolean }> => {
+        const existing = this.database
+          .prepare(`SELECT * FROM topups WHERE topup_id = ?`)
+          .get(input.topupId) as TopUpRow | undefined;
+
+        if (existing) {
+          if (
+            existing.actor_id !== input.actorId ||
+            existing.request_hash !== input.requestHash ||
+            existing.org_id !== input.orgId ||
+            existing.network !== input.network
+          ) {
+            return errCode(
+              ErrorCodes.IDEMPOTENCY_CONFLICT,
+              `TopUp "${input.topupId}" already exists with a different actor, org, network, or request payload.`,
+            );
+          }
+
+          return ok({
+            topup: rowToTopUp(existing),
+            created: false,
+          });
+        }
+
+        this.ensureOrganizationSync(input.orgId);
+
+        const now = new Date().toISOString();
+        const createdAt = input.createdAt ?? now;
+        const updatedAt = input.updatedAt ?? createdAt;
+        const state = input.state ?? 'CREATED';
+
+        this.database
+          .prepare(
+            `INSERT INTO topups (
+              topup_id, org_id, network, actor_id, request_hash, sponsor_address,
+              from_address, amount, state, tx_hash, fee, prepared_tx_cbor,
+              error_json, created_at, updated_at
+            ) VALUES (
+              @topup_id, @org_id, @network, @actor_id, @request_hash, @sponsor_address,
+              @from_address, @amount, @state, @tx_hash, @fee, @prepared_tx_cbor,
+              @error_json, @created_at, @updated_at
+            )`,
+          )
+          .run({
+            topup_id: input.topupId,
+            org_id: input.orgId,
+            network: input.network,
+            actor_id: input.actorId,
+            request_hash: input.requestHash,
+            sponsor_address: input.sponsorAddress,
+            from_address: input.fromAddress ?? null,
+            amount: input.amount,
+            state,
+            tx_hash: input.txHash ?? null,
+            fee: input.fee ?? null,
+            prepared_tx_cbor: input.preparedTxCbor ?? null,
+            error_json: null,
+            created_at: createdAt,
+            updated_at: updatedAt,
+          });
+
+        const inserted = this.database
+          .prepare(`SELECT * FROM topups WHERE topup_id = ?`)
+          .get(input.topupId) as TopUpRow;
+
+        return ok({ topup: rowToTopUp(inserted), created: true });
+      },
+    );
+
+    return txn();
+  }
+
+  async updateTopUpState(
+    topupId: string,
+    patch: TopUpStatePatch,
+  ): Promise<Result<TopUpRecord>> {
+    const txn = this.database.transaction((): Result<TopUpRecord> => {
+      const existing = this.database
+        .prepare(`SELECT * FROM topups WHERE topup_id = ?`)
+        .get(topupId) as TopUpRow | undefined;
+
+      if (!existing) {
+        return errCode(
+          ErrorCodes.VALIDATION_ERROR,
+          `TopUp "${topupId}" not found.`,
+        );
+      }
+
+      if (existing.state === 'CONFIRMED' && patch.state === 'CREATED') {
+        return errCode(
+          ErrorCodes.POLICY_VIOLATION,
+          `TopUp "${topupId}" cannot transition from CONFIRMED to CREATED.`,
+        );
+      }
+
+      const updatedAt = patch.updatedAt ?? new Date().toISOString();
+
+      this.database
+        .prepare(
+          `UPDATE topups SET
+            state = COALESCE(@state, state),
+            tx_hash = COALESCE(@tx_hash, tx_hash),
+            fee = COALESCE(@fee, fee),
+            prepared_tx_cbor = COALESCE(@prepared_tx_cbor, prepared_tx_cbor),
+            error_json = COALESCE(@error_json, error_json),
+            updated_at = @updated_at
+          WHERE topup_id = @topup_id`,
+        )
+        .run({
+          topup_id: topupId,
+          state: patch.state ?? null,
+          tx_hash: patch.txHash ?? null,
+          fee: patch.fee ?? null,
+          prepared_tx_cbor: patch.preparedTxCbor ?? null,
+          error_json:
+            patch.error !== undefined ? JSON.stringify(patch.error) : null,
+          updated_at: updatedAt,
+        });
+
+      const updated = this.database
+        .prepare(`SELECT * FROM topups WHERE topup_id = ?`)
+        .get(topupId) as TopUpRow;
+
+      return ok(rowToTopUp(updated));
+    });
+
+    return txn();
+  }
+
+  async listTopUps(orgId: string, network: Network): Promise<TopUpRecord[]> {
+    const rows = this.database
+      .prepare(
+        `SELECT * FROM topups
+         WHERE org_id = ? AND network = ?
+         ORDER BY created_at DESC, topup_id ASC`,
+      )
+      .all(orgId, network) as TopUpRow[];
+
+    return rows.map(rowToTopUp);
+  }
+
+  async recordFee(
+    input: RecordFeeInput,
+  ): Promise<{ fee: FeeRecord; created: boolean }> {
+    const txn = this.database.transaction(
+      (): { fee: FeeRecord; created: boolean } => {
+        const existing = this.database
+          .prepare(
+            `SELECT * FROM fee_records
+             WHERE network = ? AND tx_hash = ? AND cost_type = ?`,
+          )
+          .get(input.network, input.txHash, input.costType) as
+          | FeeRecordRow
+          | undefined;
+
+        if (existing) {
+          return { fee: rowToFeeRecord(existing), created: false };
+        }
+
+        this.ensureOrganizationSync(input.orgId);
+
+        const recordedAt = input.recordedAt ?? new Date().toISOString();
+
+        this.database
+          .prepare(
+            `INSERT INTO fee_records (
+              org_id, network, tx_hash, cost_type, amount,
+              operation_id, mission_id, sponsor_address, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.orgId,
+            input.network,
+            input.txHash,
+            input.costType,
+            input.amount,
+            input.operationId ?? null,
+            input.missionId ?? null,
+            input.sponsorAddress ?? null,
+            recordedAt,
+          );
+
+        const inserted = this.database
+          .prepare(
+            `SELECT * FROM fee_records
+             WHERE network = ? AND tx_hash = ? AND cost_type = ?`,
+          )
+          .get(input.network, input.txHash, input.costType) as FeeRecordRow;
+
+        return { fee: rowToFeeRecord(inserted), created: true };
+      },
+    );
+
+    return txn();
+  }
+
+  async listFees(orgId: string, network: Network): Promise<FeeRecord[]> {
+    const rows = this.database
+      .prepare(
+        `SELECT * FROM fee_records
+         WHERE org_id = ? AND network = ?
+         ORDER BY recorded_at DESC, id DESC`,
+      )
+      .all(orgId, network) as FeeRecordRow[];
+
+    return rows.map(rowToFeeRecord);
+  }
+
+  async getTotalFeesPaid(orgId: string, network: Network): Promise<Lovelace> {
+    const rows = this.database
+      .prepare(
+        `SELECT amount FROM fee_records WHERE org_id = ? AND network = ?`,
+      )
+      .all(orgId, network) as Array<{ amount: string }>;
+
+    let total = 0n;
+    for (const row of rows) {
+      total += BigInt(row.amount);
+    }
+
+    return total.toString();
+  }
+
+  getRuntimeConfigValue(key: string): string | undefined {
+    const row = this.database
+      .prepare(`SELECT value FROM runtime_config WHERE key = ?`)
+      .get(key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  listRuntimeConfig(): Array<{
+    key: string;
+    value: string;
+    description: string;
+    updatedAt: string;
+  }> {
+    const rows = this.database
+      .prepare(
+        `SELECT key, value, description, updated_at FROM runtime_config ORDER BY key ASC`,
+      )
+      .all() as Array<{
+      key: string;
+      value: string;
+      description: string;
+      updated_at: string;
+    }>;
+    return rows.map((r) => ({
+      key: r.key,
+      value: r.value,
+      description: r.description,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  setRuntimeConfigValue(
+    key: string,
+    value: string,
+    description?: string,
+  ): { key: string; value: string; description: string; updatedAt: string } {
+    const now = new Date().toISOString();
+    const existing = this.database
+      .prepare(`SELECT description FROM runtime_config WHERE key = ?`)
+      .get(key) as { description: string } | undefined;
+    const desc = description ?? existing?.description ?? 'Custom runtime setting';
+
+    this.database
+      .prepare(
+        `INSERT INTO runtime_config (key, value, description, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           description = excluded.description,
+           updated_at = excluded.updated_at`,
+      )
+      .run(key, value, desc, now);
+
+    return { key, value, description: desc, updatedAt: now };
+  }
+
+  getAgent(agentId: string): {
+    agentId: string;
+    keyHash: string;
+    address: string;
+    createdAt: string;
+  } | null {
+    const row = this.database
+      .prepare(`SELECT agent_id, key_hash, address, created_at FROM agents WHERE agent_id = ?`)
+      .get(agentId) as
+      | { agent_id: string; key_hash: string; address: string; created_at: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      agentId: row.agent_id,
+      keyHash: row.key_hash,
+      address: row.address,
+      createdAt: row.created_at,
+    };
+  }
+
+  listAgents(): Array<{
+    agentId: string;
+    keyHash: string;
+    address: string;
+    createdAt: string;
+  }> {
+    const rows = this.database
+      .prepare(`SELECT agent_id, key_hash, address, created_at FROM agents ORDER BY agent_id ASC`)
+      .all() as Array<{
+      agent_id: string;
+      key_hash: string;
+      address: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      agentId: r.agent_id,
+      keyHash: r.key_hash,
+      address: r.address,
+      createdAt: r.created_at,
+    }));
+  }
+
+  ensureAgent(
+    agentId: string,
+    deriveFn: () => { keyHash: string; address: string },
+  ): { agentId: string; keyHash: string; address: string; createdAt: string } {
+    const existing = this.getAgent(agentId);
+    if (existing) return existing;
+
+    const derived = deriveFn();
+    const now = new Date().toISOString();
+    this.database
+      .prepare(
+        `INSERT OR IGNORE INTO agents (agent_id, key_hash, address, created_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(agentId, derived.keyHash, derived.address, now);
+
+    return this.getAgent(agentId)!;
+  }
+}

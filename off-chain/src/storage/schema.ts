@@ -1,0 +1,284 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+
+export type SqliteDatabase = Database.Database;
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS missions (
+  id TEXT PRIMARY KEY,
+  root_id TEXT NOT NULL,
+  parent_id TEXT,
+  owner_pkh TEXT NOT NULL,
+  owner_return_address TEXT NOT NULL,
+  sponsor_address TEXT NOT NULL,
+  agent_pkh TEXT NOT NULL,
+  agent_id TEXT,
+  depth INTEGER NOT NULL,
+  policy_json TEXT NOT NULL,
+  reserved TEXT NOT NULL,
+  min_continuation TEXT NOT NULL,
+  spendable TEXT NOT NULL,
+  utxo_tx_hash TEXT,
+  utxo_output_index INTEGER,
+  status TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  as_of_block TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_missions_root_id ON missions(root_id);
+CREATE INDEX IF NOT EXISTS idx_missions_status ON missions(status);
+CREATE INDEX IF NOT EXISTS idx_missions_agent_pkh ON missions(agent_pkh);
+CREATE INDEX IF NOT EXISTS idx_missions_utxo ON missions(utxo_tx_hash, utxo_output_index);
+
+CREATE TABLE IF NOT EXISTS operations (
+  operation_id TEXT PRIMARY KEY,
+  actor_id TEXT NOT NULL,
+  org_id TEXT,
+  kind TEXT NOT NULL,
+  request_hash TEXT,
+  mission_id TEXT,
+  child_ids_json TEXT,
+  payment_state TEXT NOT NULL,
+  service_state TEXT NOT NULL,
+  tx_hash TEXT,
+  fee TEXT,
+  amount TEXT,
+  rail TEXT,
+  result_json TEXT,
+  error_json TEXT,
+  prepared_tx_cbor TEXT,
+  details_json TEXT,
+  publication_requested INTEGER NOT NULL DEFAULT 0,
+  publication_state TEXT NOT NULL DEFAULT 'NOT_REQUESTED',
+  confirmed_fee_lovelace TEXT,
+  metadata_verified_at TEXT,
+  published_metadata_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_operations_actor_op ON operations(actor_id, operation_id);
+CREATE INDEX IF NOT EXISTS idx_operations_mission_id ON operations(mission_id);
+CREATE INDEX IF NOT EXISTS idx_operations_payment_state ON operations(payment_state);
+CREATE INDEX IF NOT EXISTS idx_operations_created_at ON operations(created_at);
+
+CREATE TABLE IF NOT EXISTS utxo_locks (
+  lock_key TEXT PRIMARY KEY,
+  operation_id TEXT NOT NULL,
+  locked_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_utxo_locks_operation_id ON utxo_locks(operation_id);
+
+CREATE TABLE IF NOT EXISTS organizations (
+  org_id TEXT PRIMARY KEY,
+  name TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS owner_wallets (
+  org_id TEXT NOT NULL REFERENCES organizations(org_id),
+  network TEXT NOT NULL,
+  owner_pkh TEXT NOT NULL,
+  return_address TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (network, org_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_owner_wallets_pkh ON owner_wallets(network, owner_pkh);
+
+CREATE TABLE IF NOT EXISTS sponsor_wallets (
+  sponsor_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  org_id TEXT NOT NULL REFERENCES organizations(org_id),
+  network TEXT NOT NULL,
+  root_ref TEXT NOT NULL,
+  account_index INTEGER NOT NULL CHECK (account_index >= 1),
+  sponsor_address TEXT NOT NULL,
+  sponsor_pkh TEXT NOT NULL,
+  derivation_path TEXT,
+  status TEXT NOT NULL DEFAULT 'ACTIVE',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(network, org_id),
+  UNIQUE(network, root_ref, account_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sponsor_wallets_address ON sponsor_wallets(network, sponsor_address);
+
+CREATE TABLE IF NOT EXISTS topups (
+  topup_id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organizations(org_id),
+  network TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  sponsor_address TEXT NOT NULL,
+  from_address TEXT,
+  amount TEXT NOT NULL,
+  state TEXT NOT NULL,
+  tx_hash TEXT,
+  fee TEXT,
+  prepared_tx_cbor TEXT,
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_topups_org_network ON topups(org_id, network, created_at);
+CREATE INDEX IF NOT EXISTS idx_topups_state ON topups(state);
+
+CREATE TABLE IF NOT EXISTS fee_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  org_id TEXT NOT NULL REFERENCES organizations(org_id),
+  network TEXT NOT NULL,
+  tx_hash TEXT NOT NULL,
+  cost_type TEXT NOT NULL,
+  amount TEXT NOT NULL,
+  operation_id TEXT,
+  mission_id TEXT,
+  sponsor_address TEXT,
+  recorded_at TEXT NOT NULL,
+  UNIQUE(network, tx_hash, cost_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_fee_records_org_network ON fee_records(org_id, network, recorded_at);
+
+CREATE TABLE IF NOT EXISTS runtime_config (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  description TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+  agent_id TEXT PRIMARY KEY,
+  key_hash TEXT NOT NULL UNIQUE,
+  address TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+`;
+
+const INITIAL_MIGRATION_VERSION = '001_initial_schema';
+const WALLETS_MIGRATION_VERSION = '002_org_wallets_topups_fees';
+const CONFIG_MIGRATION_VERSION = '003_runtime_config';
+const AGENTS_MIGRATION_VERSION = '004_agents';
+const OPERATION_METADATA_MIGRATION_VERSION = '005_operation_metadata';
+
+const OPERATION_METADATA_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
+  { name: 'org_id', ddl: 'org_id TEXT' },
+  { name: 'details_json', ddl: 'details_json TEXT' },
+  { name: 'publication_requested', ddl: 'publication_requested INTEGER NOT NULL DEFAULT 0' },
+  { name: 'publication_state', ddl: "publication_state TEXT NOT NULL DEFAULT 'NOT_REQUESTED'" },
+  { name: 'confirmed_fee_lovelace', ddl: 'confirmed_fee_lovelace TEXT' },
+  { name: 'metadata_verified_at', ddl: 'metadata_verified_at TEXT' },
+  { name: 'published_metadata_json', ddl: 'published_metadata_json TEXT' },
+];
+
+export const DEFAULT_RUNTIME_CONFIG: ReadonlyArray<{
+  key: string;
+  envVar: string;
+  defaultValue: string;
+  description: string;
+}> = [
+  {
+    key: 'sim_fee_lovelace',
+    envVar: 'SIM_FEE_LOVELACE',
+    defaultValue: '250000',
+    description: 'Simulated network fee in lovelace when running in memory/local mode',
+  },
+  {
+    key: 'sim_min_utxo_lovelace',
+    envVar: 'SIM_MIN_UTXO_LOVELACE',
+    defaultValue: '1500000',
+    description: 'Minimum lovelace per mission/continuation UTxO in simulation mode',
+  },
+  {
+    key: 'topup_markup_bps',
+    envVar: 'TOPUP_MARKUP_BPS',
+    defaultValue: '2000',
+    description: 'Illustrative commercial markup in basis points for Test Top-Up (2000 = 20%)',
+  },
+  {
+    key: 'topup_sim_usd_cents_per_ada',
+    envVar: 'TOPUP_SIM_USD_CENTS_PER_ADA',
+    defaultValue: '50',
+    description: 'Illustrative base ADA price in USD cents for Test Top-Up simulation',
+  },
+  {
+    key: 'sponsor_max_fee_lovelace',
+    envVar: 'SPONSOR_MAX_FEE_LOVELACE',
+    defaultValue: '5000000',
+    description: 'Operational safety cap per transaction for Sponsor Wallet fees',
+  },
+  {
+    key: 'sponsor_low_liquidity_lovelace',
+    envVar: 'SPONSOR_LOW_LIQUIDITY_LOVELACE',
+    defaultValue: '5000000',
+    description: 'Threshold in lovelace below which Sponsor Wallet shows low-liquidity alert',
+  },
+];
+
+/**
+ * Configure SQLite pragmas (WAL, busy_timeout, foreign_keys) and apply the idempotent schema.
+ */
+export function applySchema(db: SqliteDatabase): void {
+  db.pragma('journal_mode = WAL');
+  db.pragma('busy_timeout = 5000');
+  db.pragma('foreign_keys = ON');
+
+  db.exec(SCHEMA_SQL);
+
+  // 005_operation_metadata: safely add new columns to existing SQLite files
+  const existingColumns = new Set(
+    (
+      db.pragma('table_info(operations)') as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  for (const col of OPERATION_METADATA_COLUMNS) {
+    if (!existingColumns.has(col.name)) {
+      db.exec(`ALTER TABLE operations ADD COLUMN ${col.ddl}`);
+    }
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_operations_org_id ON operations(org_id)`);
+
+  const now = new Date().toISOString();
+  const insertMigration = db.prepare(
+    `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+  );
+  insertMigration.run(INITIAL_MIGRATION_VERSION, now);
+  insertMigration.run(WALLETS_MIGRATION_VERSION, now);
+  insertMigration.run(CONFIG_MIGRATION_VERSION, now);
+  insertMigration.run(AGENTS_MIGRATION_VERSION, now);
+  insertMigration.run(OPERATION_METADATA_MIGRATION_VERSION, now);
+
+  const insertConfig = db.prepare(
+    `INSERT OR IGNORE INTO runtime_config (key, value, description, updated_at) VALUES (?, ?, ?, ?)`,
+  );
+  for (const item of DEFAULT_RUNTIME_CONFIG) {
+    const val = process.env[item.envVar]?.trim() || item.defaultValue;
+    insertConfig.run(item.key, val, item.description, now);
+  }
+}
+
+/**
+ * Open a SQLite database (':memory:' or filesystem path) and initialize schema + pragmas.
+ */
+export function initDatabase(dbPath: string = ':memory:'): SqliteDatabase {
+  if (dbPath !== ':memory:') {
+    const dir = path.dirname(dbPath);
+    if (dir && dir !== '.') {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  }
+
+  const db = new Database(dbPath);
+  applySchema(db);
+  return db;
+}

@@ -1,0 +1,326 @@
+/**
+ * Shared TypeScript domain contracts for Agent-Leash MVP (C00).
+ * Matches Section 4.2 of Agent-Leash_MVP_Diseno.md.
+ */
+
+/** Canonical unsigned decimal string representing lovelace (operate with BigInt, never Number). */
+export type Lovelace = string;
+
+/** 32-byte lowercase hex string (64 chars) identifying a mission under a known policyId. */
+export type MissionId = string;
+
+/** Normalized bech32 Cardano address. */
+export type Address = string;
+
+/** 28-byte lowercase hex string (56 chars) representing a payment VerificationKeyHash. */
+export type KeyHash = string;
+
+/** Supported Cardano networks in MVP (mainnet is blocked). */
+export type Network = 'devnet' | 'preprod';
+
+/** Reference to a UTxO on-chain. */
+export type OutRef = {
+  txHash: string;
+  outputIndex: number;
+};
+
+/** Mission spending and delegation policy. */
+export type Policy = {
+  maxPayment: Lovelace;
+  recipients: Address[];
+  expiryMs: number;
+  mayDelegate: boolean;
+  maxDepth: number;
+};
+
+/** Child mission policy (inherits maxDepth from root/parent branch). */
+export type ChildPolicy = Omit<Policy, 'maxDepth'>;
+
+/** On-chain CIP-20 metadata publication verification state. */
+export type PublicationState =
+  | 'NOT_REQUESTED'
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'NOT_CONFIRMED'
+  | 'MISMATCH';
+
+/** Descriptive metadata attached to financial operations (private by default unless publishOnChain is true). */
+export type OperationDetails = {
+  description: string;
+  category?: string;
+  reference?: string;
+  provider?: string;
+  invoiceId?: string;
+  publishOnChain?: boolean;
+  publicDescription?: string;
+};
+
+/** Request payload to create a root mission envelope. */
+export type RootRequest = {
+  operationId: string;
+  ownerAddress: Address;
+  agentId: string;
+  amount: Lovelace;
+  policy: Policy;
+  details?: OperationDetails;
+};
+
+/** Single child specification within a delegation request. */
+export type ChildRequest = {
+  agentId: string;
+  amount: Lovelace;
+  policy: ChildPolicy;
+};
+
+/** Request payload to atomically delegate budget to 1-4 child missions. */
+export type DelegateRequest = {
+  operationId: string;
+  children: ChildRequest[];
+  details?: OperationDetails;
+};
+
+/** Request payload for an agent to execute a direct payment from a mission. */
+export type PayRequest = {
+  operationId: string;
+  recipient: Address;
+  amount: Lovelace;
+  details?: OperationDetails;
+};
+
+/** Request payload for an agent to purchase the Hello x402 service. */
+export type PurchaseRequest = {
+  operationId: string;
+  serviceId: 'hello';
+  maxAmount: Lovelace;
+  input: {
+    name: string;
+  };
+};
+
+export type MissionStatus = 'ACTIVE' | 'EXPIRED' | 'CLOSED' | 'UNKNOWN';
+
+/** Read-model projection of a mission UTxO and its current policy/balance state. */
+export type MissionView = {
+  id: MissionId;
+  rootId: MissionId;
+  parentId: MissionId | null;
+  ownerPkh: KeyHash;
+  ownerReturnAddress: Address;
+  sponsorAddress: Address;
+  agentPkh: KeyHash;
+  agentId?: string;
+  depth: number;
+  policy: Policy;
+  asset: 'lovelace';
+  reserved: Lovelace;
+  minContinuation: Lovelace;
+  spendable: Lovelace;
+  utxo: OutRef | null;
+  status: MissionStatus;
+  observedAt: string;
+  asOfBlock?: string;
+};
+
+export type PaymentState =
+  | 'CREATED'
+  | 'BUILT'
+  | 'SIGNED'
+  | 'SUBMITTED'
+  | 'CONFIRMED'
+  | 'REJECTED'
+  | 'EXPIRED'
+  | 'FAILED'
+  | 'UNKNOWN';
+
+export type ServiceState =
+  | 'NOT_REQUESTED'
+  | 'REQUIREMENTS_RECEIVED'
+  | 'PENDING'
+  | 'COMPLETED'
+  | 'FAILED';
+
+export type OperationKind = 'CREATE_ROOT' | 'PAY' | 'DELEGATE' | 'CLOSE' | 'PURCHASE';
+
+/** Tracked state-changing operation with idempotency and payment/service lifecycle. */
+export type Operation = {
+  operationId: string;
+  orgId?: string;
+  kind: OperationKind;
+  missionId?: MissionId;
+  childIds?: MissionId[];
+  paymentState: PaymentState;
+  serviceState: ServiceState;
+  txHash?: string;
+  fee?: Lovelace;
+  confirmedFeeLovelace?: Lovelace;
+  amount?: Lovelace;
+  rail?: 'direct' | 'x402';
+  details?: OperationDetails;
+  publicationRequested?: boolean;
+  publicationState?: PublicationState;
+  metadataVerifiedAt?: string;
+  publishedMetadata?: Cip20Metadata;
+  result?: {
+    message: string;
+  };
+  error?: ApiError;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** Standard structured error returned across API, MCP, and internal ports. */
+export type ApiError = {
+  code: string;
+  message: string;
+  retryable: boolean;
+};
+
+/** Discriminated result type for fallible operations. */
+export type Result<T> =
+  | { ok: true; data: T }
+  | { ok: false; error: ApiError };
+
+/** Public network manifest schema (zero secrets). */
+export type NetworkManifest = {
+  protocolVersion: number;
+  network: Network;
+  networkIdentity: {
+    networkId: number;
+    protocolMagic: number;
+  };
+  scriptHash: string;
+  policyId: string;
+  scriptAddress: Address | '';
+  blueprintHash: string;
+  operationalCaps: {
+    maxRootAmountLovelace: Lovelace;
+    maxFeeLovelace: Lovelace;
+    maxCollateralLovelace: Lovelace;
+    maxChildrenPerDelegate: number;
+    maxDepth: number;
+    maxRecipients: number;
+  };
+};
+
+export type OrganizationStatus = 'ACTIVE' | 'INACTIVE' | 'SUSPENDED';
+
+/** Organization (tenant) record. */
+export type Organization = {
+  orgId: string;
+  status: OrganizationStatus;
+  subscriptionRef?: string;
+  ownerPkh?: KeyHash;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** Linked external Treasury / Owner wallet record. */
+export type OwnerWalletRecord = {
+  orgId: string;
+  network: Network;
+  ownerPkh: KeyHash;
+  returnAddress: Address;
+  linkedAt: string;
+  verifiedAt?: string;
+};
+
+export type SponsorWalletStatus = 'ACTIVE' | 'RETIRED';
+
+/** Per-organization HD-derived sponsor wallet record (zero private keys). */
+export type SponsorWalletRecord = {
+  orgId: string;
+  network: Network;
+  rootRef: string;
+  accountIndex: number;
+  address: Address;
+  paymentPkh: KeyHash;
+  status: SponsorWalletStatus;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type BalanceFreshness = 'LIVE' | 'STALE' | 'UNKNOWN';
+
+/** Observed on-chain balance summary for a wallet address. */
+export type WalletBalanceView = {
+  address: Address;
+  confirmedLovelace: Lovelace;
+  freeLovelace: Lovelace;
+  reservedLovelace: Lovelace;
+  utxoCount: number;
+  freshness: BalanceFreshness;
+};
+
+/** Combined client view of Treasury (external) and Sponsor (managed HD) wallets. */
+export type ClientWalletsView = {
+  orgId: string;
+  network: Network;
+  treasury: WalletBalanceView & {
+    ownerPkh: KeyHash;
+  };
+  sponsor:
+    | (WalletBalanceView & {
+        accountIndex: number;
+        paymentPkh: KeyHash;
+        totalFeesPaid: Lovelace;
+      })
+    | null;
+  observedAt: string;
+};
+
+/** Recorded test-network top-up order (commercial simulation, not a SQL balance). */
+export type TopUpRecord = {
+  topupId: string;
+  orgId: string;
+  network: Network;
+  treasuryLovelace: Lovelace;
+  sponsorLovelace: Lovelace;
+  simulatedUsdCents: number;
+  simulatedMarkupCents: number;
+  txHash?: string;
+  status: PaymentState;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** Request payload for an administrative test-network top-up (idempotent by topupId). */
+export type TopUpRequest = {
+  topupId: string;
+  orgId: string;
+  treasuryLovelace: Lovelace;
+  sponsorLovelace: Lovelace;
+};
+
+export type FeeCostType = 'NETWORK_FEE' | 'COLLATERAL_LOSS' | 'SOVEREIGN_FEE';
+
+/** Recorded on-chain transaction fee or collateral loss attributed to an organization. */
+export type FeeRecord = {
+  id: string;
+  network: Network;
+  txHash: string;
+  orgId: string;
+  operationId: string;
+  sponsorAddress: Address;
+  feeLovelace: Lovelace;
+  costType: FeeCostType;
+  status: PaymentState;
+  createdAt: string;
+};
+
+/** Close transaction funding mode: sponsored (service pays fee) or sovereign (owner pays fee). */
+export type CloseMode = 'sponsored' | 'sovereign';
+
+/** Request payload to close a mission and return remaining capital to the owner. */
+export type CloseRequest = {
+  operationId: string;
+  mode?: CloseMode;
+  details?: OperationDetails;
+};
+
+/** CIP-20 transaction metadata label 674 payload (each msg entry <= 64 UTF-8 bytes). */
+export type Cip20Metadata = {
+  '674': {
+    msg: string[];
+  };
+};
+

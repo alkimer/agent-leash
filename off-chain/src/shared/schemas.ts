@@ -1,0 +1,260 @@
+/**
+ * Strict Zod schemas for Agent-Leash MVP shared contracts (C00).
+ * Enforces Section 4.1 & 4.2 conventions.
+ */
+
+import { z } from 'zod';
+
+/** Maximum lovelace supply in Cardano (45B ADA = 45 * 10^15 lovelace). */
+const MAX_LOVELACE = 45_000_000_000_000_000n;
+
+const CANONICAL_UNSIGNED_DECIMAL_RE = /^(0|[1-9][0-9]*)$/;
+const POSITIVE_UNSIGNED_DECIMAL_RE = /^[1-9][0-9]*$/;
+const HEX_32_BYTES_RE = /^[0-9a-f]{64}$/;
+const HEX_28_BYTES_RE = /^[0-9a-f]{56}$/;
+const BECH32_ADDRESS_RE = /^addr(_test)?1[02-9ac-hj-np-z]{20,}$/;
+const UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Canonical unsigned decimal string >= 0 (no whitespace, decimal point, sign, or exponent). */
+export const LovelaceSchema = z
+  .string()
+  .regex(
+    CANONICAL_UNSIGNED_DECIMAL_RE,
+    'Lovelace must be a canonical unsigned decimal string',
+  )
+  .refine(
+    (val) => CANONICAL_UNSIGNED_DECIMAL_RE.test(val) && BigInt(val) <= MAX_LOVELACE,
+    {
+      message: 'Lovelace exceeds maximum ledger supply',
+    },
+  );
+
+/** Canonical unsigned decimal string > 0 for payments, delegations, and root budgets. */
+export const PositiveLovelaceSchema = z
+  .string()
+  .regex(
+    POSITIVE_UNSIGNED_DECIMAL_RE,
+    'Lovelace amount must be a positive canonical unsigned decimal string',
+  )
+  .refine(
+    (val) => POSITIVE_UNSIGNED_DECIMAL_RE.test(val) && BigInt(val) <= MAX_LOVELACE,
+    {
+      message: 'Lovelace exceeds maximum ledger supply',
+    },
+  );
+
+/** 32-byte lowercase hex string (64 chars). */
+export const MissionIdSchema = z
+  .string()
+  .regex(HEX_32_BYTES_RE, 'MissionId must be 64 lowercase hex characters');
+
+/** 32-byte lowercase hex string (64 chars). */
+export const TxHashSchema = z
+  .string()
+  .regex(HEX_32_BYTES_RE, 'TxHash must be 64 lowercase hex characters');
+
+/** 28-byte lowercase hex string (56 chars). */
+export const KeyHashSchema = z
+  .string()
+  .regex(HEX_28_BYTES_RE, 'KeyHash must be 56 lowercase hex characters');
+
+/** Normalized Cardano bech32 address. */
+export const AddressSchema = z
+  .string()
+  .regex(BECH32_ADDRESS_RE, 'Address must be a valid Cardano bech32 address');
+
+/** Supported MVP networks (mainnet is blocked). */
+export const NetworkSchema = z.enum(['devnet', 'preprod']);
+
+/** UUID v4 (RFC 9562) for operation idempotency. */
+export const OperationIdSchema = z
+  .string()
+  .regex(UUID_V4_RE, 'operationId must be a valid UUID v4');
+
+/** On-chain UTxO reference. */
+export const OutRefSchema = z
+  .object({
+    txHash: TxHashSchema,
+    outputIndex: z.number().int().nonnegative(),
+  })
+  .strict();
+
+function hasUniqueRecipients(recipients: string[]): boolean {
+  return new Set(recipients).size === recipients.length;
+}
+
+const PolicyFields = {
+  maxPayment: PositiveLovelaceSchema,
+  recipients: z
+    .array(AddressSchema)
+    .min(1, 'At least one recipient is required')
+    .max(16, 'At most 16 recipients are allowed')
+    .refine(hasUniqueRecipients, {
+      message: 'Recipients must be unique',
+    }),
+  expiryMs: z.number().int().positive().safe(),
+  mayDelegate: z.boolean(),
+  maxDepth: z.number().int().min(0).max(4),
+};
+
+/** Mission policy schema. */
+export const PolicySchema = z.object(PolicyFields).strict();
+
+/** Child mission policy schema (omits maxDepth, which is fixed on the branch). */
+export const ChildPolicySchema = z
+  .object({
+    maxPayment: PolicyFields.maxPayment,
+    recipients: PolicyFields.recipients,
+    expiryMs: PolicyFields.expiryMs,
+    mayDelegate: PolicyFields.mayDelegate,
+  })
+  .strict();
+
+/** Returns UTF-8 byte length of a string (matches Cardano CIP-20 byte limits). */
+export function utf8Bytes(value: string): number {
+  return Buffer.byteLength(value, 'utf8');
+}
+
+/** Rejects CR, LF, and all ASCII control characters (0x00-0x1F, 0x7F). */
+export function hasNoControlChars(value: string): boolean {
+  return !/[\x00-\x1F\x7F]/.test(value);
+}
+
+function utf8BoundedString(fieldName: string, maxBytes: number) {
+  return z
+    .string()
+    .trim()
+    .refine((val) => utf8Bytes(val) >= 1, {
+      message: `${fieldName} must not be empty`,
+    })
+    .refine((val) => utf8Bytes(val) <= maxBytes, {
+      message: `${fieldName} must be at most ${maxBytes} UTF-8 bytes`,
+    })
+    .refine(hasNoControlChars, {
+      message: `${fieldName} must not contain control characters`,
+    });
+}
+
+/** Descriptive operation metadata schema (private by default; publicDescription required for CIP-20). */
+export const OperationDetailsSchema = z
+  .object({
+    description: utf8BoundedString('description', 240),
+    category: utf8BoundedString('category', 48).optional(),
+    reference: utf8BoundedString('reference', 64).optional(),
+    provider: utf8BoundedString('provider', 80).optional(),
+    invoiceId: utf8BoundedString('invoiceId', 64).optional(),
+    publishOnChain: z.boolean().optional().default(false),
+    publicDescription: utf8BoundedString('publicDescription', 52).optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.publishOnChain === true && !val.publicDescription) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['publicDescription'],
+        message: 'publicDescription is required when publishOnChain is true',
+      });
+    }
+  });
+
+/** Root mission creation request schema. */
+export const RootRequestSchema = z
+  .object({
+    operationId: OperationIdSchema,
+    ownerAddress: AddressSchema,
+    agentId: z.string().trim().min(1).max(64),
+    amount: PositiveLovelaceSchema,
+    policy: PolicySchema,
+    details: OperationDetailsSchema.optional(),
+  })
+  .strict();
+
+/** Single child delegation specification schema. */
+export const ChildRequestSchema = z
+  .object({
+    agentId: z.string().trim().min(1).max(64),
+    amount: PositiveLovelaceSchema,
+    policy: ChildPolicySchema,
+  })
+  .strict();
+
+/** Atomic delegation request schema (1 to 4 children). */
+export const DelegateRequestSchema = z
+  .object({
+    operationId: OperationIdSchema,
+    children: z.array(ChildRequestSchema).min(1).max(4),
+    details: OperationDetailsSchema.optional(),
+  })
+  .strict();
+
+/** Direct agent payment request schema. */
+export const PayRequestSchema = z
+  .object({
+    operationId: OperationIdSchema,
+    recipient: AddressSchema,
+    amount: PositiveLovelaceSchema,
+    details: OperationDetailsSchema.optional(),
+  })
+  .strict();
+
+/** Paid Hello x402 service purchase request schema. */
+export const PurchaseRequestSchema = z
+  .object({
+    operationId: OperationIdSchema,
+    serviceId: z.literal('hello'),
+    maxAmount: PositiveLovelaceSchema,
+    input: z
+      .object({
+        name: z.string().trim().min(1).max(128),
+      })
+      .strict(),
+  })
+  .strict();
+
+/** Close transaction funding mode schema. */
+export const CloseModeSchema = z.enum(['sponsored', 'sovereign']);
+
+/** Mission close request schema (defaults to sponsored mode when mode is omitted). */
+export const CloseRequestSchema = z
+  .object({
+    operationId: OperationIdSchema,
+    mode: CloseModeSchema.optional(),
+    details: OperationDetailsSchema.optional(),
+  })
+  .strict();
+
+/** Administrative test-network top-up request schema (at least one destination > 0). */
+export const TopUpRequestSchema = z
+  .object({
+    topupId: z.string().trim().min(1).max(128),
+    orgId: z.string().trim().min(1).max(128),
+    treasuryLovelace: LovelaceSchema,
+    sponsorLovelace: LovelaceSchema,
+  })
+  .strict()
+  .refine(
+    (val) => BigInt(val.treasuryLovelace) + BigInt(val.sponsorLovelace) > 0n,
+    {
+      message: 'At least one of treasuryLovelace or sponsorLovelace must be positive',
+    },
+  );
+
+/** Owner Treasury wallet link request schema. */
+export const LinkOwnerWalletSchema = z
+  .object({
+    network: NetworkSchema,
+    ownerPkh: KeyHashSchema,
+    returnAddress: AddressSchema,
+    signature: z.string().min(1).optional(),
+    key: z.string().min(1).optional(),
+  })
+  .strict();
+
+/** Idempotent sponsor account ensure request schema. */
+export const EnsureSponsorSchema = z
+  .object({
+    network: NetworkSchema.optional(),
+  })
+  .strict();
+

@@ -1,0 +1,20 @@
+{
+  "protocolVersion": 1,
+  "network": "devnet",
+  "networkIdentity": {
+    "networkId": 0,
+    "protocolMagic": 42
+  },
+  "scriptHash": "00000000000000000000000000000000000000000000000000000000",
+  "policyId": "00000000000000000000000000000000000000000000000000000000",
+  "scriptAddress": "",
+  "blueprintHash": "",
+  "operationalCaps": {
+    "maxRootAmountLovelace": "1000000000",
+    "maxFeeLovelace": "5000000",
+    "maxCollateralLovelace": "5000000",
+    "maxChildrenPerDelegate": 4,
+    "maxDepth": 4,
+    "maxRecipients": 16
+  }
+}

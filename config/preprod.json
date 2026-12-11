@@ -1,0 +1,20 @@
+{
+  "protocolVersion": 1,
+  "network": "preprod",
+  "networkIdentity": {
+    "networkId": 0,
+    "protocolMagic": 1
+  },
+  "scriptHash": "fd9e98f6379fa3fecc2cd5b0101329f06c375ab5a2c552263812034a",
+  "policyId": "fd9e98f6379fa3fecc2cd5b0101329f06c375ab5a2c552263812034a",
+  "scriptAddress": "addr_test1wr7eax8kx7068lkv9n2mqyqn98cxcd66kk3v253x8qfqxjsz36f87",
+  "blueprintHash": "bfce4e9477820108787b36dc27160eab7bcee958550999f7ec52e599d360cf60",
+  "operationalCaps": {
+    "maxRootAmountLovelace": "1000000000",
+    "maxFeeLovelace": "5000000",
+    "maxCollateralLovelace": "5000000",
+    "maxChildrenPerDelegate": 4,
+    "maxDepth": 4,
+    "maxRecipients": 16
+  }
+}

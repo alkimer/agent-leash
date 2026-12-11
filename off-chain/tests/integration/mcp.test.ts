@@ -1,0 +1,247 @@
+import { randomUUID } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+import { resolve } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp } from '../../src/api/app.js';
+import {
+  InMemoryChainProvider,
+  LocalKeyRegistry,
+  registerTestActorFixtures,
+} from '../../src/chain/index.js';
+import { DEFAULT_FUTURE_EXPIRY_MS, TEST_ACTORS } from '../../src/cli/fixtures.js';
+import type { MissionView, Operation, Result } from '../../src/shared/index.js';
+import { SqliteMissionStore } from '../../src/storage/index.js';
+
+function parseToolJson<T>(res: { content: Array<{ type: string; text?: string }> }): Result<T> {
+  const first = res.content[0];
+  if (!first || first.type !== 'text' || typeof first.text !== 'string') {
+    throw new Error('Expected text content from MCP tool');
+  }
+  return JSON.parse(first.text) as Result<T>;
+}
+
+describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
+  let baseUrl = '';
+  let closeServer: () => Promise<void>;
+  let store: SqliteMissionStore;
+  let mcpClient: Client;
+  let transport: StdioClientTransport;
+  let rootMissionId = '';
+
+  beforeAll(async () => {
+    const chain = new InMemoryChainProvider({
+      network: 'devnet',
+      initialTimeMs: 1_700_000_000_000,
+    });
+    chain.seedAddressUtxo(TEST_ACTORS.O.address, '200000000000');
+    for (let i = 0; i < 8; i += 1) {
+      chain.seedAddressUtxo(TEST_ACTORS.S0.address, '50000000000');
+    }
+
+    const registry = new LocalKeyRegistry();
+    registerTestActorFixtures(registry);
+
+    store = new SqliteMissionStore(':memory:');
+    const app = createApp({
+      network: 'devnet',
+      mode: 'memory',
+      chain,
+      store,
+      registry,
+    });
+
+    await new Promise<void>((resolvePromise) => {
+      const server = app.listen(0, '127.0.0.1', () => {
+        const addr = server.address() as AddressInfo;
+        baseUrl = `http://127.0.0.1:${addr.port}`;
+        closeServer = () => new Promise((res) => server.close(() => res()));
+        resolvePromise();
+      });
+    });
+
+    // Seed a 100 tADA root mission via REST API (owner-initiated)
+    const rootRes = await fetch(`${baseUrl}/api/missions/root`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: randomUUID(),
+        ownerAddress: TEST_ACTORS.O.address,
+        agentId: 'A',
+        amount: '100000000',
+        policy: {
+          maxPayment: '10000000',
+          recipients: [TEST_ACTORS.V.address, TEST_ACTORS.V2.address],
+          expiryMs: DEFAULT_FUTURE_EXPIRY_MS,
+          mayDelegate: true,
+          maxDepth: 3,
+        },
+      }),
+    });
+    const rootJson = (await rootRes.json()) as {
+      ok: boolean;
+      data: { mission: MissionView };
+    };
+    rootMissionId = rootJson.data.mission.id;
+
+    // Connect real MCP Client over StdioClientTransport spawning src/mcp/index.ts
+    const offChainDir = resolve(import.meta.dirname, '../..');
+    transport = new StdioClientTransport({
+      command: resolve(offChainDir, 'node_modules/.bin/tsx'),
+      args: [resolve(offChainDir, 'src/mcp/index.ts')],
+      env: {
+        ...process.env,
+        AGENT_LEASH_API_URL: `${baseUrl}/api`,
+        X402_ENABLED: 'false',
+      },
+    });
+    mcpClient = new Client({ name: 'test-mcp-client', version: '1.0.0' });
+    await mcpClient.connect(transport);
+  });
+
+  afterAll(async () => {
+    await mcpClient?.close();
+    if (closeServer) await closeServer();
+    store?.close();
+  });
+
+  it('lists allowed MCP tools and excludes owner/admin tools', async () => {
+    const listed = await mcpClient.listTools();
+    const names = listed.tools.map((t) => t.name);
+
+    expect(names).toContain('get_missions');
+    expect(names).toContain('get_mission');
+    expect(names).toContain('get_exposure');
+    expect(names).toContain('delegate_budget');
+    expect(names).toContain('pay');
+    expect(names).toContain('get_operation');
+    expect(names).toContain('purchase_service');
+
+    expect(names).not.toContain('create_root');
+    expect(names).not.toContain('close');
+    expect(names).not.toContain('sign_arbitrary_tx');
+  });
+
+  it('queries missions, delegates budget, pays with private description, and inspects operation', async () => {
+    const listRes = await mcpClient.callTool({
+      name: 'get_missions',
+      arguments: { rootId: rootMissionId },
+    });
+    const listParsed = parseToolJson<{ missions: MissionView[] }>(
+      listRes as { content: Array<{ type: string; text?: string }> },
+    );
+    expect(listParsed.ok).toBe(true);
+    if (!listParsed.ok) return;
+    expect(listParsed.data.missions).toHaveLength(1);
+
+    const delegateRes = await mcpClient.callTool({
+      name: 'delegate_budget',
+      arguments: {
+        missionId: rootMissionId,
+        operationId: randomUUID(),
+        children: [
+          {
+            agentId: 'B',
+            amount: '30000000',
+            policy: {
+              maxPayment: '8000000',
+              recipients: [TEST_ACTORS.V.address, TEST_ACTORS.V2.address],
+              expiryMs: DEFAULT_FUTURE_EXPIRY_MS,
+              mayDelegate: true,
+            },
+          },
+          {
+            agentId: 'C',
+            amount: '20000000',
+            policy: {
+              maxPayment: '5000000',
+              recipients: [TEST_ACTORS.V.address],
+              expiryMs: DEFAULT_FUTURE_EXPIRY_MS,
+              mayDelegate: false,
+            },
+          },
+        ],
+      },
+    });
+    const delegateParsed = parseToolJson<Operation>(
+      delegateRes as { content: Array<{ type: string; text?: string }> },
+    );
+    expect(delegateParsed.ok).toBe(true);
+    if (!delegateParsed.ok) return;
+    expect(delegateParsed.data.childIds).toHaveLength(2);
+    const childBId = delegateParsed.data.childIds![0]!;
+
+    const payOpId = randomUUID();
+    const payRes = await mcpClient.callTool({
+      name: 'pay',
+      arguments: {
+        missionId: childBId,
+        operationId: payOpId,
+        recipient: TEST_ACTORS.V2.address,
+        amount: '3000000',
+        details: {
+          description: 'Compra de datos satelitales',
+          category: 'Data',
+        },
+      },
+    });
+    const payParsed = parseToolJson<Operation>(
+      payRes as { content: Array<{ type: string; text?: string }> },
+    );
+    expect(payParsed.ok).toBe(true);
+    if (!payParsed.ok) return;
+    expect(payParsed.data.paymentState).toBe('CONFIRMED');
+    expect(payParsed.data.publicationState).toBe('NOT_REQUESTED');
+
+    const opRes = await mcpClient.callTool({
+      name: 'get_operation',
+      arguments: { operationId: payOpId },
+    });
+    const opParsed = parseToolJson<Operation>(
+      opRes as { content: Array<{ type: string; text?: string }> },
+    );
+    expect(opParsed.ok).toBe(true);
+    if (!opParsed.ok) return;
+    expect(opParsed.data.details?.description).toBe('Compra de datos satelitales');
+  });
+
+  it('returns structured isError on cap violation and X402_UNAVAILABLE on purchase_service', async () => {
+    const badPay = await mcpClient.callTool({
+      name: 'pay',
+      arguments: {
+        missionId: rootMissionId,
+        operationId: randomUUID(),
+        recipient: TEST_ACTORS.V.address,
+        amount: '50000000',
+      },
+    });
+    expect(badPay.isError).toBe(true);
+    const badParsed = parseToolJson<unknown>(
+      badPay as { content: Array<{ type: string; text?: string }> },
+    );
+    expect(badParsed.ok).toBe(false);
+    if (!badParsed.ok) {
+      expect(badParsed.error.code).toBe('MAX_PAYMENT_EXCEEDED');
+    }
+
+    const x402Res = await mcpClient.callTool({
+      name: 'purchase_service',
+      arguments: {
+        missionId: rootMissionId,
+        operationId: randomUUID(),
+        serviceId: 'hello',
+        maxAmount: '5000000',
+        input: { name: 'Ada' },
+      },
+    });
+    expect(x402Res.isError).toBe(true);
+    const x402Parsed = parseToolJson<unknown>(
+      x402Res as { content: Array<{ type: string; text?: string }> },
+    );
+    expect(x402Parsed.ok).toBe(false);
+    if (!x402Parsed.ok) {
+      expect(x402Parsed.error.code).toBe('X402_DISABLED');
+    }
+  });
+});
