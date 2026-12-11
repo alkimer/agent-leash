@@ -54,6 +54,19 @@ fn valid_recipients_loop(xs: List<Address>) -> Bool {
   }
 }
 
+/// Check that none of the `recipients` is controlled by the mission's own
+/// agent key (ADR-001 D1). Otherwise the agent could `Pay` itself and move the
+/// budget out of the mission's rules.
+pub fn agent_not_recipient(
+  agent_pkh: VerificationKeyHash,
+  recipients: List<Address>,
+) -> Bool {
+  !list.any(
+    recipients,
+    fn(r) { r.payment_credential == VerificationKey(agent_pkh) },
+  )
+}
+
 /// Validate that the transaction validity range is finite on both ends and its
 /// upper bound is at or before `expiry_ms`.
 pub fn valid_until(range: ValidityRange, expiry_ms: Int) -> Bool {
@@ -69,17 +82,19 @@ pub fn valid_root_datum(
   expected_id: ByteArray,
   tx: Transaction,
 ) -> Bool {
-  let distinct_roles =
-    d.owner_pkh != d.agent_pkh && d.owner_return_address != d.fee_sponsor_address && d.owner_return_address.payment_credential == VerificationKey(
-      d.owner_pkh,
-    ) && d.fee_sponsor_address.payment_credential != VerificationKey(d.owner_pkh) && d.fee_sponsor_address.payment_credential != VerificationKey(
-      d.agent_pkh,
-    )
+  let distinct_roles = d.owner_pkh != d.agent_pkh && d.owner_return_address != d.fee_sponsor_address && d.owner_return_address.payment_credential == VerificationKey(
+    d.owner_pkh,
+  ) && d.fee_sponsor_address.payment_credential != VerificationKey(d.owner_pkh) && d.fee_sponsor_address.payment_credential != VerificationKey(
+    d.agent_pkh,
+  )
   d.version == 1 && bytearray.length(d.mission_id) == 32 && d.mission_id == expected_id && d.root_id == d.mission_id && d.parent_id == None && is_vkey_address(
     d.owner_return_address,
   ) && is_vkey_address(d.fee_sponsor_address) && distinct_roles && d.asset == ada_asset() && d.max_payment > 0 && valid_recipients(
     d.recipients,
-  ) && !list.has(d.recipients, d.fee_sponsor_address) && d.depth == 0 && d.max_depth >= 0 && d.max_depth <= max_allowed_depth && valid_until(
+  ) && !list.has(d.recipients, d.fee_sponsor_address) && agent_not_recipient(
+    d.agent_pkh,
+    d.recipients,
+  ) && d.depth == 0 && d.max_depth >= 0 && d.max_depth <= max_allowed_depth && valid_until(
     tx.validity_range,
     d.expiry_ms,
   )
@@ -93,23 +108,21 @@ pub fn child_narrows(
   expected_child_id: ByteArray,
   tx: Transaction,
 ) -> Bool {
-  let same_immutable_fields =
-    child.version == 1 && child.mission_id == expected_child_id && child.root_id == parent.root_id && child.parent_id == Some(
-      parent.mission_id,
-    ) && child.owner_pkh == parent.owner_pkh && child.owner_return_address == parent.owner_return_address && child.fee_sponsor_address == parent.fee_sponsor_address && child.asset == parent.asset && child.max_depth == parent.max_depth
-  let valid_agent =
-    child.agent_pkh != parent.owner_pkh && VerificationKey(child.agent_pkh) != parent.fee_sponsor_address.payment_credential
-  let narrowed_spend =
-    child.max_payment > 0 && child.max_payment <= parent.max_payment && valid_recipients(
-      child.recipients,
-    ) && list.all(child.recipients, fn(r) { list.has(parent.recipients, r) }) && !list.has(
-      child.recipients,
-      child.fee_sponsor_address,
-    )
-  let narrowed_time_and_depth =
-    child.expiry_ms <= parent.expiry_ms && valid_until(
-      tx.validity_range,
-      child.expiry_ms,
-    ) && ( !child.may_delegate || parent.may_delegate ) && child.depth == parent.depth + 1 && child.depth <= child.max_depth
+  let same_immutable_fields = child.version == 1 && child.mission_id == expected_child_id && child.root_id == parent.root_id && child.parent_id == Some(
+    parent.mission_id,
+  ) && child.owner_pkh == parent.owner_pkh && child.owner_return_address == parent.owner_return_address && child.fee_sponsor_address == parent.fee_sponsor_address && child.asset == parent.asset && child.max_depth == parent.max_depth
+  let valid_agent = child.agent_pkh != parent.owner_pkh && VerificationKey(
+    child.agent_pkh,
+  ) != parent.fee_sponsor_address.payment_credential
+  let narrowed_spend = child.max_payment > 0 && child.max_payment <= parent.max_payment && valid_recipients(
+    child.recipients,
+  ) && list.all(child.recipients, fn(r) { list.has(parent.recipients, r) }) && !list.has(
+    child.recipients,
+    child.fee_sponsor_address,
+  ) && agent_not_recipient(child.agent_pkh, child.recipients)
+  let narrowed_time_and_depth = child.expiry_ms <= parent.expiry_ms && valid_until(
+    tx.validity_range,
+    child.expiry_ms,
+  ) && ( !child.may_delegate || parent.may_delegate ) && child.depth == parent.depth + 1 && child.depth <= child.max_depth
   same_immutable_fields && valid_agent && narrowed_spend && narrowed_time_and_depth
 }

@@ -240,6 +240,8 @@ export async function startServer(): Promise<void> {
     sponsorManager,
     distributorAddress: TEST_DISTRIBUTOR.address,
     defaultOrgId: 'org-a',
+    publicApiUrl: process.env.PUBLIC_API_URL?.trim() || `http://${host}:${port}/api`,
+    mcpEntryPath: resolve(process.cwd(), 'dist', 'mcp', 'index.js'),
   });
 
   const server = app.listen(port, host, () => {

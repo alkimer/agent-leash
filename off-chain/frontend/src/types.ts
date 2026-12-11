@@ -289,3 +289,107 @@ export type OwnerWalletRecord = {
   verifiedAt?: string;
 };
 
+
+// ---------------------------------------------------------------------------
+// Organizations (owners), credentials & debug view — ADR-001 phase 1
+// ---------------------------------------------------------------------------
+
+export type OrganizationStatus = 'ACTIVE' | 'ARCHIVED';
+
+export interface OrgSummary {
+  orgId: string;
+  name?: string;
+  status: OrganizationStatus;
+  archivedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  custody: 'custodial' | 'linked' | 'none';
+  treasuryAddress: string | null;
+  sponsorAddress: string | null;
+  agentCount: number;
+  activeMissionCount: number;
+  hasOwnerCredential: boolean;
+}
+
+export interface CredentialRecord {
+  credentialId: string;
+  orgId: string;
+  kind: 'owner' | 'agent';
+  agentId?: string;
+  tokenPrefix: string;
+  createdAt: string;
+  revokedAt?: string;
+}
+
+/** A credential just issued: the plaintext token is returned only once. */
+export type IssuedCredential = CredentialRecord & { token: string };
+
+export interface McpConfig {
+  mcpServers: Record<
+    string,
+    { command: string; args: string[]; env: Record<string, string> }
+  >;
+}
+
+export interface CreateOrgResponse {
+  org: OrgSummary;
+  ownerCredential: IssuedCredential;
+  apiBaseUrl: string;
+  simulatedKeys: boolean;
+}
+
+export interface OrgAgent {
+  agentId: string;
+  orgId?: string;
+  keyHash: string;
+  address: string;
+  createdAt: string;
+}
+
+export interface CreateAgentResponse {
+  agent: OrgAgent;
+  agentCredential: IssuedCredential;
+  mcpConfig: McpConfig;
+  simulatedKeys: boolean;
+}
+
+export interface DebugWallet {
+  role: 'treasury' | 'sponsor';
+  label: string;
+  purpose: string;
+  address: string;
+  paymentKeyHash: string;
+  source: 'custodial-hd' | 'linked';
+  rootRef: string | null;
+  accountIndex: number | null;
+  derivationPath: string | null;
+  balance: WalletBalanceView;
+}
+
+export interface DebugAgent extends OrgAgent {
+  role: 'agent';
+  purpose: string;
+  activeMissionCount: number;
+  totalMissionCount: number;
+  reservedLovelace: string;
+  credential: CredentialRecord | null;
+  mcpConfig: McpConfig;
+}
+
+export interface OrgDebugView {
+  org: OrgSummary;
+  network: string;
+  mode: string;
+  simulatedKeys: boolean;
+  observedAt: string;
+  wallets: DebugWallet[];
+  agents: DebugAgent[];
+  credentials: CredentialRecord[];
+  missions: { active: number; total: number; reservedLovelace: string };
+  handoff: {
+    apiBaseUrl: string;
+    owner: { credential: CredentialRecord | null; usage: string };
+    agents: Array<{ agentId: string; credential: CredentialRecord | null; mcpConfig: McpConfig }>;
+    neverShared: string[];
+  };
+}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiClientError, setAuthToken } from './api';
+import { DebugWalletsView, OwnersView } from './OwnersDebug';
 import type {
   ChildRequest,
   ClientWalletsView,
@@ -13,6 +14,7 @@ import type {
   NetworkManifest,
   Operation,
   OperationDetails,
+  OrgSummary,
   OwnerMode,
   PublicationState,
   TopUpRecord,
@@ -32,7 +34,8 @@ import {
 } from './utils';
 
 type AmountUnit = 'ada' | 'lovelace';
-type OrgId = 'org-a' | 'org-b';
+type OrgId = string;
+type View = 'ops' | 'owners' | 'debug';
 type LogTab = 'operations' | 'fees' | 'topups';
 
 const utf8Encoder = new TextEncoder();
@@ -175,6 +178,8 @@ export function App() {
 
   // Organization & Wallets / Top-Ups / Fees state
   const [orgId, setOrgId] = useState<OrgId>('org-a');
+  const [orgs, setOrgs] = useState<OrgSummary[]>([]);
+  const [view, setView] = useState<View>('ops');
   const [wallets, setWallets] = useState<ClientWalletsView | null>(null);
   const [fees, setFees] = useState<FeeRecord[]>([]);
   const [topups, setTopups] = useState<TopUpRecord[]>([]);
@@ -201,8 +206,25 @@ export function App() {
     }
   }, []);
 
+  const showSuccess = useCallback((text: string) => {
+    setBanner({ kind: 'success', text });
+  }, []);
+
+  const refreshOrgs = useCallback(async () => {
+    try {
+      const list = await api.listOrgs();
+      setOrgs(list);
+      setOrgId((current) =>
+        list.length > 0 && !list.some((o) => o.orgId === current) ? list[0]!.orgId : current,
+      );
+    } catch {
+      // Keep the last known list; health/banners already surface API problems.
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
+    void refreshOrgs();
     try {
       const healthRes = await api.getHealth();
       setHealth(healthRes);
@@ -251,7 +273,7 @@ export function App() {
       setTopups([]);
     }
     setLoading(false);
-  }, [orgId]);
+  }, [orgId, refreshOrgs]);
 
   useEffect(() => {
     setCip30Wallets(detectCip30Wallets());
@@ -1009,11 +1031,15 @@ export function App() {
             <select
               className="org-select"
               value={orgId}
-              onChange={(e) => setOrgId(e.target.value as OrgId)}
+              onChange={(e) => setOrgId(e.target.value)}
               aria-label="Organization selector"
             >
-              <option value="org-a">org-a</option>
-              <option value="org-b">org-b</option>
+              {!orgs.some((o) => o.orgId === orgId) && <option value={orgId}>{orgId}</option>}
+              {orgs.map((o) => (
+                <option key={o.orgId} value={o.orgId}>
+                  {o.name ? `${o.name} (${o.orgId})` : o.orgId}
+                </option>
+              ))}
             </select>
           </label>
 
@@ -1101,6 +1127,43 @@ export function App() {
         </div>
       )}
 
+      <nav className="view-tabs" aria-label="Vistas">
+        {(
+          [
+            ['ops', 'Operación'],
+            ['owners', 'Owners'],
+            ['debug', 'Debug · Wallets'],
+          ] as Array<[View, string]>
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            className={`log-tab ${view === key ? 'log-tab--active' : ''}`}
+            onClick={() => setView(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      {view === 'owners' && (
+        <OwnersView
+          onOpenDebug={(id) => {
+            setOrgId(id);
+            setView('debug');
+          }}
+          onOrgsChanged={() => void refreshOrgs()}
+          onError={showError}
+          onSuccess={showSuccess}
+        />
+      )}
+
+      {view === 'debug' && (
+        <DebugWalletsView orgId={orgId} onError={showError} onSuccess={showSuccess} />
+      )}
+
+      {view === 'ops' && (
+      <>
       {/* Client Wallets (Live On-Chain UTxOs) */}
       <section className="wallets-section" aria-label="Client Wallets">
         <div className="wallets-section__header">
@@ -1823,6 +1886,8 @@ export function App() {
           </div>
         </section>
       </main>
+      </>
+      )}
 
       {/* Hierarchical Delegation Modal */}
       {delegateTarget && (

@@ -3,6 +3,8 @@
 **Especificación de implementación para el agente desarrollador · v2.0 · 10/12/2026**  
 **Estado:** diseño aprobado en sus decisiones de arquitectura; implementación y pruebas pendientes.
 
+> ⚠️ **Actualización 11/12/2026 — [ADR-001 Modelo custodio](../adr/ADR-001-modelo-custodio.md).** El cliente **ya no trae ni conecta una billetera propia**: Agent-Leash crea y custodia la Treasury de cada cliente (una vez por cliente, derivación HD, raíz separada), además del Sponsor y los agentes. El cliente solo paga USD y ve "ADA disponibles" para asignar a sus agentes. Toda mención a *Treasury Wallet externa*, CIP-30, `signData`/CIP-8 o *Close soberano del owner sin Agent-Leash* queda **sustituida por el ADR-001** (ver notas `[ADR-001]` en cada sección). El resto del documento sigue vigente.
+
 **Precedencia:** este documento sustituye íntegramente `Agent-Leash_Sponsor_Compartido_y_Billing.md` v1.0. En `Agent-Leash_MVP_Diseno.md` y `Agent-Leash_v2.md`, sustituye únicamente las decisiones incompatibles sobre sponsor compartido, créditos monetarios off-chain, recargos por transacción y recuperación de fondos. El resto del núcleo financiero, sus invariantes y requisitos de entrega se conservan. La revisión se realizó sobre el documento anterior de sponsor disponible en esta sesión; no sobre el código fuente del repositorio ni una copia local del diseño MVP actualizado.
 
 ## 1. Decisiones y alcance obligatorio
@@ -11,7 +13,7 @@ Implementar dos wallets convencionales de Cardano por organización, con autorid
 
 | Componente | Decisión |
 |---|---|
-| Treasury Wallet | Wallet externa del cliente, quien conserva exclusivamente su clave privada. Conexión por CIP-30. |
+| Treasury Wallet | ~~Wallet externa del cliente, quien conserva exclusivamente su clave privada. Conexión por CIP-30.~~ **[ADR-001]** Wallet **gestionada por Agent-Leash**, una por cliente, creada la primera vez (HD, raíz de treasuries separada) y reutilizada en cada recarga. El cliente no ve llaves ni direcciones. |
 | Sponsor Wallet | Cuenta HD exclusiva de esa organización, gestionada por el firmante de Agent-Leash. |
 | Derivación sponsor | CIP-1852 / CIP-3, raíz independiente de la tesorería comercial y de las claves de agentes. |
 | Fondos de misión | UTxOs autenticados en el contrato Aiken; no son otra wallet. |
@@ -22,7 +24,9 @@ Implementar dos wallets convencionales de Cardano por organización, con autorid
 | Pagos por servicios | x402 oficial exclusivamente, si supera la prueba de integración. |
 | Hackathon | Solo tADA, recargas de demostración, sin procesar USD ni vender ADA real. |
 
-**Invariantes:** ningún agente, backend o sponsor obtiene la clave de la Treasury Wallet; ningún cliente utiliza fondos sponsor de otro; la creación/delegación/pago/cierre conserva el capital de las misiones sin comisión comercial on-chain; el owner puede recuperar fondos aun cuando Agent-Leash deje de funcionar.
+**Invariantes:** ~~ningún agente, backend o sponsor obtiene la clave de la Treasury Wallet~~; ningún cliente utiliza fondos sponsor **ni treasury** de otro; la creación/delegación/pago/cierre conserva el capital de las misiones sin comisión comercial on-chain; ~~el owner puede recuperar fondos aun cuando Agent-Leash deje de funcionar~~.
+
+> **[ADR-001]** Invariantes nuevas: la llave de Treasury solo la usa el firmante de Agent-Leash, nunca la reciben agentes, MCP ni logs/DB; las raíces de treasury, sponsor y agentes son distintas; el saldo del cliente se obtiene de UTxOs on-chain (nunca de SQLite); Agent-Leash puede recuperar fondos de misiones con una herramienta independiente de la API/DB (ver §6.3).
 
 No implementar otra wallet de usuario, token de crédito, contrato de facturación, protocolo de pagos alternativo, sistema fiat propio o saldo virtual. Reutilizar el stack y el scaffold existente.
 
@@ -30,7 +34,7 @@ No implementar otra wallet de usuario, token de crédito, contrato de facturaci�
 
 ```mermaid
 flowchart TD
-  C[Organización cliente] --> T[Treasury Wallet externa - CIP-30]
+  C[Organización cliente] --> T[Treasury Wallet gestionada por Agent-Leash - ADR-001]
   C --> UI[Dashboard y API]
   C -. compra comercial / demo .-> R[Recarga]
   R --> T
@@ -114,6 +118,8 @@ Usar `bigint` en TS, strings decimales en API, 1 ADA = 1.000.000 lovelace. Si se
 
 ### 4.1. Treasury Wallet externa (C07/C04/C02)
 
+> **[ADR-001]** **Sección sustituida.** La Treasury es una wallet gestionada: `ensureTreasuryWallet(orgId)` la crea de forma idempotente la primera vez (derivación CIP-1852 desde `TREASURY_ROOT_SECRET_FILE`, índice de cuenta único por cliente) y la reutiliza siempre. CreateRoot y Close los firma el servidor con esa llave, para el cliente autenticado. No hay CIP-30, `signData` ni vinculación de wallet. El texto original se conserva abajo solo como referencia histórica (modelo no custodio, posible opción futura de auto-custodia).
+
 El cliente conecta una wallet existente mediante CIP-30. Agent-Leash no genera ni pide su seed, no la importa en el servidor y nunca la almacena. Leer dirección/credencial de pago y UTxOs autorizados de la wallet; validar red y que `owner_pkh` corresponde a la credencial elegida. Una wallet puede tener varias direcciones: no asumir que todo el balance reside en `owner_return_address`. En el MVP seleccionar una credencial de pago owner y dirección de retorno explícitas y estables por misión; obtener consentimiento con la firma de CreateRoot.
 
 La sesión de organización no se autentica por una dirección enviada sin prueba. Reutilizar la autenticación existente y, si se necesita vincular una dirección, verificar una prueba de posesión mediante el flujo CIP-30 `signData` / CIP-8 y challenge de sesión de un solo uso (nonce, dominio, red, vencimiento). Si el proyecto ya cuenta con un mecanismo equivalente verificado, reutilizarlo. No inventar criptografía ni un proveedor OAuth. La firma de una tx owner sigue siendo obligatoria para CreateRoot y Close.
@@ -142,7 +148,7 @@ La raíz maestra permite derivar todas las cuentas sponsor. Las claves de cada c
 
 | Dato | Ubicación |
 |---|---|
-| Seed owner | Solo wallet externa del cliente |
+| Seed owner | ~~Solo wallet externa del cliente~~ **[ADR-001]** Raíz HD de treasuries, secret separado de sponsor y agentes; KMS/HSM en producción; nunca en DB |
 | Seed/raíz HD sponsor | Secret file restringido para test; secret manager/firmante dedicado en producción |
 | Clave sponsor derivada | Memoria del firmante, no persistir por cliente |
 | Semillas comerciales/distribuidor | Secret distinto, acceso restringido |
@@ -231,6 +237,8 @@ Al crear raíz, resolver sponsor activo de la organización desde registro auten
 
 ### 6.3. Close soberano: cambio de seguridad obligatorio
 
+> **[ADR-001]** Con el modelo custodio, el "owner" es la Treasury que custodia Agent-Leash, así que esta sección se reinterpreta como **recuperación operativa**: debe existir una CLI independiente de API/DB/suscripción que, con la raíz de treasuries y el blueprint, cierre misiones y devuelva el capital a la Treasury del cliente aunque el servicio esté caído. El Close autofinanciado (owner paga su fee sin sponsor) sigue siendo útil para cuando el sponsor no tiene liquidez.
+
 El owner debe poder cerrar una misión sin saldo sponsor, suscripción, API, DB, firma de Agent-Leash ni permiso de agente. No introducir dependencia circular del servicio para recuperar fondos. Revisar el validador real: si hoy exige la dirección sponsor para todas las ramas, separar explícitamente Close autofinanciado y Close patrocinado. Mantener el resto de transiciones sin cambios. El modo puede inferirse por categorías de inputs, o requerir una variante de redeemer si la implementación lo necesita; documentar ABI, tests y cambio de hash de script antes de desplegar. No relajar indiscriminadamente la validación del sponsor en Pay/Delegate.
 
 Diseño mínimo de Close autofinanciado (propuesto para adaptar a C01):
@@ -269,9 +277,12 @@ Estados operativos: reusar máquina de estados del MVP (CREATED/BUILT/SIGNED/SUB
 
 ## 8. Dashboard y errores (C07/C04)
 
-Una sola pantalla por cliente con dos bloques separados: Treasury (externa, disponible en wallet conectada) y Sponsor (administrada, dirección de recarga). Mostrar además capital reservado en misiones, árbol de presupuestos, pagos a proveedores, fees confirmados y operaciones pendientes. No sumar presupuesto histórico de padres/hijos ni contabilizar dos veces retornos. Saldo total consolidado, si se muestra, debe explicar qué direcciones y UTxOs abarca y si falta información de wallet externa.
+Una sola pantalla por cliente con dos bloques separados: Treasury (externa, disponible en wallet conectada) y Sponsor (administrada, dirección de recarga).
 
-- Treasury: conectar, dirección/red, saldo de wallet conectada con alcance visible, crear misión, recuperar fondos y guía de cierre independiente.
+> **[ADR-001]** El cliente ve **"ADA disponibles"** (UTxOs de su Treasury gestionada), **asignado por agente** (misiones activas), **comisiones de red consumidas** (sponsor) y **recargas**. Sin botón de conectar wallet ni requisito de conocer direcciones (pueden mostrarse como dato de auditoría). Se elimina el selector "CIP-30 Browser Wallet".
+ Mostrar además capital reservado en misiones, árbol de presupuestos, pagos a proveedores, fees confirmados y operaciones pendientes. No sumar presupuesto histórico de padres/hijos ni contabilizar dos veces retornos. Saldo total consolidado, si se muestra, debe explicar qué direcciones y UTxOs abarca y si falta información de wallet externa.
+
+- Treasury: ~~conectar, dirección/red, saldo de wallet conectada con alcance visible,~~ **[ADR-001]** ADA disponibles, crear misión (asignar a agente), retirar presupuesto (Close) ~~y guía de cierre independiente~~.
 - Sponsor: dirección, copiar, saldo confirmado, inputs libres/reservados, estado de collateral, fees acumulados, alerta de baja liquidez.
 - Recarga de prueba: selector de cantidades Treasury/Sponsor, resumen de costo y markup ilustrativo y enlace al hash confirmado; estado de prueba claramente identificado.
 - Costos: separar fees de red, collateral perdido, recargas y recargo comercial de demo. No mostrar un cargo comercial por tx ni un saldo de crédito fiat. No representar el recargo como ADA transferidos a una tercera dirección.
@@ -288,7 +299,7 @@ Conservar módulos Cxx del diseño MVP. Antes de crear archivos o APIs, inspecci
 | W1 | P0 | C02/C03 | Derivación HD, asignación por org, persistencia pública y pruebas de claves/red |
 | W2 | P0 | C01/C02/C09 | Sponsor correcto en CreateRoot/Pay/Delegate; Close patrocinado e independiente; pruebas Aiken |
 | W3 | P0 | C02/C03 | Selección/reservas por org, CIP-20, reconciliación fees y recuperación tras timeout |
-| W4 | P0 | C04/C07 | Conexión owner, API de balances, recarga de prueba autorizada, dashboard separado |
+| W4 | P0 | C04/C07 | ~~Conexión owner,~~ **[ADR-001]** Treasury gestionada (`ensureTreasuryWallet`), firma servidor de CreateRoot/Close, auth obligatoria, API de balances, recarga de prueba autorizada, dashboard sin wallets |
 | W5 | P0 | C09/C10 | E2E 2 clientes, concurrencia, salida independiente, documentación y smoke preprod |
 | W6 | P1 | C05/C08 | Integración x402 oficial con sponsor/metadata; solo habilitar si pasa prueba |
 | W7 | Futuro | Comercial/seguridad | Venta real de ADA, pasarela, SaaS, cumplimiento, pricing, seguridad de custodia y rotación |
@@ -312,6 +323,8 @@ SPONSOR_MAX_IN_FLIGHT_PER_ORG=3
 Validar red, correspondencia de raíz, límites y permisos al iniciar; valores numéricos definitivos después de medir fees reales. El 20% se configura en recargas de demo, no en ejecución del validador. Usar una raíz sponsor distinta por entorno y no incluir fondos reales. Para tests usar seeds determinísticas exclusivamente de test aislado, nunca financiadas en mainnet.
 
 ## 10. Suite de pruebas automáticas
+
+> **[ADR-001]** WA-06 (vinculación de owner) y WA-07 (firma parcial CIP-30) quedan **N/A**. Se agregan: **WA-35** `ensureTreasuryWallet` idempotente (misma dirección en recargas sucesivas, índice nunca reciclado); **WA-36** un cliente no puede operar la Treasury ni las misiones de otro; **WA-37** el contrato rechaza CreateRoot/Delegate si la dirección del agente está en `recipients` (D1 del ADR). WA-28/29 se ejecutan con la CLI de recuperación operativa.
 
 Añadir/extender los siguientes casos en Aiken, Vitest, SQLite temporal y E2E DevNet; Playwright para UI si ya está integrado; smoke preprod opt-in. Aprovechar casos existentes, no duplicar suites. No enviar transacciones intencionalmente inválidas a preprod; usar evaluación local/Aiken/DevNet. Estos IDs sustituyen los SP-01..26 de la especificación anterior.
 
@@ -356,11 +369,11 @@ Para WA-12, el validador puede comprobar la dirección sponsor fijada en datum y
 
 ### Demo de aceptación reproducible
 
-1. Conectar dos owners de prueba independientes A y B. Crear sponsors A/B mediante CIP-1852 y mostrar direcciones distintas. Probar que ni seed owner ni seed sponsor aparecen en DB.
+1. ~~Conectar dos owners de prueba independientes A y B.~~ **[ADR-001]** Dar de alta dos clientes A y B: la app crea Treasury y Sponsor de cada uno mediante CIP-1852 (raíces separadas) y muestra direcciones distintas. Probar que ninguna seed aparece en DB.
 2. Recargar A: por ejemplo 100 tADA de Treasury y 20 tADA de Sponsor; recargar B: 100 y 20 tADA. Distribuidor de prueba paga sus propias comisiones. Ajustar cantidades/min-ADA y número de inputs al ledger real. Mostrar hashes y balances confirmados.
 3. A crea misión de 60 tADA, B crea misión de 40 tADA. Delegar tres ramas independientes y pagar desde ellas, registrando inputs y fees. Mostrar que ninguna tx de A consume sponsor B. Los fees medidos, no valores supuestos, se presentan como evidencia.
 4. Mostrar que A/B conservan el saldo Treasury y capital de misiones según movimientos reales, y sponsor disminuye solo por fees normales y costos operativos identificados. Repetir consulta de fee sin doble registro. Simular sponsor A sin inputs elegibles; B permanece operativo.
-5. Desactivar API/DB/signer de Agent-Leash y cerrar una misión de A desde la herramienta independiente con owner y fee propio. Verificar retorno de capital, burn, hash y saldo final. No depender del sponsor para este paso.
+5. **[ADR-001]** Desactivar API/DB de Agent-Leash y cerrar una misión de A desde la CLI de recuperación operativa (con la raíz de treasuries) y fee propio de la Treasury. Verificar retorno de capital, burn, hash y saldo final. No depender del sponsor para este paso.
 6. Si supera prueba x402, comprar Hello desde una misión con sponsor individual y metadata CIP-20. Si no, declarar NO-GO y mostrar Pay directo como tal.
 
 ## 11. Definition of Done y entregables
@@ -368,7 +381,7 @@ Para WA-12, el validador puede comprobar la dirección sponsor fijada en datum y
 - ADR firmado por el coordinador: sponsor por organización, sin créditos monetarios, markup en recarga, autoridades separadas y cierre soberano.
 - Código integrado con scaffold existente y migraciones reproducibles; versión exacta de SDK, Aiken y dependencias registrada. Sin introducir formatos criptográficos/protocolos propios.
 - Tests WA P0 ejecutados y resultados archivados; `just build` y `just test` verdes según requerimientos del proyecto, incluyendo E2E DevNet real. Preprod: direcciones/policy IDs y hashes de operaciones positivas, según checklist del hackathon. WA-32/33 obligatorios para ofrecer compra x402, no bloquear el núcleo si no se ofrece.
-- Manual corto: onboarding wallet externa, asignación sponsor, recarga test, consulta saldos, configuración de secretos, backup y procedimiento de cierre independiente. `.env.example` sin secretos.
+- Manual corto: ~~onboarding wallet externa,~~ **[ADR-001]** alta de cliente (treasury + sponsor gestionados), asignación sponsor, recarga test, consulta saldos, configuración de secretos, backup y procedimiento de cierre independiente. `.env.example` sin secretos.
 - Entregar commit/PR, resultados de tests, evidencias de tx y limitaciones reales. No marcar tests no ejecutados como aprobados. El documento es diseño, no evidencia de implementación o seguridad auditada.
 
 **Fuera de alcance de hackathon:** venta real de ADA, conversión automática fiat/crypto, custodias con dinero real, facturación fiscal, suscripciones cobrables, exportación/rotación automática de cuentas sponsor, HSM productivo y migración on-chain de sponsor en misiones activas. Antes de producción, definir titularidad legal de los ADA sponsor, retiro/reembolso de sobrantes, continuidad ante insolvencia, protección de keys y obligaciones de venta/custodia de cripto en las jurisdicciones aplicables; consultar profesionales. Los fondos sponsor gestionados no tienen las mismas garantías de no-custodia que la Treasury y las misiones. Si Agent-Leash retiene la clave sponsor, controla esos ADA. Debe existir procedimiento de devolución autorizado en producción. El markup del 20% y los ingresos SaaS son hipótesis, no demanda validada ni margen neto garantizado.

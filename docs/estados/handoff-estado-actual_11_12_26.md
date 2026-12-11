@@ -107,9 +107,11 @@ flowchart TD
 
 ## 5. Próximos pasos recomendados para continuar
 
+> ⚠️ **Decisión posterior a este corte — [ADR-001 Modelo custodio](../adr/ADR-001-modelo-custodio.md):** el cliente no maneja billeteras. Agent-Leash crea y custodia Treasury, Sponsor y agentes por cliente (una vez, luego se recargan). La firma CIP-30 desde el navegador deja de ser necesaria; CreateRoot/Close los firma el servidor. Ver los cambios D1–D8 del ADR, en especial **D1 (contrato: el agente no puede estar en su propia lista de destinatarios)**, que es P0 antes del smoke preprod definitivo.
+
 1. **P0 — Cablear red Cardano real (`C02` + `C10`):**
    - Implementar el builder/submit real con `MeshTxBuilder` (`@meshsdk/core`) en `off-chain/src/chain/` para **Yaci DevNet** (`just test` / `src/contract.integration.test.ts`) y **Demeter `preprod`** (`DemeterBlockfrostProvider`).
-   - Probar firma parcial CIP-30 real (`wallet.signTx(txCbor, true)`) desde el navegador en `C07` para `CreateRoot` y `Close`.
+   - ~~Probar firma parcial CIP-30 real (`wallet.signTx(txCbor, true)`) desde el navegador en `C07` para `CreateRoot` y `Close`.~~ **[ADR-001]** Reemplazado por: Treasury gestionada por cliente (`ensureTreasuryWallet`) y firma del servidor para `CreateRoot` y `Close`; llaves reales para sponsor y agentes (D2–D5).
    - Agregar un script CLI independiente de **Close soberano** (usando `blueprint/plutus.json` + provider directo, sin depender de API/DB).
 2. **P1 (G1x) — x402 (`C05` + `C08`):**
    - Implementar `off-chain/provider/server.ts` (`@x402/express`, `:3002`, `GET /hello?name=Ada`) y `off-chain/src/services/` (`@x402/core`, `@x402/cardano`).

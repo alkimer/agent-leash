@@ -23,3 +23,5 @@ against: if the code and the spec disagree, one of them is wrong.
 
 - [`giftcard.md`](giftcard.md): the gift-card example protocol shipped with the
   generated project. Replace it with your own protocol's spec.
+- [`mission.md`](mission.md): the Agent-Leash mission protocol (budgets,
+  agents, delegation, close) enforced by `on-chain/validators/mission.ak`.

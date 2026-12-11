@@ -2,6 +2,12 @@ import type {
   ApiError,
   ClientWalletsView,
   CloseRequest,
+  CreateAgentResponse,
+  CreateOrgResponse,
+  IssuedCredential,
+  McpConfig,
+  OrgDebugView,
+  OrgSummary,
   DelegateRequest,
   ExposureResponse,
   FeeRecord,
@@ -232,5 +238,52 @@ export const api = {
       body: JSON.stringify(payload),
     });
     return 'topup' in res ? res.topup : res;
+  },
+
+  // --- Organizations (owners), credentials & debug (ADR-001 phase 1)
+  listOrgs(includeArchived = false): Promise<OrgSummary[]> {
+    return request<OrgSummary[]>(`/api/orgs${includeArchived ? '?includeArchived=true' : ''}`);
+  },
+
+  createOrg(orgId: string, name: string): Promise<CreateOrgResponse> {
+    return request<CreateOrgResponse>('/api/orgs', {
+      method: 'POST',
+      body: JSON.stringify({ orgId, name }),
+    });
+  },
+
+  archiveOrg(orgId: string, force = false): Promise<{ org: OrgSummary; warnings: string[] }> {
+    return request(`/api/orgs/${encodeURIComponent(orgId)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify(force ? { force: true } : {}),
+    });
+  },
+
+  rotateOwnerCredential(orgId: string): Promise<IssuedCredential> {
+    return request<IssuedCredential>(`/api/orgs/${encodeURIComponent(orgId)}/owner-credential`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  createOrgAgent(orgId: string, agentId: string): Promise<CreateAgentResponse> {
+    return request<CreateAgentResponse>(`/api/orgs/${encodeURIComponent(orgId)}/agents`, {
+      method: 'POST',
+      body: JSON.stringify({ agentId }),
+    });
+  },
+
+  rotateAgentCredential(
+    orgId: string,
+    agentId: string,
+  ): Promise<{ agentCredential: IssuedCredential; mcpConfig: McpConfig }> {
+    return request(
+      `/api/orgs/${encodeURIComponent(orgId)}/agents/${encodeURIComponent(agentId)}/credential`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  },
+
+  getOrgDebug(orgId: string): Promise<OrgDebugView> {
+    return request<OrgDebugView>(`/api/orgs/${encodeURIComponent(orgId)}/debug`);
   },
 };

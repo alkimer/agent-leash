@@ -29,10 +29,17 @@ fn validate_create_root(
 ) -> Bool {
   let script_address = script_address_of(policy_id)
   let root_id = root_mission_id(seed)
-  expect Some(root_datum) =
-    validate_root_outputs(tx.outputs, script_address, policy_id, root_id, tx)
-  expect Some(seed_input) =
-    list.find(tx.inputs, fn(inp) { inp.output_reference == seed })
+  expect Some(root_datum) = validate_root_outputs(
+    tx.outputs,
+    script_address,
+    policy_id,
+    root_id,
+    tx,
+  )
+  expect Some(seed_input) = list.find(
+    tx.inputs,
+    fn(inp) { inp.output_reference == seed },
+  )
   expect Some(sponsor_pkh) = vkey_hash_of(root_datum.fee_sponsor_address)
   no_extraneous_effects(tx) && has_no_mission_inputs(
     tx.inputs,
@@ -51,12 +58,17 @@ fn validate_pay(
   amount: Int,
   tx: Transaction,
 ) -> Bool {
-  expect Some(self_input) =
-    list.find(tx.inputs, fn(inp) { inp.output_reference == utxo })
+  expect Some(self_input) = list.find(
+    tx.inputs,
+    fn(inp) { inp.output_reference == utxo },
+  )
   let script_address = self_input.output.address
   expect Script(policy_id) = script_address.payment_credential
-  let (single_input, in_datum, in_lovelace) =
-    find_single_mission_input(tx.inputs, script_address, policy_id)
+  let (single_input, in_datum, in_lovelace) = find_single_mission_input(
+    tx.inputs,
+    script_address,
+    policy_id,
+  )
   script_address.stake_credential == None && no_extraneous_effects(tx) && single_input.output_reference == utxo && in_datum == mission_datum && assets.is_zero(
     tx.mint,
   ) && signed_by(mission_datum.agent_pkh, tx) && amount > 0 && amount <= mission_datum.max_payment && list.has(
@@ -84,8 +96,11 @@ fn validate_delegate(
   tx: Transaction,
 ) -> Bool {
   let script_address = script_address_of(policy_id)
-  let (single_input, parent_datum, in_lovelace) =
-    find_single_mission_input(tx.inputs, script_address, policy_id)
+  let (single_input, parent_datum, in_lovelace) = find_single_mission_input(
+    tx.inputs,
+    script_address,
+    policy_id,
+  )
   let child_ids = derive_child_ids(parent_utxo, child_count)
   no_extraneous_effects(tx) && child_count >= 1 && child_count <= max_child_count && single_input.output_reference == parent_utxo && parent_datum.may_delegate && parent_datum.depth < parent_datum.max_depth && signed_by(
     parent_datum.agent_pkh,
@@ -116,8 +131,11 @@ fn validate_close(
   tx: Transaction,
 ) -> Bool {
   let script_address = script_address_of(policy_id)
-  let (single_input, mission_datum, in_lovelace) =
-    find_single_mission_input(tx.inputs, script_address, policy_id)
+  let (single_input, mission_datum, in_lovelace) = find_single_mission_input(
+    tx.inputs,
+    script_address,
+    policy_id,
+  )
   no_extraneous_effects(tx) && single_input.output_reference == mission_utxo && signed_by(
     mission_datum.owner_pkh,
     tx,
@@ -152,14 +170,18 @@ validator mission {
       Pay { recipient, amount } ->
         validate_pay(mission_datum, utxo, recipient, amount, tx)
       Delegate { child_count } -> {
-        expect Some(self_input) =
-          list.find(tx.inputs, fn(inp) { inp.output_reference == utxo })
+        expect Some(self_input) = list.find(
+          tx.inputs,
+          fn(inp) { inp.output_reference == utxo },
+        )
         expect Script(policy_id) = self_input.output.address.payment_credential
         validate_delegate(utxo, child_count, policy_id, tx)
       }
       Close -> {
-        expect Some(self_input) =
-          list.find(tx.inputs, fn(inp) { inp.output_reference == utxo })
+        expect Some(self_input) = list.find(
+          tx.inputs,
+          fn(inp) { inp.output_reference == utxo },
+        )
         expect Script(policy_id) = self_input.output.address.payment_credential
         validate_close(utxo, policy_id, tx)
       }
@@ -262,16 +284,14 @@ fn ada_output(addr: Address, lovelace: Int) -> Output {
 fn valid_create_root_tx(seed: OutputReference, lovelace: Int) -> Transaction {
   let root_id = root_mission_id(seed)
   let d = sample_datum(root_id)
-  let seed_in =
-    Input {
-      output_reference: seed,
-      output: ada_output(owner_addr(), lovelace + 2_000_000),
-    }
-  let sponsor_in =
-    Input {
-      output_reference: mock_output_reference(1),
-      output: ada_output(sponsor_addr(), 5_000_000),
-    }
+  let seed_in = Input {
+    output_reference: seed,
+    output: ada_output(owner_addr(), lovelace + 2_000_000),
+  }
+  let sponsor_in = Input {
+    output_reference: mock_output_reference(1),
+    output: ada_output(sponsor_addr(), 5_000_000),
+  }
   Transaction {
     ..placeholder,
     inputs: [seed_in, sponsor_in],
@@ -292,16 +312,14 @@ fn valid_pay_tx(
   in_lovelace: Int,
   amount: Int,
 ) -> Transaction {
-  let mission_in =
-    Input {
-      output_reference: mission_ref,
-      output: mission_output(test_policy_id, d, in_lovelace),
-    }
-  let sponsor_in =
-    Input {
-      output_reference: mock_output_reference(9),
-      output: ada_output(sponsor_addr(), 5_000_000),
-    }
+  let mission_in = Input {
+    output_reference: mission_ref,
+    output: mission_output(test_policy_id, d, in_lovelace),
+  }
+  let sponsor_in = Input {
+    output_reference: mock_output_reference(9),
+    output: ada_output(sponsor_addr(), 5_000_000),
+  }
   Transaction {
     ..placeholder,
     inputs: [mission_in, sponsor_in],
@@ -321,20 +339,20 @@ fn valid_close_tx(
   d: MissionDatum,
   in_lovelace: Int,
 ) -> Transaction {
-  let mission_in =
-    Input {
-      output_reference: mission_ref,
-      output: mission_output(test_policy_id, d, in_lovelace),
-    }
-  let sponsor_in =
-    Input {
-      output_reference: mock_output_reference(9),
-      output: ada_output(sponsor_addr(), 5_000_000),
-    }
+  let mission_in = Input {
+    output_reference: mission_ref,
+    output: mission_output(test_policy_id, d, in_lovelace),
+  }
+  let sponsor_in = Input {
+    output_reference: mock_output_reference(9),
+    output: ada_output(sponsor_addr(), 5_000_000),
+  }
   let spend_red: Redeemer = Close
   let mint_red: Redeemer = BurnMission { mission: mission_ref }
-  let redeemers: Pairs<ScriptPurpose, Redeemer> =
-    [Pair(Spend(mission_ref), spend_red), Pair(Mint(test_policy_id), mint_red)]
+  let redeemers: Pairs<ScriptPurpose, Redeemer> = [
+    Pair(Spend(mission_ref), spend_red),
+    Pair(Mint(test_policy_id), mint_red),
+  ]
   Transaction {
     ..placeholder,
     inputs: [mission_in, sponsor_in],
@@ -345,7 +363,7 @@ fn valid_close_tx(
     mint: from_asset(test_policy_id, d.mission_id, -1),
     validity_range: interval.between(1_000_000_000_000, 2_500_000_000_000),
     extra_signatories: [owner_pkh, sponsor_pkh],
-    redeemers: redeemers,
+    redeemers,
   }
 }
 
@@ -358,43 +376,40 @@ fn valid_delegate_tx(
 ) -> Transaction {
   let child_count = list.length(child_lovelaces)
   let child_ids = derive_child_ids(parent_ref, child_count)
-  let child_outputs =
-    list.map2(
-      child_ids,
-      child_lovelaces,
-      fn(cid, lovelace) {
-        let cd =
-          MissionDatum {
-            ..parent_datum,
-            mission_id: cid,
-            parent_id: Some(parent_datum.mission_id),
-            agent_pkh: child_agent_pkh,
-            max_payment: parent_datum.max_payment / 2,
-            depth: parent_datum.depth + 1,
-          }
-        mission_output(test_policy_id, cd, lovelace)
-      },
-    )
-  let mint_val =
-    list.foldl(
-      child_ids,
-      zero,
-      fn(cid, acc) { assets.merge(acc, from_asset(test_policy_id, cid, 1)) },
-    )
-  let mission_in =
-    Input {
-      output_reference: parent_ref,
-      output: mission_output(test_policy_id, parent_datum, in_lovelace),
-    }
-  let sponsor_in =
-    Input {
-      output_reference: mock_output_reference(9),
-      output: ada_output(sponsor_addr(), 5_000_000),
-    }
+  let child_outputs = list.map2(
+    child_ids,
+    child_lovelaces,
+    fn(cid, lovelace) {
+      let cd = MissionDatum {
+        ..parent_datum,
+        mission_id: cid,
+        parent_id: Some(parent_datum.mission_id),
+        agent_pkh: child_agent_pkh,
+        max_payment: parent_datum.max_payment / 2,
+        depth: parent_datum.depth + 1,
+      }
+      mission_output(test_policy_id, cd, lovelace)
+    },
+  )
+  let mint_val = list.foldl(
+    child_ids,
+    zero,
+    fn(cid, acc) { assets.merge(acc, from_asset(test_policy_id, cid, 1)) },
+  )
+  let mission_in = Input {
+    output_reference: parent_ref,
+    output: mission_output(test_policy_id, parent_datum, in_lovelace),
+  }
+  let sponsor_in = Input {
+    output_reference: mock_output_reference(9),
+    output: ada_output(sponsor_addr(), 5_000_000),
+  }
   let spend_red: Redeemer = Delegate { child_count }
   let mint_red: Redeemer = MintChildren { parent: parent_ref, child_count }
-  let redeemers: Pairs<ScriptPurpose, Redeemer> =
-    [Pair(Spend(parent_ref), spend_red), Pair(Mint(test_policy_id), mint_red)]
+  let redeemers: Pairs<ScriptPurpose, Redeemer> = [
+    Pair(Spend(parent_ref), spend_red),
+    Pair(Mint(test_policy_id), mint_red),
+  ]
   Transaction {
     ..placeholder,
     inputs: [mission_in, sponsor_in],
@@ -405,7 +420,7 @@ fn valid_delegate_tx(
     mint: mint_val,
     validity_range: interval.between(1_000_000_000_000, 1_500_000_000_000),
     extra_signatories: [agent_pkh, sponsor_pkh],
-    redeemers: redeemers,
+    redeemers,
   }
 }
 
@@ -433,7 +448,12 @@ test pay_succeeds() {
   let utxo = mock_output_reference(0)
   let d = sample_datum(root_mission_id(utxo))
   let tx = valid_pay_tx(utxo, d, 50_000_000, 5_000_000)
-  mission.spend(Some(d), Pay { recipient: vendor_addr(), amount: 5_000_000 }, utxo, tx)
+  mission.spend(
+    Some(d),
+    Pay { recipient: vendor_addr(), amount: 5_000_000 },
+    utxo,
+    tx,
+  )
 }
 
 // INV-01: Single mission input per transition
@@ -442,13 +462,17 @@ test pay_fails_with_two_mission_inputs() fail {
   let extra_utxo = mock_output_reference(2)
   let d = sample_datum(root_mission_id(utxo))
   let base = valid_pay_tx(utxo, d, 50_000_000, 5_000_000)
-  let extra_in =
-    Input {
-      output_reference: extra_utxo,
-      output: mission_output(test_policy_id, d, 10_000_000),
-    }
+  let extra_in = Input {
+    output_reference: extra_utxo,
+    output: mission_output(test_policy_id, d, 10_000_000),
+  }
   let tx = Transaction { ..base, inputs: [extra_in, ..base.inputs] }
-  mission.spend(Some(d), Pay { recipient: vendor_addr(), amount: 5_000_000 }, utxo, tx)
+  mission.spend(
+    Some(d),
+    Pay { recipient: vendor_addr(), amount: 5_000_000 },
+    utxo,
+    tx,
+  )
 }
 
 // INV-03: Wrong signer (owner cannot Pay, only agent)
@@ -457,7 +481,12 @@ test pay_fails_with_wrong_signer() fail {
   let d = sample_datum(root_mission_id(utxo))
   let base = valid_pay_tx(utxo, d, 50_000_000, 5_000_000)
   let tx = Transaction { ..base, extra_signatories: [owner_pkh, sponsor_pkh] }
-  mission.spend(Some(d), Pay { recipient: vendor_addr(), amount: 5_000_000 }, utxo, tx)
+  mission.spend(
+    Some(d),
+    Pay { recipient: vendor_addr(), amount: 5_000_000 },
+    utxo,
+    tx,
+  )
 }
 
 // INV-04: Over max_payment cap
@@ -465,7 +494,12 @@ test pay_fails_over_cap() fail {
   let utxo = mock_output_reference(0)
   let d = sample_datum(root_mission_id(utxo))
   let tx = valid_pay_tx(utxo, d, 50_000_000, 15_000_000)
-  mission.spend(Some(d), Pay { recipient: vendor_addr(), amount: 15_000_000 }, utxo, tx)
+  mission.spend(
+    Some(d),
+    Pay { recipient: vendor_addr(), amount: 15_000_000 },
+    utxo,
+    tx,
+  )
 }
 
 // INV-04: Unauthorized recipient
@@ -486,12 +520,16 @@ test pay_fails_when_expired() fail {
   let utxo = mock_output_reference(0)
   let d = sample_datum(root_mission_id(utxo))
   let base = valid_pay_tx(utxo, d, 50_000_000, 5_000_000)
-  let tx =
-    Transaction {
-      ..base,
-      validity_range: interval.between(1_000_000_000_000, 2_100_000_000_000),
-    }
-  mission.spend(Some(d), Pay { recipient: vendor_addr(), amount: 5_000_000 }, utxo, tx)
+  let tx = Transaction {
+    ..base,
+    validity_range: interval.between(1_000_000_000_000, 2_100_000_000_000),
+  }
+  mission.spend(
+    Some(d),
+    Pay { recipient: vendor_addr(), amount: 5_000_000 },
+    utxo,
+    tx,
+  )
 }
 
 // INV-05: Conservation violation in Pay
@@ -500,20 +538,30 @@ test pay_fails_conservation_violation() fail {
   let d = sample_datum(root_mission_id(utxo))
   let base = valid_pay_tx(utxo, d, 50_000_000, 5_000_000)
   // Continuation steals 1 ADA (44M instead of 45M)
-  let bad_outputs =
-    [
-      mission_output(test_policy_id, d, 44_000_000),
-      ada_output(vendor_addr(), 5_000_000),
-      ada_output(sponsor_addr(), 4_700_000),
-    ]
+  let bad_outputs = [
+    mission_output(test_policy_id, d, 44_000_000),
+    ada_output(vendor_addr(), 5_000_000),
+    ada_output(sponsor_addr(), 4_700_000),
+  ]
   let tx = Transaction { ..base, outputs: bad_outputs }
-  mission.spend(Some(d), Pay { recipient: vendor_addr(), amount: 5_000_000 }, utxo, tx)
+  mission.spend(
+    Some(d),
+    Pay { recipient: vendor_addr(), amount: 5_000_000 },
+    utxo,
+    tx,
+  )
 }
 
 test delegate_two_children_succeeds() {
   let utxo = mock_output_reference(0)
   let d = sample_datum(root_mission_id(utxo))
-  let tx = valid_delegate_tx(utxo, d, 50_000_000, 30_000_000, [10_000_000, 10_000_000])
+  let tx = valid_delegate_tx(
+    utxo,
+    d,
+    50_000_000,
+    30_000_000,
+    [10_000_000, 10_000_000],
+  )
   mission.spend(Some(d), Delegate { child_count: 2 }, utxo, tx) && mission.mint(
     MintChildren { parent: utxo, child_count: 2 },
     test_policy_id,
@@ -526,14 +574,24 @@ test delegate_fails_conservation_violation() fail {
   let utxo = mock_output_reference(0)
   let d = sample_datum(root_mission_id(utxo))
   // 30M + 10M + 11M = 51M != 50M
-  let tx = valid_delegate_tx(utxo, d, 50_000_000, 30_000_000, [10_000_000, 11_000_000])
+  let tx = valid_delegate_tx(
+    utxo,
+    d,
+    50_000_000,
+    30_000_000,
+    [10_000_000, 11_000_000],
+  )
   mission.spend(Some(d), Delegate { child_count: 2 }, utxo, tx)
 }
 
 // INV-02: Depth > max_depth
 test delegate_fails_depth_exceeds_max() fail {
   let utxo = mock_output_reference(0)
-  let d = MissionDatum { ..sample_datum(root_mission_id(utxo)), depth: 3, max_depth: 3 }
+  let d = MissionDatum {
+    ..sample_datum(root_mission_id(utxo)),
+    depth: 3,
+    max_depth: 3,
+  }
   let tx = valid_delegate_tx(utxo, d, 50_000_000, 30_000_000, [20_000_000])
   mission.spend(Some(d), Delegate { child_count: 1 }, utxo, tx)
 }
@@ -544,43 +602,41 @@ test delegate_fails_widening_policy() fail {
   let parent_datum = sample_datum(root_mission_id(utxo))
   let child_ids = derive_child_ids(utxo, 1)
   expect [cid] = child_ids
-  let bad_child =
-    MissionDatum {
-      ..parent_datum,
-      mission_id: cid,
-      parent_id: Some(parent_datum.mission_id),
-      agent_pkh: child_agent_pkh,
-      max_payment: parent_datum.max_payment + 1,
-      depth: 1,
-    }
-  let mission_in =
-    Input {
-      output_reference: utxo,
-      output: mission_output(test_policy_id, parent_datum, 50_000_000),
-    }
-  let sponsor_in =
-    Input {
-      output_reference: mock_output_reference(9),
-      output: ada_output(sponsor_addr(), 5_000_000),
-    }
+  let bad_child = MissionDatum {
+    ..parent_datum,
+    mission_id: cid,
+    parent_id: Some(parent_datum.mission_id),
+    agent_pkh: child_agent_pkh,
+    max_payment: parent_datum.max_payment + 1,
+    depth: 1,
+  }
+  let mission_in = Input {
+    output_reference: utxo,
+    output: mission_output(test_policy_id, parent_datum, 50_000_000),
+  }
+  let sponsor_in = Input {
+    output_reference: mock_output_reference(9),
+    output: ada_output(sponsor_addr(), 5_000_000),
+  }
   let spend_red: Redeemer = Delegate { child_count: 1 }
   let mint_red: Redeemer = MintChildren { parent: utxo, child_count: 1 }
-  let redeemers: Pairs<ScriptPurpose, Redeemer> =
-    [Pair(Spend(utxo), spend_red), Pair(Mint(test_policy_id), mint_red)]
-  let tx =
-    Transaction {
-      ..placeholder,
-      inputs: [mission_in, sponsor_in],
-      outputs: [
-        mission_output(test_policy_id, parent_datum, 30_000_000),
-        mission_output(test_policy_id, bad_child, 20_000_000),
-        ada_output(sponsor_addr(), 4_500_000),
-      ],
-      mint: from_asset(test_policy_id, cid, 1),
-      validity_range: interval.between(1_000_000_000_000, 1_500_000_000_000),
-      extra_signatories: [agent_pkh, sponsor_pkh],
-      redeemers: redeemers,
-    }
+  let redeemers: Pairs<ScriptPurpose, Redeemer> = [
+    Pair(Spend(utxo), spend_red),
+    Pair(Mint(test_policy_id), mint_red),
+  ]
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [mission_in, sponsor_in],
+    outputs: [
+      mission_output(test_policy_id, parent_datum, 30_000_000),
+      mission_output(test_policy_id, bad_child, 20_000_000),
+      ada_output(sponsor_addr(), 4_500_000),
+    ],
+    mint: from_asset(test_policy_id, cid, 1),
+    validity_range: interval.between(1_000_000_000_000, 1_500_000_000_000),
+    extra_signatories: [agent_pkh, sponsor_pkh],
+    redeemers,
+  }
   mission.spend(Some(parent_datum), Delegate { child_count: 1 }, utxo, tx)
 }
 
@@ -610,23 +666,72 @@ test close_fails_short_return() fail {
   let utxo = mock_output_reference(0)
   let d = sample_datum(root_mission_id(utxo))
   let base = valid_close_tx(utxo, d, 50_000_000)
-  let tx =
-    Transaction {
-      ..base,
-      outputs: [
-        ada_output(owner_addr(), 49_000_000),
-        ada_output(sponsor_addr(), 4_700_000),
-      ],
-    }
+  let tx = Transaction {
+    ..base,
+    outputs: [
+      ada_output(owner_addr(), 49_000_000),
+      ada_output(sponsor_addr(), 4_700_000),
+    ],
+  }
   mission.spend(Some(d), Close, utxo, tx)
 }
 
 test else_purpose_always_fails() fail {
-  let ctx =
-    ScriptContext {
-      transaction: placeholder,
-      redeemer: "",
-      info: Withdrawing(VerificationKey(owner_pkh)),
-    }
+  let ctx = ScriptContext {
+    transaction: placeholder,
+    redeemer: "",
+    info: Withdrawing(VerificationKey(owner_pkh)),
+  }
   mission.else(ctx)
+}
+
+// INV-07 (ADR-001 D1): the agent's own key cannot be a recipient of its mission
+test create_root_fails_when_agent_is_recipient() fail {
+  let seed = mock_output_reference(0)
+  let base = valid_create_root_tx(seed, 50_000_000)
+  let bad_datum = MissionDatum {
+    ..sample_datum(root_mission_id(seed)),
+    recipients: [vendor_addr(), from_verification_key(agent_pkh)],
+  }
+  let tx = Transaction {
+    ..base,
+    outputs: [
+      mission_output(test_policy_id, bad_datum, 50_000_000),
+      ada_output(owner_addr(), 2_000_000),
+      ada_output(sponsor_addr(), 4_500_000),
+    ],
+  }
+  mission.mint(CreateRoot { seed }, test_policy_id, tx)
+}
+
+// INV-07 (ADR-001 D1): a child mission cannot list its own agent as recipient,
+// even when the parent whitelist (inherited) contains that address.
+test delegate_fails_when_child_agent_is_recipient() fail {
+  let utxo = mock_output_reference(0)
+  let d = MissionDatum {
+    ..sample_datum(root_mission_id(utxo)),
+    recipients: [vendor_addr(), from_verification_key(child_agent_pkh)],
+  }
+  let tx = valid_delegate_tx(utxo, d, 50_000_000, 30_000_000, [20_000_000])
+  mission.spend(Some(d), Delegate { child_count: 1 }, utxo, tx) && mission.mint(
+    MintChildren { parent: utxo, child_count: 1 },
+    test_policy_id,
+    tx,
+  )
+}
+
+// Control for the test above: same parent whitelist, but the child's agent is
+// not in it, so delegation still succeeds.
+test delegate_succeeds_when_child_agent_not_recipient() {
+  let utxo = mock_output_reference(0)
+  let d = MissionDatum {
+    ..sample_datum(root_mission_id(utxo)),
+    recipients: [vendor_addr(), other_vendor_addr()],
+  }
+  let tx = valid_delegate_tx(utxo, d, 50_000_000, 30_000_000, [20_000_000])
+  mission.spend(Some(d), Delegate { child_count: 1 }, utxo, tx) && mission.mint(
+    MintChildren { parent: utxo, child_count: 1 },
+    test_policy_id,
+    tx,
+  )
 }

@@ -161,7 +161,9 @@ export class DemeterMeshProvider implements IFetcher, IEvaluator, ISubmitter {
       const utxo = await this.blockfrost.getUtxo({ txHash: hash, outputIndex: index });
       return utxo ? [chainUtxoToMeshUtxo(utxo)] : [];
     }
-    throw new Error('fetchUTxOs without index not implemented in DemeterMeshProvider');
+    // MeshJS 2.x (CachedFetcher) asks for every output of a tx by hash alone.
+    const outputs = await this.blockfrost.getTxOutputs(hash);
+    return outputs.map(chainUtxoToMeshUtxo);
   }
 
   async fetchGovernanceProposal(): Promise<never> {

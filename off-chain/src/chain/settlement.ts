@@ -87,8 +87,10 @@ export async function submitAndConfirm(
     );
   }
 
+  let lastStatus: string | undefined;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const status = await chain.transactionStatus(txHash);
+    lastStatus = status;
     if (status === 'CONFIRMED') {
       const confirmedTx = await chain.getConfirmedTx(txHash);
       return ok({
@@ -97,13 +99,9 @@ export async function submitAndConfirm(
         confirmedTx,
       });
     }
-    if (status === 'NOT_FOUND') {
-      return ok({
-        status: 'REJECTED',
-        txHash,
-        reason: 'Transaction not found on chain after submission',
-      });
-    }
+    // NOT_FOUND right after a successful submit is normal on a real chain
+    // (Blockfrost/Demeter return 404 while the tx sits in the mempool), so keep
+    // polling and only treat it as rejected once every attempt is exhausted.
     if (status === 'UNKNOWN') {
       return ok({
         status: 'UNKNOWN',
@@ -114,6 +112,14 @@ export async function submitAndConfirm(
     if (attempt + 1 < maxAttempts) {
       await sleep(pollIntervalMs);
     }
+  }
+
+  if (lastStatus === 'NOT_FOUND') {
+    return ok({
+      status: 'REJECTED',
+      txHash,
+      reason: `Transaction not found on chain after ${maxAttempts} poll attempt(s)`,
+    });
   }
 
   return ok({

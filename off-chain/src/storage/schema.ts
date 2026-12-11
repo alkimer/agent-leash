@@ -163,6 +163,37 @@ CREATE TABLE IF NOT EXISTS agents (
   address TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+-- 006_owners_credentials: custodial Treasury per organization (ADR-001), derived from a
+-- treasury root that is separate from the sponsor and agent roots. Account indexes are
+-- allocated atomically per (network, root_ref) and never recycled (archived orgs keep them).
+CREATE TABLE IF NOT EXISTS treasury_wallets (
+  org_id TEXT NOT NULL REFERENCES organizations(org_id),
+  network TEXT NOT NULL,
+  root_ref TEXT NOT NULL,
+  account_index INTEGER NOT NULL CHECK (account_index >= 1),
+  treasury_address TEXT NOT NULL,
+  treasury_pkh TEXT NOT NULL,
+  derivation_path TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (network, org_id),
+  UNIQUE(network, root_ref, account_index)
+);
+
+-- API credentials handed to owners (one active per org) and agents (one active per agent).
+-- Only the SHA-256 hash of the token is stored; the plaintext is shown once at issuance.
+CREATE TABLE IF NOT EXISTS api_credentials (
+  credential_id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organizations(org_id),
+  kind TEXT NOT NULL CHECK (kind IN ('owner', 'agent')),
+  agent_id TEXT,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_credentials_org ON api_credentials(org_id, kind);
 `;
 
 const INITIAL_MIGRATION_VERSION = '001_initial_schema';
@@ -170,6 +201,22 @@ const WALLETS_MIGRATION_VERSION = '002_org_wallets_topups_fees';
 const CONFIG_MIGRATION_VERSION = '003_runtime_config';
 const AGENTS_MIGRATION_VERSION = '004_agents';
 const OPERATION_METADATA_MIGRATION_VERSION = '005_operation_metadata';
+const OWNERS_CREDENTIALS_MIGRATION_VERSION = '006_owners_credentials';
+
+function addMissingColumns(
+  db: SqliteDatabase,
+  table: string,
+  columns: ReadonlyArray<{ name: string; ddl: string }>,
+): void {
+  const existing = new Set(
+    (db.pragma(`table_info(${table})`) as Array<{ name: string }>).map((col) => col.name),
+  );
+  for (const col of columns) {
+    if (!existing.has(col.name)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.ddl}`);
+    }
+  }
+}
 
 const OPERATION_METADATA_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
   { name: 'org_id', ddl: 'org_id TEXT' },
@@ -248,6 +295,16 @@ export function applySchema(db: SqliteDatabase): void {
   }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_operations_org_id ON operations(org_id)`);
 
+  // 006_owners_credentials: organization lifecycle (archive, never hard-delete) and agent ownership
+  addMissingColumns(db, 'organizations', [
+    { name: 'status', ddl: "status TEXT NOT NULL DEFAULT 'ACTIVE'" },
+    { name: 'archived_at', ddl: 'archived_at TEXT' },
+  ]);
+  addMissingColumns(db, 'agents', [
+    { name: 'org_id', ddl: 'org_id TEXT REFERENCES organizations(org_id)' },
+  ]);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_agents_org_id ON agents(org_id)`);
+
   const now = new Date().toISOString();
   const insertMigration = db.prepare(
     `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
@@ -257,6 +314,7 @@ export function applySchema(db: SqliteDatabase): void {
   insertMigration.run(CONFIG_MIGRATION_VERSION, now);
   insertMigration.run(AGENTS_MIGRATION_VERSION, now);
   insertMigration.run(OPERATION_METADATA_MIGRATION_VERSION, now);
+  insertMigration.run(OWNERS_CREDENTIALS_MIGRATION_VERSION, now);
 
   const insertConfig = db.prepare(
     `INSERT OR IGNORE INTO runtime_config (key, value, description, updated_at) VALUES (?, ?, ?, ?)`,

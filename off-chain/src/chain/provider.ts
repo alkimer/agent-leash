@@ -541,6 +541,29 @@ export class DemeterBlockfrostProvider implements ChainPort {
     return mapBlockfrostOutputToChainUtxo(ref, out);
   }
 
+  /**
+   * All outputs created by `txHash` (spent or not). Used to resolve inputs when
+   * a builder only knows the transaction hash. Returns `[]` if the tx is unknown.
+   */
+  async getTxOutputs(txHash: string): Promise<ChainUtxo[]> {
+    const res = await this.requestJson<{
+      outputs?: Array<{
+        address: string;
+        amount: Array<{ unit: string; quantity: string }>;
+        output_index: number;
+        inline_datum?: string | null;
+        reference_script_hash?: string | null;
+      }>;
+    }>(`/txs/${txHash}/utxos`, { allow404: true });
+
+    if (!res || !Array.isArray(res.outputs)) {
+      return [];
+    }
+    return res.outputs.map((out) =>
+      mapBlockfrostOutputToChainUtxo({ txHash, outputIndex: out.output_index }, out),
+    );
+  }
+
   async listScriptUtxos(): Promise<ChainUtxo[]> {
     return this.listAddressUtxos(this.scriptAddress);
   }
@@ -598,19 +621,15 @@ export class DemeterBlockfrostProvider implements ChainPort {
           ...this.authHeaders(),
           'Content-Type': 'application/cbor',
         },
-        body: Buffer.from(txCbor, 'hex'),
+        // Blockfrost's /utils/txs/evaluate takes the CBOR as a hex *string*.
+        body: txCbor,
       });
       if (!response.ok) {
         const text = await response.text();
         return { ok: false, error: `Evaluation failed (${response.status}): ${text}` };
       }
       const data = (await response.json()) as Record<string, unknown>;
-      return {
-        ok: true,
-        exUnits: Array.isArray(data.exUnits)
-          ? (data.exUnits as Array<{ purpose: string; index: number; mem: number; steps: number }>)
-          : [],
-      };
+      return parseOgmiosEvaluation(data);
     } catch (error) {
       return {
         ok: false,
@@ -800,6 +819,46 @@ function mapBlockfrostOutputToChainUtxo(
     inlineDatumCbor: out.inline_datum ?? undefined,
     scriptRef: out.reference_script_hash ?? undefined,
   };
+}
+
+type ExUnitsEntry = { purpose: string; index: number; mem: number; steps: number };
+
+/**
+ * Parse Blockfrost `/utils/txs/evaluate` output (an Ogmios JSON-WSP envelope).
+ * Supports Ogmios v5 (`result.EvaluationResult` keyed by "spend:0") and v6
+ * (`result` as an array of `{ validator: { purpose, index }, budget }`).
+ */
+export function parseOgmiosEvaluation(
+  data: Record<string, unknown>,
+): { ok: true; exUnits: ExUnitsEntry[] } | { ok: false; error: string } {
+  if (Array.isArray(data.exUnits)) {
+    return { ok: true, exUnits: data.exUnits as ExUnitsEntry[] };
+  }
+  const result = data.result as unknown;
+  if (Array.isArray(result)) {
+    return {
+      ok: true,
+      exUnits: result.map((r: { validator: { purpose: string; index: number }; budget: { memory: number; cpu: number } }) => ({
+        purpose: r.validator.purpose,
+        index: r.validator.index,
+        mem: r.budget.memory,
+        steps: r.budget.cpu,
+      })),
+    };
+  }
+  const resultObj = (result ?? {}) as Record<string, unknown>;
+  const evaluation = resultObj.EvaluationResult as Record<string, { memory: number; steps: number }> | undefined;
+  if (evaluation) {
+    return {
+      ok: true,
+      exUnits: Object.entries(evaluation).map(([key, budget]) => {
+        const [purpose, index] = key.split(':');
+        return { purpose, index: Number(index), mem: budget.memory, steps: budget.steps };
+      }),
+    };
+  }
+  const failure = resultObj.EvaluationFailure ?? data.fault ?? data.error ?? data;
+  return { ok: false, error: `Script evaluation failure: ${JSON.stringify(failure)}` };
 }
 
 /**

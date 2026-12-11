@@ -1291,3 +1291,146 @@ tr:last-child td {
   background: rgba(148, 163, 184, 0.15);
   color: #cbd5e1;
 }
+
+/* ---- Owners & Debug · Wallets (ADR-001 phase 1) ---- */
+.view-tabs {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 16px;
+}
+
+.owners-view,
+.debug-view {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.owners-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.owners-form .field {
+  min-width: 220px;
+}
+
+.owners-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.owners-blocked {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.sim-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+}
+
+.secret-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+
+.secret-box__head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: baseline;
+}
+
+.secret-box__warn {
+  color: var(--warning);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.secret-box .btn {
+  align-self: flex-start;
+}
+
+.debug-wallets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 16px;
+}
+
+.debug-kv {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  margin-top: 6px;
+}
+
+.debug-kv > span {
+  color: var(--text-muted);
+  min-width: 90px;
+}
+
+.debug-kv code,
+.handoff code {
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.code-block {
+  margin: 6px 0 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.handoff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 8px 0 12px;
+  padding-left: 20px;
+}
+
+.handoff-agent {
+  margin-top: 10px;
+}
+
+.handoff-never {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  font-size: 13px;
+}
+
+.handoff-never ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}

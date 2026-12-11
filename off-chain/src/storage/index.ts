@@ -15,7 +15,13 @@ export {
 } from './exposure.js';
 export {
   SqliteMissionStore,
+  type AgentRecord,
   type CreateTopUpInput,
+  type CredentialKind,
+  type CredentialRecord,
+  type DerivedTreasuryWallet,
+  type OrganizationStatus,
+  type TreasuryWalletRecord,
   type DerivedSponsorWallet,
   type FeeCostType,
   type FeeRecord,

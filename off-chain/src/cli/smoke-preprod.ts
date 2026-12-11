@@ -38,7 +38,7 @@ async function waitForUtxoAt(
   provider: DemeterBlockfrostProvider,
   address: string,
   txHash: string,
-  timeoutMs = 90_000,
+  timeoutMs = 180_000,
 ): Promise<ChainUtxo> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -86,10 +86,10 @@ async function main(): Promise<void> {
   console.log(`Agent    : ${agent.address}`);
   console.log(`Recipient: ${recipient.address}`);
 
-  if (ownerBalance < 12_000_000n || sponsorBalance < 10_000_000n) {
+  if (ownerBalance < 7_000_000n || sponsorBalance < 10_000_000n) {
     console.log('\n[ACTION REQUIRED] Fund these preprod addresses with tADA from the Cardano Faucet:');
-    if (ownerBalance < 12_000_000n) {
-      console.log(`  - Owner (>= 12 tADA):   ${owner.address}`);
+    if (ownerBalance < 7_000_000n) {
+      console.log(`  - Owner (>= 7 tADA):   ${owner.address}`);
     }
     if (sponsorBalance < 10_000_000n) {
       console.log(`  - Sponsor (>= 10 tADA): ${sponsor.address}`);
@@ -98,7 +98,7 @@ async function main(): Promise<void> {
   }
 
   const expiryMs = Date.now() + 3_600_000; // +1 hour
-  const rootAmount = '10000000'; // 10 tADA
+  const rootAmount = '5000000'; // 5 tADA (kept low to save faucet funds)
 
   console.log('\n1) Building CreateRoot...');
   const rootBuilt = await buildMeshCreateRootTx({
@@ -109,7 +109,7 @@ async function main(): Promise<void> {
       ownerAddress: owner.address,
       amount: rootAmount,
       policy: {
-        maxPayment: '5000000',
+        maxPayment: '2000000',
         recipients: [recipient.address],
         expiryMs,
         mayDelegate: true,
@@ -136,7 +136,7 @@ async function main(): Promise<void> {
   const rootSigned = await signMeshTxPartially(rootBuilt.data.txHex, [owner.wallet, sponsor.wallet]);
   const rootSubmit = await submitAndConfirm(chain, rootSigned, {
     evaluateFirst: false,
-    maxAttempts: 20,
+    maxAttempts: 60, // ~3 min: preprod blocks can take >60 s
     pollIntervalMs: 3000,
   });
   if (!rootSubmit.ok || rootSubmit.data.status !== 'CONFIRMED') {
@@ -174,13 +174,13 @@ async function main(): Promise<void> {
     observedAt: new Date().toISOString(),
   };
 
-  console.log('\n2) Building Pay (2 tADA)...');
+  console.log('\n2) Building Pay (1 tADA)...');
   const payBuilt = await buildMeshPayTx({
     meshProvider,
     request: {
       operationId: `smoke-pay-${Date.now()}`,
       recipient: recipient.address,
-      amount: '2000000',
+      amount: '1000000',
       details: {
         description: 'Smoke preprod pay',
         publishOnChain: true,
@@ -201,7 +201,7 @@ async function main(): Promise<void> {
   const paySigned = await signMeshTxPartially(payBuilt.data.txHex, [agent.wallet, sponsor.wallet]);
   const paySubmit = await submitAndConfirm(chain, paySigned, {
     evaluateFirst: false,
-    maxAttempts: 20,
+    maxAttempts: 60, // ~3 min: preprod blocks can take >60 s
     pollIntervalMs: 3000,
   });
   if (!paySubmit.ok || paySubmit.data.status !== 'CONFIRMED') {
@@ -235,7 +235,7 @@ async function main(): Promise<void> {
   const closeSigned = await signMeshTxPartially(closeBuilt.data.txHex, [owner.wallet, sponsor.wallet]);
   const closeSubmit = await submitAndConfirm(chain, closeSigned, {
     evaluateFirst: false,
-    maxAttempts: 20,
+    maxAttempts: 60, // ~3 min: preprod blocks can take >60 s
     pollIntervalMs: 3000,
   });
   if (!closeSubmit.ok || closeSubmit.data.status !== 'CONFIRMED') {

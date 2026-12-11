@@ -107,7 +107,7 @@ X402_ENABLED=false
 | **`just`** | Ejecutar las recetas del `Justfile` raíz (`just build`, `just test`, `just clean`) | `cargo install just` o `sudo apt install just` (o `brew install just`) |
 | **Yaci DevKit** | Levantar una DevNet local de Cardano real (`devnet/`) | Requiere Docker y seguir [devkit.yaci.xyz](https://devkit.yaci.xyz) (`npm i -g @bloxbean/yaci-devkit`) |
 | **Demeter (`demeter.run`)** | Conectar a Cardano `preprod` sin nodo propio (Blockfrost API / Ogmios / Kupo) | Crear proyecto en [console.demeter.run](https://console.demeter.run), activar `preprod` y colocar `INDEXER_URL` + `DEMETER_API_KEY` en `.env` |
-| **Wallet CIP-30** | Firmar transacciones `CreateRoot` / `Close` reales desde el navegador | Instalar extensión **Lace**, **Eternl** o **Vespr** en modo **Preprod** y fondear con tADA del faucet |
+| **Wallet CIP-30** | *Solo herramienta de desarrollo* (ver o mover tADA de las billeteras de prueba). Con el modelo custodio ([ADR-001](adr/ADR-001-modelo-custodio.md)) los clientes **no** usan billetera: la app firma `CreateRoot` / `Close` | Opcional: extensión **Lace**, **Eternl** o **Vespr** en modo **Preprod** |
 | **DBeaver** | Inspeccionar visualmente `data/agent-leash.sqlite` | Instalar DBeaver Community y conectar como **SQLite** apuntando al archivo `.sqlite` |
 
 ---

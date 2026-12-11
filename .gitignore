@@ -31,3 +31,6 @@ data/private/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local dev logs (dev.sh)
+logs/

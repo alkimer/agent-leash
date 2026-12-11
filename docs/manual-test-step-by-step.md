@@ -111,6 +111,7 @@ Abre **`http://127.0.0.1:5173`** en tu navegador y sigue estos 6 pasos:
   - El badge de red **`DEVNET`** (modo local).
   - El indicador en verde **`API Online`**.
   - El selector de firma en **`Local Demo Owner`** (no requiere wallet CIP-30 en modo local).
+    > **[ADR-001]** El selector "CIP-30 Browser Wallet" quedará eliminado: en el modelo custodio el cliente no conecta billetera y la app firma con la Treasury gestionada del cliente ([ADR-001](adr/ADR-001-modelo-custodio.md)).
 
 ### 2. Crear una Misión Raíz
 En el panel izquierdo **Create Root Mission**:

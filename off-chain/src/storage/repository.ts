@@ -198,11 +198,53 @@ function rowToOperation(row: OperationRow): StoredOperation {
   };
 }
 
+export type OrganizationStatus = 'ACTIVE' | 'ARCHIVED';
+
 export interface OrganizationRecord {
   orgId: string;
   name?: string;
+  status: OrganizationStatus;
+  archivedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TreasuryWalletRecord {
+  orgId: string;
+  network: Network;
+  rootRef: string;
+  accountIndex: number;
+  treasuryAddress: Address;
+  treasuryPkh: KeyHash;
+  derivationPath?: string;
+  createdAt: string;
+}
+
+export interface DerivedTreasuryWallet {
+  treasuryAddress: Address;
+  treasuryPkh: KeyHash;
+  derivationPath?: string;
+}
+
+export type CredentialKind = 'owner' | 'agent';
+
+/** Public view of an API credential: never contains the token or its hash. */
+export interface CredentialRecord {
+  credentialId: string;
+  orgId: string;
+  kind: CredentialKind;
+  agentId?: string;
+  tokenPrefix: string;
+  createdAt: string;
+  revokedAt?: string;
+}
+
+export interface AgentRecord {
+  agentId: string;
+  orgId?: string;
+  keyHash: string;
+  address: string;
+  createdAt: string;
 }
 
 export interface OwnerWalletRecord {
@@ -307,8 +349,75 @@ export interface RecordFeeInput {
 interface OrganizationRow {
   org_id: string;
   name: string | null;
+  status: string | null;
+  archived_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface TreasuryWalletRow {
+  org_id: string;
+  network: string;
+  root_ref: string;
+  account_index: number;
+  treasury_address: string;
+  treasury_pkh: string;
+  derivation_path: string | null;
+  created_at: string;
+}
+
+interface CredentialRow {
+  credential_id: string;
+  org_id: string;
+  kind: string;
+  agent_id: string | null;
+  token_hash: string;
+  token_prefix: string;
+  created_at: string;
+  revoked_at: string | null;
+}
+
+interface AgentRow {
+  agent_id: string;
+  org_id: string | null;
+  key_hash: string;
+  address: string;
+  created_at: string;
+}
+
+function rowToTreasuryWallet(row: TreasuryWalletRow): TreasuryWalletRecord {
+  return {
+    orgId: row.org_id,
+    network: row.network as Network,
+    rootRef: row.root_ref,
+    accountIndex: row.account_index,
+    treasuryAddress: row.treasury_address,
+    treasuryPkh: row.treasury_pkh,
+    ...(row.derivation_path !== null ? { derivationPath: row.derivation_path } : {}),
+    createdAt: row.created_at,
+  };
+}
+
+function rowToCredential(row: CredentialRow): CredentialRecord {
+  return {
+    credentialId: row.credential_id,
+    orgId: row.org_id,
+    kind: row.kind as CredentialKind,
+    ...(row.agent_id !== null ? { agentId: row.agent_id } : {}),
+    tokenPrefix: row.token_prefix,
+    createdAt: row.created_at,
+    ...(row.revoked_at !== null ? { revokedAt: row.revoked_at } : {}),
+  };
+}
+
+function rowToAgent(row: AgentRow): AgentRecord {
+  return {
+    agentId: row.agent_id,
+    ...(row.org_id !== null ? { orgId: row.org_id } : {}),
+    keyHash: row.key_hash,
+    address: row.address,
+    createdAt: row.created_at,
+  };
 }
 
 interface OwnerWalletRow {
@@ -369,6 +478,8 @@ function rowToOrganization(row: OrganizationRow): OrganizationRecord {
   return {
     orgId: row.org_id,
     ...(row.name !== null ? { name: row.name } : {}),
+    status: row.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE',
+    ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -904,8 +1015,11 @@ export class SqliteMissionStore implements MissionStorePort {
     return row?.prepared_tx_cbor ?? null;
   }
 
-  async getRiskExposureSummary(network: Network): Promise<DetailedRiskExposure> {
-    return computeRiskExposure(this.database, network);
+  async getRiskExposureSummary(
+    network: Network,
+    missionIds?: ReadonlySet<MissionId>,
+  ): Promise<DetailedRiskExposure> {
+    return computeRiskExposure(this.database, network, missionIds);
   }
 
   acquireLock(
@@ -1375,52 +1489,36 @@ export class SqliteMissionStore implements MissionStorePort {
     return { key, value, description: desc, updatedAt: now };
   }
 
-  getAgent(agentId: string): {
-    agentId: string;
-    keyHash: string;
-    address: string;
-    createdAt: string;
-  } | null {
+  getAgent(agentId: string): AgentRecord | null {
     const row = this.database
-      .prepare(`SELECT agent_id, key_hash, address, created_at FROM agents WHERE agent_id = ?`)
-      .get(agentId) as
-      | { agent_id: string; key_hash: string; address: string; created_at: string }
-      | undefined;
-    if (!row) return null;
-    return {
-      agentId: row.agent_id,
-      keyHash: row.key_hash,
-      address: row.address,
-      createdAt: row.created_at,
-    };
+      .prepare(`SELECT agent_id, org_id, key_hash, address, created_at FROM agents WHERE agent_id = ?`)
+      .get(agentId) as AgentRow | undefined;
+    return row ? rowToAgent(row) : null;
   }
 
-  listAgents(): Array<{
-    agentId: string;
-    keyHash: string;
-    address: string;
-    createdAt: string;
-  }> {
-    const rows = this.database
-      .prepare(`SELECT agent_id, key_hash, address, created_at FROM agents ORDER BY agent_id ASC`)
-      .all() as Array<{
-      agent_id: string;
-      key_hash: string;
-      address: string;
-      created_at: string;
-    }>;
-    return rows.map((r) => ({
-      agentId: r.agent_id,
-      keyHash: r.key_hash,
-      address: r.address,
-      createdAt: r.created_at,
-    }));
+  listAgents(orgId?: string): AgentRecord[] {
+    const rows = (
+      orgId
+        ? this.database
+            .prepare(
+              `SELECT agent_id, org_id, key_hash, address, created_at FROM agents
+               WHERE org_id = ? ORDER BY agent_id ASC`,
+            )
+            .all(orgId)
+        : this.database
+            .prepare(
+              `SELECT agent_id, org_id, key_hash, address, created_at FROM agents ORDER BY agent_id ASC`,
+            )
+            .all()
+    ) as AgentRow[];
+    return rows.map(rowToAgent);
   }
 
   ensureAgent(
     agentId: string,
     deriveFn: () => { keyHash: string; address: string },
-  ): { agentId: string; keyHash: string; address: string; createdAt: string } {
+    orgId?: string,
+  ): AgentRecord {
     const existing = this.getAgent(agentId);
     if (existing) return existing;
 
@@ -1428,11 +1526,220 @@ export class SqliteMissionStore implements MissionStorePort {
     const now = new Date().toISOString();
     this.database
       .prepare(
-        `INSERT OR IGNORE INTO agents (agent_id, key_hash, address, created_at)
-         VALUES (?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO agents (agent_id, org_id, key_hash, address, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
       )
-      .run(agentId, derived.keyHash, derived.address, now);
+      .run(agentId, orgId ?? null, derived.keyHash, derived.address, now);
 
     return this.getAgent(agentId)!;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Organizations (owners): lifecycle, custodial treasury, credentials (ADR-001)
+  // ---------------------------------------------------------------------------
+
+  getOrganization(orgId: string): OrganizationRecord | null {
+    const row = this.database
+      .prepare(`SELECT * FROM organizations WHERE org_id = ?`)
+      .get(orgId) as OrganizationRow | undefined;
+    return row ? rowToOrganization(row) : null;
+  }
+
+  listOrganizations(options: { includeArchived?: boolean } = {}): OrganizationRecord[] {
+    const rows = this.database
+      .prepare(
+        options.includeArchived
+          ? `SELECT * FROM organizations ORDER BY created_at ASC, org_id ASC`
+          : `SELECT * FROM organizations WHERE status = 'ACTIVE' ORDER BY created_at ASC, org_id ASC`,
+      )
+      .all() as OrganizationRow[];
+    return rows.map(rowToOrganization);
+  }
+
+  /** Create a new organization. Returns null when the orgId already exists (active or archived). */
+  createOrganization(orgId: string, name?: string): OrganizationRecord | null {
+    const now = new Date().toISOString();
+    const info = this.database
+      .prepare(
+        `INSERT OR IGNORE INTO organizations (org_id, name, status, created_at, updated_at)
+         VALUES (?, ?, 'ACTIVE', ?, ?)`,
+      )
+      .run(orgId, name ?? null, now, now);
+    return info.changes === 1 ? this.getOrganization(orgId) : null;
+  }
+
+  /**
+   * Archive (soft-delete) an organization and revoke all of its credentials in one transaction.
+   * Wallet rows and account indexes are kept so funds remain recoverable and indexes are never reused.
+   */
+  archiveOrganization(orgId: string): OrganizationRecord | null {
+    const txn = this.database.transaction((): OrganizationRecord | null => {
+      const now = new Date().toISOString();
+      const info = this.database
+        .prepare(
+          `UPDATE organizations SET status = 'ARCHIVED', archived_at = ?, updated_at = ?
+           WHERE org_id = ? AND status = 'ACTIVE'`,
+        )
+        .run(now, now, orgId);
+      if (info.changes === 1) {
+        this.database
+          .prepare(
+            `UPDATE api_credentials SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL`,
+          )
+          .run(now, orgId);
+      }
+      return this.getOrganization(orgId);
+    });
+    return txn.immediate();
+  }
+
+  getTreasuryWallet(orgId: string, network: Network): TreasuryWalletRecord | null {
+    const row = this.database
+      .prepare(`SELECT * FROM treasury_wallets WHERE network = ? AND org_id = ?`)
+      .get(network, orgId) as TreasuryWalletRow | undefined;
+    return row ? rowToTreasuryWallet(row) : null;
+  }
+
+  /**
+   * Idempotently derive the organization's custodial Treasury (once per org and network) and
+   * link it as the owner wallet used by CreateRoot/Close (`owner_wallets`).
+   */
+  ensureTreasuryWallet(params: {
+    orgId: string;
+    network: Network;
+    rootRef: string;
+    deriveFn: (accountIndex: number) => DerivedTreasuryWallet;
+  }): TreasuryWalletRecord {
+    const txn = this.database.transaction((): TreasuryWalletRecord => {
+      const existing = this.getTreasuryWallet(params.orgId, params.network);
+      if (existing) return existing;
+
+      this.ensureOrganizationSync(params.orgId);
+      const nextRow = this.database
+        .prepare(
+          `SELECT COALESCE(MAX(account_index), 0) + 1 AS next_index
+           FROM treasury_wallets WHERE network = ? AND root_ref = ?`,
+        )
+        .get(params.network, params.rootRef) as { next_index: number };
+      const accountIndex = Math.max(1, nextRow.next_index);
+      const derived = params.deriveFn(accountIndex);
+      const now = new Date().toISOString();
+
+      this.database
+        .prepare(
+          `INSERT INTO treasury_wallets (
+            org_id, network, root_ref, account_index, treasury_address, treasury_pkh,
+            derivation_path, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          params.orgId,
+          params.network,
+          params.rootRef,
+          accountIndex,
+          derived.treasuryAddress,
+          derived.treasuryPkh,
+          derived.derivationPath ?? null,
+          now,
+        );
+      this.database
+        .prepare(
+          `INSERT INTO owner_wallets (org_id, network, owner_pkh, return_address, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(network, org_id) DO UPDATE SET
+             owner_pkh = excluded.owner_pkh,
+             return_address = excluded.return_address,
+             updated_at = excluded.updated_at`,
+        )
+        .run(params.orgId, params.network, derived.treasuryPkh, derived.treasuryAddress, now, now);
+
+      return this.getTreasuryWallet(params.orgId, params.network)!;
+    });
+    return txn.immediate();
+  }
+
+  listOwnerWallets(network: Network): OwnerWalletRecord[] {
+    const rows = this.database
+      .prepare(`SELECT * FROM owner_wallets WHERE network = ?`)
+      .all(network) as OwnerWalletRow[];
+    return rows.map(rowToOwnerWallet);
+  }
+
+  /** Strictly resolve which organization a mission belongs to from its owner/sponsor addresses. */
+  findOrgIdForMission(
+    network: Network,
+    ownerReturnAddress: Address,
+    sponsorAddress: Address,
+  ): string | null {
+    const owner = this.database
+      .prepare(
+        `SELECT org_id FROM owner_wallets WHERE network = ? AND return_address = ? LIMIT 1`,
+      )
+      .get(network, ownerReturnAddress) as { org_id: string } | undefined;
+    if (owner) return owner.org_id;
+    const sponsor = this.database
+      .prepare(
+        `SELECT org_id FROM sponsor_wallets WHERE network = ? AND sponsor_address = ? LIMIT 1`,
+      )
+      .get(network, sponsorAddress) as { org_id: string } | undefined;
+    return sponsor?.org_id ?? null;
+  }
+
+  /**
+   * Store a new credential (hash only) and revoke the previous active one for the same
+   * (org, kind, agent): there is at most one active owner key per org and one token per agent.
+   */
+  issueCredential(params: {
+    credentialId: string;
+    orgId: string;
+    kind: CredentialKind;
+    agentId?: string;
+    tokenHash: string;
+    tokenPrefix: string;
+  }): CredentialRecord {
+    const txn = this.database.transaction((): CredentialRecord => {
+      const now = new Date().toISOString();
+      this.database
+        .prepare(
+          `UPDATE api_credentials SET revoked_at = ?
+           WHERE org_id = ? AND kind = ? AND COALESCE(agent_id, '') = ? AND revoked_at IS NULL`,
+        )
+        .run(now, params.orgId, params.kind, params.agentId ?? '');
+      this.database
+        .prepare(
+          `INSERT INTO api_credentials (
+            credential_id, org_id, kind, agent_id, token_hash, token_prefix, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          params.credentialId,
+          params.orgId,
+          params.kind,
+          params.agentId ?? null,
+          params.tokenHash,
+          params.tokenPrefix,
+          now,
+        );
+      const row = this.database
+        .prepare(`SELECT * FROM api_credentials WHERE credential_id = ?`)
+        .get(params.credentialId) as CredentialRow;
+      return rowToCredential(row);
+    });
+    return txn.immediate();
+  }
+
+  /** Look up an active (non-revoked) credential by token hash. */
+  findActiveCredentialByHash(tokenHash: string): CredentialRecord | null {
+    const row = this.database
+      .prepare(`SELECT * FROM api_credentials WHERE token_hash = ? AND revoked_at IS NULL`)
+      .get(tokenHash) as CredentialRow | undefined;
+    return row ? rowToCredential(row) : null;
+  }
+
+  listCredentials(orgId: string): CredentialRecord[] {
+    const rows = this.database
+      .prepare(`SELECT * FROM api_credentials WHERE org_id = ? ORDER BY created_at DESC`)
+      .all(orgId) as CredentialRow[];
+    return rows.map(rowToCredential);
   }
 }

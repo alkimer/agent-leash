@@ -69,7 +69,9 @@ import {
   type Result,
   type WalletBalanceView,
 } from '../shared/index.js';
-import type { SqliteMissionStore } from '../storage/index.js';
+import type { MissionTreeNode, SqliteMissionStore } from '../storage/index.js';
+import { createAccessMiddleware, getPrincipal, type Principal } from './access.js';
+import { deriveSimulatedAgentKey, registerOrgRoutes } from './orgs.js';
 
 export interface ApiDependencies {
   network: Network;
@@ -88,6 +90,29 @@ export interface ApiDependencies {
   distributorAddress?: Address;
   defaultOrgId?: string;
   testTopupsEnabled?: boolean;
+  /** Derivation manager for custodial Treasuries (separate root from sponsors). */
+  treasuryManager?: HdSponsorManager;
+  /** Public base URL of this API (e.g. http://127.0.0.1:3001/api) shown in owner/agent handoff. */
+  publicApiUrl?: string;
+  /** Absolute path of the built MCP stdio entrypoint shown in agent MCP configs. */
+  mcpEntryPath?: string;
+}
+
+/** Keep only visible missions; visible descendants of hidden nodes are lifted to the top level. */
+function pruneMissionTree(
+  nodes: MissionTreeNode[],
+  visible: ReadonlySet<string>,
+): MissionTreeNode[] {
+  const out: MissionTreeNode[] = [];
+  for (const node of nodes) {
+    const children = pruneMissionTree(node.children, visible);
+    if (visible.has(node.mission.id)) {
+      out.push({ ...node, children });
+    } else {
+      out.push(...children);
+    }
+  }
+  return out;
 }
 
 function hashRequestPayload(payload: unknown): string {
@@ -114,7 +139,13 @@ function errorStatusCode(code: string): number {
     case ErrorCodes.FORBIDDEN:
       return 403;
     case ErrorCodes.MISSION_NOT_FOUND:
+    case ErrorCodes.ORG_NOT_FOUND:
       return 404;
+    case ErrorCodes.ORG_CONFLICT:
+    case ErrorCodes.ORG_ARCHIVE_BLOCKED:
+      return 409;
+    case ErrorCodes.ORG_ARCHIVED:
+      return 403;
     case ErrorCodes.IDEMPOTENCY_CONFLICT:
     case ErrorCodes.UTXO_LOCKED:
     case ErrorCodes.SPONSOR_LOCKED:
@@ -209,22 +240,14 @@ export function createApp(deps: ApiDependencies): Express {
       .update(JSON.stringify(loadedBlueprint.raw ?? { scriptHash }))
       .digest('hex');
 
-  if (deps.authToken && deps.authToken.trim().length > 0) {
-    const expected = deps.authToken.trim();
-    app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-      if (req.method === 'GET' && (req.path === '/health' || req.path === '/manifest')) {
-        next();
-        return;
-      }
-      const header = req.header('authorization') ?? '';
-      const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-      if (token !== expected) {
-        sendResult(res, errCode(ErrorCodes.UNAUTHORIZED, 'Invalid or missing bearer token'));
-        return;
-      }
-      next();
-    });
-  }
+  // Bearer auth + per-organization scoping (admin / owner / agent). See ./access.ts.
+  app.use(
+    createAccessMiddleware({
+      store: deps.store,
+      network: deps.network,
+      ...(deps.authToken ? { adminToken: deps.authToken } : {}),
+    }),
+  );
 
   const resolveSponsor = () => {
     return deps.sponsorId
@@ -275,6 +298,50 @@ export function createApp(deps: ApiDependencies): Express {
     };
     deps.registry.registerActor(actor);
     return actor;
+  };
+
+  const ensureOrgSponsorWallet = async (orgId: string) => {
+    const wallet = await deps.store.ensureSponsorWallet({
+      orgId,
+      network: deps.network,
+      rootRef: DEFAULT_SPONSOR_ROOT_REF,
+      deriveFn: (accountIndex) => {
+        const acc = sponsorManager.derivePublicAccount(
+          deps.network,
+          DEFAULT_SPONSOR_ROOT_REF,
+          accountIndex,
+        );
+        return {
+          sponsorAddress: acc.address,
+          sponsorPkh: acc.keyHash,
+          derivationPath: acc.derivationPath,
+        };
+      },
+    });
+    registerDerivedSponsor(orgId, wallet);
+    return wallet;
+  };
+
+  /**
+   * Missions visible to the caller: undefined = everything (admin); otherwise the ids of the
+   * owner's organization missions, or of the missions assigned to the agent.
+   */
+  const visibleMissionIds = async (principal: Principal): Promise<Set<string> | undefined> => {
+    if (principal.kind !== 'owner' && principal.kind !== 'agent') return undefined;
+    const all = await deps.store.listMissions();
+    if (principal.kind === 'owner') {
+      return new Set(
+        all
+          .filter(
+            (m) =>
+              deps.store.findOrgIdForMission(deps.network, m.ownerReturnAddress, m.sponsorAddress) ===
+              principal.orgId,
+          )
+          .map((m) => m.id),
+      );
+    }
+    const agent = deps.store.getAgent(principal.agentId);
+    return new Set(all.filter((m) => agent && m.agentPkh === agent.keyHash).map((m) => m.id));
   };
 
   const resolveOrgIdForAddress = (
@@ -418,6 +485,26 @@ export function createApp(deps: ApiDependencies): Express {
     };
   };
 
+  registerOrgRoutes(app, {
+    network: deps.network,
+    mode: deps.mode,
+    store: deps.store,
+    registry: deps.registry,
+    treasuryManager:
+      deps.treasuryManager ??
+      new HdSponsorManager({
+        rootMaterial: 'agent-leash-hd-treasury-devnet-v1',
+        defaultNetwork: deps.network,
+        defaultRootRef: 'default-treasury-root',
+      }),
+    ensureOrgSponsor: ensureOrgSponsorWallet,
+    computeBalance: (address) =>
+      computeWalletBalanceView(address, new Set(deps.store.listLockedUtxoKeys())),
+    deriveAgentKey: deriveSimulatedAgentKey,
+    ...(deps.publicApiUrl ? { publicApiUrl: deps.publicApiUrl } : {}),
+    ...(deps.mcpEntryPath ? { mcpEntryPath: deps.mcpEntryPath } : {}),
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     sendResult(
       res,
@@ -543,6 +630,19 @@ export function createApp(deps: ApiDependencies): Express {
     sendResult(res, ok(updated));
   });
 
+  // Rehydrate owner (Treasury) actors of every organization so CreateRoot/Close can resolve them
+  for (const ownerWallet of deps.store.listOwnerWallets(deps.network)) {
+    if (!deps.registry.getActorByKeyHash(ownerWallet.ownerPkh)) {
+      deps.registry.registerActor({
+        actorId: `owner:${ownerWallet.orgId}`,
+        role: 'owner',
+        keyHash: ownerWallet.ownerPkh,
+        address: ownerWallet.returnAddress,
+        keyTag: `custodial-treasury-${ownerWallet.orgId}`,
+      });
+    }
+  }
+
   // Rehydrate any previously provisioned agents from SQLite into the in-memory registry
   for (const savedAgent of deps.store.listAgents()) {
     if (!deps.registry.getActor(savedAgent.agentId)) {
@@ -564,16 +664,7 @@ export function createApp(deps: ApiDependencies): Express {
     if (deps.mode === 'preprod') {
       return undefined;
     }
-    const provisioned = deps.store.ensureAgent(agentId, () => {
-      const keyHash = createHash('sha256')
-        .update(`agent-leash:agent:${agentId}`)
-        .digest('hex')
-        .slice(0, 56);
-      return {
-        keyHash,
-        address: encodeEnterpriseTestnetAddress(keyHash),
-      };
-    });
+    const provisioned = deps.store.ensureAgent(agentId, () => deriveSimulatedAgentKey(agentId));
     deps.registry.registerActor({
       actorId: provisioned.agentId,
       role: 'agent',
@@ -585,9 +676,14 @@ export function createApp(deps: ApiDependencies): Express {
   };
 
   app.get('/api/agents', (_req: Request, res: Response) => {
+    const principal = getPrincipal(res);
+    const orgAgentIds =
+      principal.kind === 'owner'
+        ? new Set(deps.store.listAgents(principal.orgId).map((a) => a.agentId))
+        : undefined;
     const fromRegistry = deps.registry
       .listActors()
-      .filter((a) => a.role === 'agent')
+      .filter((a) => a.role === 'agent' && (!orgAgentIds || orgAgentIds.has(a.actorId)))
       .map((a) => ({
         agentId: a.actorId,
         keyHash: a.keyHash,
@@ -663,10 +759,13 @@ export function createApp(deps: ApiDependencies): Express {
       const rootId = queryString(req.query.rootId);
       const statusRaw = queryString(req.query.status);
       const status = statusRaw as MissionStatus | undefined;
-      const [missions, tree] = await Promise.all([
+      const [allMissions, fullTree, visible] = await Promise.all([
         deps.store.listMissions({ rootId, status }),
         deps.store.getMissionTree(rootId),
+        visibleMissionIds(getPrincipal(res)),
       ]);
+      const missions = visible ? allMissions.filter((m) => visible.has(m.id)) : allMissions;
+      const tree = visible ? pruneMissionTree(fullTree, visible) : fullTree;
       sendResult(res, ok({ missions, tree }));
     } catch (error) {
       next(error);
@@ -1789,7 +1888,8 @@ export function createApp(deps: ApiDependencies): Express {
   app.get('/api/exposure', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const agentIdFilter = queryString(req.query.agentId);
-      const summary = await deps.store.getRiskExposureSummary(deps.network);
+      const visible = await visibleMissionIds(getPrincipal(res));
+      const summary = await deps.store.getRiskExposureSummary(deps.network, visible);
       const byAgent = summary.byAgent
         .filter((a) => !agentIdFilter || a.agentId === agentIdFilter)
         .map((a) => ({
@@ -1819,9 +1919,15 @@ export function createApp(deps: ApiDependencies): Express {
       const filter: { orgId?: string; missionId?: string } = {};
       if (orgId) filter.orgId = orgId;
       if (missionId) filter.missionId = missionId;
+      const principal = getPrincipal(res);
       const ops = await deps.store.listOperations(
         Object.keys(filter).length > 0 ? filter : undefined,
       );
+      if (principal.kind === 'agent') {
+        const visible = (await visibleMissionIds(principal)) ?? new Set<string>();
+        sendResult(res, ok(ops.filter((op) => op.missionId && visible.has(op.missionId))));
+        return;
+      }
       sendResult(res, ok(ops));
     } catch (error) {
       next(error);
@@ -1834,7 +1940,16 @@ export function createApp(deps: ApiDependencies): Express {
       try {
         const operationId = paramString(req.params.operationId);
         const op = await deps.store.getOperation(operationId);
-        if (!op) {
+        const principal = getPrincipal(res);
+        let hidden = false;
+        if (op && (principal.kind === 'owner' || principal.kind === 'agent')) {
+          hidden = op.orgId !== principal.orgId;
+          if (!hidden && principal.kind === 'agent') {
+            const visible = (await visibleMissionIds(principal)) ?? new Set<string>();
+            hidden = !op.missionId || !visible.has(op.missionId);
+          }
+        }
+        if (!op || hidden) {
           sendResult(
             res,
             errCode(ErrorCodes.VALIDATION_ERROR, `Operation '${operationId}' not found`),

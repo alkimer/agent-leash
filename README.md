@@ -64,3 +64,29 @@ The active network is controlled by a single variable — `CARDANO_NETWORK` in [
 CARDANO_NETWORK=preview
 ```
 To target a different network, edit that one line to `preview`, `preprod`, or `mainnet` and re-run your component's `just` task. Public networks also require a [Demeter](https://demeter.run) API key for that network (`DEMETER_API_KEY`) — set it alongside `CARDANO_NETWORK` in `.env`.
+
+## Preprod evidence
+
+Real end-to-end run of the `mission` validator on Cardano **preprod** (via Demeter), executed with `npx tsx src/cli/smoke-preprod.ts` from `off-chain/`. Step-by-step guide (Spanish): [`docs/guia-preprod-paso-a-paso.md`](docs/guia-preprod-paso-a-paso.md). Protocol spec: [`spec/mission.md`](spec/mission.md).
+
+**Script** (includes INV-07 / ADR-001 D1 — an agent can never be its own payee), also in [`config/preprod.json`](config/preprod.json):
+
+| Field | Value |
+|---|---|
+| Script hash / policy id | `0dcd746e9d74226b90183715d6db6c9b5fb5e68ef5841e80bb15d6e1` |
+| Script address | `addr_test1wqxu6arwn46zy6usrqm3t4kmdjd4ld0x3m6cg85qhv2adcge4xw3t` |
+
+**Run of 11/12/2026** — 5 tADA budget, 2 tADA per-payment cap, 1 tADA payment; fees paid by the sponsor (~0.59 tADA per transaction):
+
+| Step | Transaction |
+|---|---|
+| CreateRoot (lock budget + mint mission token) | [`e0cdb2a5…b1fdf`](https://preprod.cardanoscan.io/transaction/e0cdb2a5048ee0bf8dd73298ade18c28a85e5754d742ff5becc7aa9b993b1fdf) |
+| Pay (agent pays an allowlisted recipient) | [`37d9fd78…eda8f`](https://preprod.cardanoscan.io/transaction/37d9fd787cf8c487aca8ec8efe315d82f8c65a308e02fd27ffd9927eb74eda8f) |
+| Close (owner recovers the rest, token burned) | [`e70433b1…05345`](https://preprod.cardanoscan.io/transaction/e70433b158f110514991778c4532cf7e911ef087369848e089b332f4b3605345) |
+
+**Recovery tool** (ADR-001 D7): `npx tsx src/cli/close-mission.ts --list | <txHash#index> [--yes] | --all [--yes]` closes missions directly on chain without the API or database. First used to recover an orphaned 5 tADA mission: [`2bfc5c8e…2189e`](https://preprod.cardanoscan.io/transaction/2bfc5c8e96f4406f58d123a5f224823a26a761233035aa2c7fa0641099c2189e).
+
+<details><summary>Earlier run on the previous script (before INV-07)</summary>
+
+Script `fd9e98f6379fa3fecc2cd5b0101329f06c375ab5a2c552263812034a`: CreateRoot [`97ef0816…`](https://preprod.cardanoscan.io/transaction/97ef0816ccd916258b09f69575945816bdc71d2f33132c1196b262ebb26aa968), Pay [`5afc7909…`](https://preprod.cardanoscan.io/transaction/5afc79098be69240c012fe5675d49136c117eff0c23b030639d4ff48bea2beb3), Close [`598a40b4…`](https://preprod.cardanoscan.io/transaction/598a40b4c41c2c5f3fab4e3b1ae246835535417c6c68a923f6e0fe292efc2321).
+</details>

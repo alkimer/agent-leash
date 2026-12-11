@@ -53,6 +53,7 @@ interface RootAccumulator {
 export function computeRiskExposure(
   db: SqliteDatabase,
   network: Network = 'devnet',
+  missionIds?: ReadonlySet<MissionId>,
 ): DetailedRiskExposure {
   const rows = db
     .prepare(
@@ -71,6 +72,10 @@ export function computeRiskExposure(
   let activeMissionCount = 0;
 
   for (const row of rows) {
+    // Optional scope (e.g. one organization's or one agent's missions).
+    if (missionIds && !missionIds.has(row.id)) {
+      continue;
+    }
     // Deduplicate by UTxO OutRef when present so the same on-chain UTxO is never counted twice.
     if (row.utxo_tx_hash !== null && row.utxo_output_index !== null) {
       const utxoKey = `${row.utxo_tx_hash}:${row.utxo_output_index}`;
