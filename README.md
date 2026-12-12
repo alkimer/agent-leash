@@ -259,15 +259,16 @@ These do **not** correspond to the script in the table above.
 
 ## Frontend and authorized access (RT-10)
 
-The dashboard is a React + Vite application in `off-chain/frontend/`. It shows the client's
-wallets, missions, delegation tree, operations and fees, and drives CreateRoot / Pay /
-Delegate / Close against the API.
+The dashboard is a React + Vite application in `off-chain/frontend/`.
+
+- **Demo Client Portal (default entry):** Opens on a client selector screen (`Select Client`). Choosing an organization prompts for the demo UI password (`1234`, for demo convenience only) and opens the minimalist **Client Portal** (`Simple View` by default, with an **Advanced Mode** toggle for Cardano addresses, UTxOs, and Cardanoscan explorer links). Clients can view Treasury & Sponsor balances, inspect hierarchical Root Mission / Sub-Mission cards, copy or issue `TOKEN_MISSION` credentials for AI agents, create Root Missions (including `Max Depth`), top up funds, inspect movements by mission/destination, and close missions. Direct `Pay` and `Delegate` buttons are hidden in Client Portal because autonomous AI agents execute payments and delegations using `TOKEN_MISSION`.
+- **Debug / Operator Mode:** Clicking the bug icon in the top bar toggles full operator mode, revealing the `Operación`, `Clients`, `Vendors`, and `Debug · Wallets` tabs (as well as `?view=ops` / `#ops` direct URLs).
 
 Run it locally with `just frontend` (above); it connects to whichever network `.env`
 selects, and the launcher refuses to announce it as ready unless the API reports the
 expected network.
 
-**Evaluator access.** The local dashboard can use an explicit operator credential.
+**Evaluator access.** The local dashboard can use an explicit operator credential when the API requires Bearer auth.
 For a hosted demo the team must separately verify the deployment's access controls before
 sharing a URL or issuing credentials. See [deployment guide](docs/deploy-vps.md).
 Do not assume that building this repository changes an existing reverse proxy.
