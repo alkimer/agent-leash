@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../../App';
+import { setSessionToken } from '../../api';
 import {
   VENDOR_A,
   VENDOR_B,
@@ -76,6 +77,27 @@ async function boot(server: ReturnType<typeof createMockServer>) {
 }
 
 describe('T16 · AL-29 payment identity', () => {
+  it('R03 · prompts after 401 and loads an authorized organization without persisting the credential', async () => {
+    const server = createMockServer({orgs:[org('org-a')], missionsByOrg:{'org-a':[MISSION_A]}});
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new Headers(init?.headers).get('Authorization') === 'Bearer test-only' || String(input) === '/api/health') {
+        return server.fetch(input, init);
+      }
+      return new Response(JSON.stringify({ok:false,error:{code:'UNAUTHORIZED',message:'Sign in',retryable:false}}),{status:401});
+    });
+    try {
+      render(<App />);
+      const user = userEvent.setup();
+      await user.type(await screen.findByLabelText('Credencial de operador'), 'test-only');
+      await user.click(screen.getByRole('button',{name:'Ingresar'}));
+      await waitForTreeCard('Mission A');
+      expect(JSON.stringify(sessionStorage)).not.toContain('test-only');
+      expect(JSON.stringify(localStorage)).not.toContain('test-only');
+    } finally {
+      setSessionToken('');
+    }
+  });
+
   it('sends nothing when the refresh invalidates the mission being paid', async () => {
     const server = createMockServer({
       orgs: [org('org-a')],

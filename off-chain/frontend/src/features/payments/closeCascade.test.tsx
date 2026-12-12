@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../../App';
 import { createMockServer, mission, operation, org } from '../../test/apiMock';
@@ -29,6 +29,43 @@ function findTreeCard(name: string): HTMLElement | null {
 }
 
 describe('AL-10 · Dashboard async close cascade recovery', () => {
+  it('R09 · waits for a three-second progress read without overlapping full refreshes', async () => {
+    const server = createMockServer({ orgs: [org('org-a')], missionsByOrg: { 'org-a': [ROOT] } });
+    server.state.cascades = [{
+      cascadeId: 'slow', targetMissionId: ROOT.id, phase: 'WAITING',
+      completedNodes: 0, pendingNodes: 1, totalNodes: 1, nodes: [],
+    }];
+    let slowReads = 0;
+    let slow = false;
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (slow && String(input).includes('/api/close-cascades')) {
+        slowReads++;
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        server.state.cascades = [];
+      }
+      return server.fetch(input, init);
+    });
+    try {
+      render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.queryByTestId('mission-closing-overlay-' + ROOT.id)).not.toBeNull();
+      const loads = () => server.calls.filter(c => c.url.startsWith('/api/missions')).length;
+      const initial = loads();
+      slow = true;
+      await act(async () => { await vi.advanceTimersByTimeAsync(5100); });
+      expect(slowReads).toBe(1);
+      expect(loads()).toBe(initial);
+      slow = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+      expect(screen.queryByTestId('mission-closing-overlay-' + ROOT.id)).toBeNull();
+      expect(loads()).toBe(initial + 1);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   it('sends async:true, keeps UNKNOWN and closing missions visible in active filter, disables incompatible actions, and recovers after tab reload', async () => {
     window.sessionStorage.clear();
     const closeBodies: Array<{ missionId: string; body: Record<string, unknown> }> = [];
