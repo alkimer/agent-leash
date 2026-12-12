@@ -12,8 +12,8 @@ Registro del coordinador. Cumple §7.4 del documento rector: estado, evidencia y
 | Medición | Base (`f0f46c9`) | Corte 12/12 13:10 | Comando |
 |---|---|---|---|
 | **`just test` completo** | no llegaba a exit 0 | **exit 0** (blueprint · aiken · off-chain · devnet) | `just test` |
-| Suite off-chain (`memory`) | 78 aprobadas · **4 fallidas** · 1 omitida (83) | **200 aprobadas · 0 fallidas** · 3 omitidas (203) | `CHAIN_MODE=memory INDEXER_URL= npx vitest run` |
-| Suite off-chain (fase devnet) | las de devnet se omitían | **170 aprobadas · 0 fallidas · 0 omitidas** | fase `test-integration` de `just test` |
+| Suite off-chain (`memory`) | 78 aprobadas · **4 fallidas** · 1 omitida (83) | **212 aprobadas · 0 fallidas** · 3 omitidas (215) | `CHAIN_MODE=memory INDEXER_URL= npx vitest run` |
+| Suite off-chain (fase devnet) | las de devnet se omitían | **202 aprobadas · 0 fallidas · 0 omitidas** | fase `test-integration` de `just test` |
 | Suite del dashboard | no existía | **31 aprobadas** (T16 · T17 · cascada de cierre) | `cd off-chain/frontend && npm test` |
 | Aiken | 27 checks | **83 checks**, 0 errores, 0 advertencias | `aiken check` |
 | `npm run typecheck` | 10 errores transitorios durante la remediación | **0 errores** | `npm run typecheck` |
@@ -54,7 +54,7 @@ queda sin correr en la compuerta completa. El dashboard aporta 27 pruebas más e
 | RT-03 · primer commit por `cardano-init` | **Verificado** | `aa94b982` · mensaje `chore: scaffold project with cardano-init` y árbol del generador |
 | RT-04 · ContractsLibrary | **Verificado** | `just build` compila `input-output-hk/contracts-library-aiken v0.2.0`; se usa en `on-chain/lib/mission/policy.ak` (`authorization.is_authorized`) |
 | RT-05 · `just build` | **Verificado** | `just build` → exit 0. Blueprint regenerado byte a byte idéntico, hash de script `0dcd746e9d74226b90183715d6db6c9b5fb5e68ef5841e80bb15d6e1` |
-| RT-06 · `just test` con E2E en devnet | **Verificado** | `just test` → **exit 0** el 12/12 a las 13:08 UTC, con las cuatro fases (blueprint, `aiken check`, off-chain, devnet). T22 recorre en un Yaci real CreateRoot → Pay → Delegate → Pay(hija) → Close(raíz) → Close(hija) y **el validador rechaza los dos casos adversariales**: `pay-over-child-cap` en `mission.spend` (Plutus V3, código ogmios 3012) y `child-token-closes-root` en balanceo + evaluación. Comisión total 3.633.798 lovelace. El manifiesto declara `"skipped": false`, así que un verde no puede significar «no corrió nada». |
+| RT-06 · `just test` con E2E en devnet | **Verificado** | `just test` → **exit 0**, con las cuatro fases (blueprint, `aiken check`, off-chain, devnet). Reverificado a las 17:49 UTC con los commits del equipo incluidos: T22 ya recorre **diez pasos** en un Yaci real, el recorrido síncrono (CreateRoot → Pay → Delegate → Pay(hija) → **Close(hija) → Close(raíz)**, en ese orden) y la **cascada asíncrona** de AL-10 (`202 Accepted`, `totalNodes` 2, `completedNodes` 2). Comisión total 6.111.518 lovelace. El manifiesto declara `"skipped": false`, así que un verde no puede significar «no corrió nada». |
 | RT-07 · pruebas propias de validadores | **Verificado** | `aiken check` → 83 checks, 0 errores, 0 advertencias (eran 27). Incluye casos límite y negativos del validador `mission`, más los 5 del ejemplo GiftCard preexistente |
 | RT-08 · validadores desplegados en preprod | **Verificado contra la cadena** | Seis transacciones con `valid_contract = true`: CreateRoot `e0cdb2a5…` (bloque 5517022, acuña 1), Pay `37d9fd78…` (5517023), Close `e70433b1…` (5517024, quema 1), Recovery CLI `2bfc5c8e…` (5517038, quema 1), **Delegate 4 hijas `c892b0ff…`** (5518613, acuña 4), **Delegate 3 hijas `34246653…`** (5518615, acuña 3) |
 | RT-09 · direcciones y policy IDs en README | **Informado · revalidar en el SHA final** | El hash del script compilado coincide con el desplegado y con `config/preprod.json`. El manifiesto servido por la API era inconsistente (AL-13) y lo corrigió el frente Ledger |
@@ -125,6 +125,61 @@ El contrato controla el destino y la firma de cada cierre. La API autoriza el au
 - `Close` exige cero outputs de misión (`:378`). La regla de un único input de misión impide cerrar padre e hija en la misma transacción.
 
 **Precisión que hubo que registrar:** on-chain `Close` exige **solo la firma de `owner_pkh`** (`mission.ak:143–146`). El autocierre es por lo tanto una **capacidad de la API** —el custodio firma con la Treasury del cliente—, no una facultad on-chain del agente. No debilita la garantía del destino, pero hay que decirlo con precisión y está en ADR-003.
+
+## T18 y T14 — arranque y recuperación de la custodia
+
+`off-chain/tests/security/startup-recovery.test.ts`, 12 pruebas. Eran las dos últimas de cobertura
+que quedaban abiertas.
+
+**T18 — configuración de arranque.** El riesgo concreto es que las claves de custodia se *derivan*
+de raíces guardadas en la base, así que un proceso de preprod que arranque en silencio sobre una
+base efímera o nueva deriva una Treasury **distinta**, y los fondos bloqueados bajo la anterior
+quedan inalcanzables. Las pruebas fijan que cada caso inválido se niegue a arrancar en vez de caer
+hacia atrás, y que no genere nada al salir:
+
+- Sin `DB_PATH` en preprod: rechaza con `DB_PATH_INVALID` y el directorio queda vacío.
+- `DB_PATH` en memoria: rechaza las cuatro grafías (`:memory:`, mayúsculas con espacios,
+  `file::memory:?cache=shared`, `mode=memory`), y el motivo que informa no es «no soportado» sino
+  que las claves cambiarían en cada reinicio.
+- Ruta inservible (un directorio donde se espera el archivo) y archivo existente que no es SQLite:
+  rechaza y **el archivo queda byte a byte igual**.
+- Una ruta relativa se resuelve contra la raíz del repositorio, no contra el directorio de trabajo
+  — que es la condición para que dos arranques desde directorios distintos abran la misma base.
+- El segundo arranque válido informa `EXISTING` con `allowRootCreation: false`, y el llavero deriva
+  **las mismas direcciones y los mismos índices** (`m/1852'/1815'/1'/0/0`) que el primero.
+- Ningún mensaje de rechazo contiene material de clave.
+
+**T14 — respaldo cifrado, restauración y comprobación de direcciones.** Un respaldo de la base de
+custodia es un respaldo de las claves:
+
+- Las raíces quedan cifradas en reposo (AES-256-GCM, clave derivada con scrypt, con `network|rootRef`
+  como datos autenticados). La verificación no se queda en la columna: lee **los bytes crudos del
+  archivo** y comprueba que no sobrevive ninguna frase de 24 palabras. Confirmé aparte que esa
+  expresión no pasa de forma vacía: detecta una frase en claro y no marca un envoltorio cifrado.
+- Restauración desde un respaldo real (`VACUUM INTO`, que es lo que hace `db-snapshot.sh`), tras
+  borrar el original: deriva **exactamente las mismas** direcciones de Treasury, Sponsor y
+  Distributor. Es la aserción que le da valor al respaldo, porque una restauración que derivara
+  otras direcciones sería una pérdida silenciosa de los fondos de todas las misiones.
+- Restauración con la clave equivocada: **falla cerrado** en vez de derivar una billetera plausible
+  pero ajena, y el mensaje no incluye ni la clave, ni el criptograma, ni la frase.
+- Una raíz heredada en texto plano se migra al envoltorio cifrado **sin cambiar la billetera**.
+- El cifrador declara su procedencia sin revelar la clave, y rechaza material demasiado corto en
+  lugar de debilitar la derivación en silencio.
+
+## Precisión sobre las capas de rechazo de T22
+
+El manifiesto de T22 registra dos rechazos adversariales, y conviene no atribuirles la misma
+fuerza:
+
+- `pay-over-child-cap` lo rechaza **el validador on-chain** (`mission.spend`, Plutus V3, código
+  ogmios 3012). Resiste a quien evada la API y arme la transacción a mano.
+- `child-token-closes-root` falla por **balanceo**: el token de la hija no está disponible para
+  gastar la raíz, y la corrida del 12/12 17:49 lo reporta en el constructor off-chain
+  (`mesh-builder.ts`) mientras que la de las 13:08 lo reportaba como «ledger + validador». Es la
+  misma causa con distinta etiqueta según dónde se detecte primero, no una garantía on-chain
+  adicional. La garantía real del aislamiento entre misiones es la de `accounting.ak:40–62,89`
+  (un solo input de misión, con el token cuyo nombre es el `mission_id` de su propio datum), que
+  está probada aparte.
 
 ## T19 — exposición con reloj fijo (AL-32)
 
