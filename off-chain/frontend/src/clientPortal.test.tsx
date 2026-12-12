@@ -298,6 +298,9 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     const rootCard = within(portal).getByTestId('cp-mission-card-root-1');
     expect(within(rootCard).queryByRole('button', { name: 'Pay' })).toBeNull();
     expect(within(rootCard).queryByRole('button', { name: 'Delegate' })).toBeNull();
+    expect(within(rootCard).getByTestId('cp-mission-minutxo-root-1').textContent).toBe(
+      'Refundable deposit (min-UTxO): 1.5 tADA',
+    );
 
     // Live cards expose TOKEN_MISSION and can issue/copy it
     await user.click(within(rootCard).getByTestId('cp-issue-token-root-1'));

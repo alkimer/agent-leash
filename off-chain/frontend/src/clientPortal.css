@@ -588,6 +588,13 @@
   color: var(--text);
 }
 
+.cp-mission-card__minutxo {
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
 .cp-mission-card__meta {
   display: flex;
   flex-wrap: wrap;

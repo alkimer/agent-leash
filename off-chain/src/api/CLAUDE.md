@@ -9,7 +9,7 @@
   - `CreateRoot` y `Close` firmados por la API con la Treasury custodiada del cliente (ADR-001/002; en preprod vía `real-engine.ts`). `CreateRoot` deriva una clave por misión y emite `TOKEN_MISSION` (`al_msn_…`).
   - Operaciones autónomas de misión: `Pay`, `Delegate` (emite un `TOKEN_MISSION` por cada hija), y `Purchase` (delegado a `C05` cuando `X402_ENABLED=true`).
   - Gestión de tokens de misión: `POST /api/missions/:id/token` (rotar) y `POST /api/missions/:id/token/revoke` (revocar).
-  - Consulta de operaciones, reconciliación y exposición financiera.
+  - Consulta de operaciones, reconciliación, exposición financiera y detalle/historial de wallets propias de Agent-Leash (`GET /api/admin/wallets`, `GET /api/admin/distributor`, `GET /api/admin/house-wallets/transactions`, solo `admin`).
 
 ## Reglas de seguridad
 - Validar todos los payloads con esquemas Zod de `C00`.

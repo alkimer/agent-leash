@@ -558,6 +558,14 @@ export function ClientPortalView({
               <div className="cp-mission-card__balance cp-num">
                 {statusInfo.expired ? formatAdaClean(m.reserved) : formatAdaClean(cardSpendable)}
               </div>
+              {m.status !== 'CLOSED' && (
+                <div
+                  className="cp-mission-card__minutxo cp-num"
+                  data-testid={`cp-mission-minutxo-${m.id}`}
+                >
+                  Refundable deposit (min-UTxO): {formatAdaClean(m.minContinuation)}
+                </div>
+              )}
             </div>
           </div>
 
