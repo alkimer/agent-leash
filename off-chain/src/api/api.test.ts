@@ -1631,6 +1631,7 @@ describe('AL-10 / T10 cascade recovery, missing data and external close reconcil
       (f) =>
         f.operationId === `${firstCloseOpId}:cascade:${grandchildDId}` ||
         f.operationId === `${firstCloseOpId}:cascade:${childBId}` ||
+        f.operationId === firstCloseOpId ||
         f.operationId === resumeClose.json.data.operationId,
     );
     expect(closeOpFees).toHaveLength(3);
@@ -1716,8 +1717,8 @@ describe('AL-10 / T10 cascade recovery, missing data and external close reconcil
     expect(closeAfterRecon.status).toBe(200);
     expect(closeAfterRecon.json.data.paymentState).toBe('CONFIRMED');
     expect(closeAfterRecon.json.data.result.cascade).toMatchObject({
-      totalNodes: 2,
-      completedNodes: 2,
+      totalNodes: 3,
+      completedNodes: 3,
       pendingNodes: 0,
     });
     expect((await get(`/api/missions/${childBId}`)).json.data.status).toBe('CLOSED');

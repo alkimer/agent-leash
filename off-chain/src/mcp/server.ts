@@ -205,18 +205,21 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
   // *when* its mission ends, never *where* the money goes.
   server.tool(
     'close_mission',
-    'Close a mission and automatically cascade-close all pending descendants in its branch (leaves first, one transaction per node). Each node remaining ADA returns to the client Treasury (owner_return_address, fixed by the protocol — you cannot redirect it) and each closed node TOKEN_MISSION is revoked. Parent, sibling, and other root missions stay active. A TOKEN_MISSION may only specify its own mission as target.',
+    'Close a mission and automatically cascade-close all pending descendants in its branch (leaves first, one transaction per node). Returns the aggregate Operation (including its public UUID v4 operationId and result.cascade progress). Pass async=true to enqueue and poll progress with get_operation(operationId). Equivalent retries recover the active branch without duplicating spends.',
     {
       missionId: MissionIdSchema.optional(),
       operationId: OperationIdSchema.optional(),
+      async: z.boolean().optional(),
       details: OperationDetailsSchema.optional(),
     },
-    async ({ missionId, operationId, details }) => {
+    async ({ missionId, operationId, async: asyncMode, details }) => {
       const resolvedId = resolveMissionId(missionId);
       if (!resolvedId) return missingMissionIdResult();
+      const resolvedOpId = operationId ?? randomUUID();
       const result = await api.closeMission({
         missionId: resolvedId,
-        operationId: operationId ?? randomUUID(),
+        operationId: resolvedOpId,
+        ...(asyncMode !== undefined ? { async: asyncMode } : {}),
         details,
       });
       return formatToolResult(result);
@@ -225,7 +228,7 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
 
   server.tool(
     'get_operation',
-    'Check the current paymentState and publicationState of an operation by operationId before retrying.',
+    'Read-only check of paymentState, publicationState, and live cascade progress (completedNodes/totalNodes, phase, blockingMissionId, blockingTxHash, lastReason, nextCheckAt) by public UUID v4 operationId. Safe to poll repeatedly; never signs or re-sends transactions.',
     {
       operationId: OperationIdSchema,
     },

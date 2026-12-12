@@ -44,6 +44,7 @@ import { EmbeddedWallet } from '@meshsdk/core';
 import { describe, expect, it } from 'vitest';
 
 import { createApp } from '../../src/api/app.js';
+import type { CascadeCoordinator } from '../../src/api/cascade-coordinator.js';
 import {
   CustodialKeyring,
   DemeterBlockfrostProvider,
@@ -918,6 +919,7 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         },
       );
 
+      let clientToken = '';
       try {
         const orgRes = await fetch(`${apiServer.baseUrl}/api/orgs`, {
           method: 'POST',
@@ -933,7 +935,7 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         };
         expect(orgJson.data.org.treasuryAddress).toBe(owner.address);
         expect(orgJson.data.org.sponsorAddress).toBe(sponsor.address);
-        const clientToken = orgJson.data.clientCredential.token;
+        clientToken = orgJson.data.clientCredential.token;
 
         await store.upsertMission(missionViewOf(rootDatum, rootUtxoBeforeClose, null));
         await store.upsertMission(missionViewOf(childDatum, childUtxo2, rootId));
@@ -979,7 +981,6 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         }
       } finally {
         await apiServer.close();
-        store.close();
       }
 
       await waitForMissionToken(provider, script.scriptAddress, childUnit, false);
@@ -989,9 +990,205 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         "both child and root balances returned in full to the datum's owner_return_address",
       ).toBe(BigInt(childUtxo2.lovelace) + BigInt(rootUtxoBeforeClose.lovelace));
 
+      // ── 7. Real async (HTTP 202) 2-node cascade on Yaci with public UUID polling ──
+      const asyncAmount = (60n * LOVELACE_PER_ADA).toString();
+      const asyncChildAmount = (20n * LOVELACE_PER_ADA).toString();
+      const asyncRootBuilt = await buildMeshCreateRootTx({
+        meshProvider,
+        request: {
+          operationId: `t22-async-root-${Date.now()}`,
+          ownerAddress: owner.address,
+          amount: asyncAmount,
+          policy: {
+            maxPayment: (15n * LOVELACE_PER_ADA).toString(),
+            recipients: [vendor.address, childVendor.address],
+            expiryMs: rootExpiryMs,
+            mayDelegate: true,
+            maxDepth: 2,
+          },
+        },
+        ownerAddress: owner.address,
+        agentAddress: rootAgent.address,
+        sponsorAddress: sponsor.address,
+        ownerUtxos: await provider.listAddressUtxos(owner.address),
+        sponsorUtxos: await provider.listAddressUtxos(sponsor.address),
+        currentSlot: (await provider.chainTip()).slot,
+      });
+      expect(asyncRootBuilt.ok, `CreateRoot(async) build: ${JSON.stringify(asyncRootBuilt)}`).toBe(true);
+      if (!asyncRootBuilt.ok) return;
+
+      const asyncRootId = asyncRootBuilt.data.missionId;
+      const asyncRootUnit = `${script.policyId}${asyncRootId}`;
+      const asyncRootStep = await confirmStep(
+        'CreateRoot(async)',
+        sign(asyncRootBuilt.data.txHex, [ownerSigner, sponsorSigner]),
+      );
+      const asyncRootUtxo1 = await waitForUtxoAt(provider, script.scriptAddress, asyncRootStep.txHash);
+      const asyncRootDatum = decodeOnChainMissionDatum(asyncRootUtxo1.inlineDatumCbor!, 0);
+
+      const asyncDelBuilt = await buildMeshDelegateTx({
+        meshProvider,
+        request: {
+          operationId: `t22-async-delegate-${Date.now()}`,
+          children: [
+            {
+              amount: asyncChildAmount,
+              policy: {
+                maxPayment: (8n * LOVELACE_PER_ADA).toString(),
+                recipients: [childVendor.address],
+                expiryMs: childExpiryMs,
+                mayDelegate: false,
+              },
+            },
+          ],
+        },
+        parentMission: missionViewOf(asyncRootDatum, asyncRootUtxo1, null),
+        parentDatum: asyncRootDatum,
+        parentUtxo: asyncRootUtxo1,
+        childAgentPkhs: { '__idx:0': childAgent.keyHash },
+        sponsorAddress: sponsor.address,
+        sponsorUtxos: await provider.listAddressUtxos(sponsor.address),
+        currentSlot: (await provider.chainTip()).slot,
+      });
+      expect(asyncDelBuilt.ok, `Delegate(async) build: ${JSON.stringify(asyncDelBuilt)}`).toBe(true);
+      if (!asyncDelBuilt.ok) return;
+
+      const asyncChildId = asyncDelBuilt.data.childIds![0]!;
+      const asyncChildUnit = `${script.policyId}${asyncChildId}`;
+      await confirmStep(
+        'Delegate(async)',
+        sign(asyncDelBuilt.data.txHex, [rootAgentSigner, sponsorSigner]),
+      );
+
+      const asyncChildUtxo = (await waitForMissionToken(
+        provider,
+        script.scriptAddress,
+        asyncChildUnit,
+        true,
+      ))!;
+      const asyncRootUtxo2 = (await waitForMissionToken(
+        provider,
+        script.scriptAddress,
+        asyncRootUnit,
+        true,
+      ))!;
+      const asyncChildDatum = decodeOnChainMissionDatum(asyncChildUtxo.inlineDatumCbor!, 0);
+
+      const ownerBeforeAsyncCascade = sumLovelace(await provider.listAddressUtxos(rootReturnAddress));
+
+      const asyncApp = createApp({
+        network: 'devnet',
+        mode: 'preprod',
+        chain: provider,
+        store,
+        registry: new LocalKeyRegistry(),
+        authToken: apiAdmin,
+        keyring,
+        cascadePollIntervalMs: 500,
+      });
+      const asyncCoordinator = (asyncApp as { cascadeCoordinator?: CascadeCoordinator })
+        .cascadeCoordinator;
+      expect(asyncCoordinator, 'asyncApp must expose cascadeCoordinator').toBeDefined();
+      asyncCoordinator!.start();
+
+      const asyncServer = await new Promise<{ baseUrl: string; close: () => Promise<void> }>(
+        (resolve) => {
+          const s = asyncApp.listen(0, '127.0.0.1', () => {
+            const addr = s.address() as AddressInfo;
+            resolve({
+              baseUrl: `http://127.0.0.1:${addr.port}`,
+              close: () => new Promise<void>((r) => s.close(() => r())),
+            });
+          });
+        },
+      );
+
+      const asyncOpId = randomUUID();
+      try {
+        await store.upsertMission(missionViewOf(asyncRootDatum, asyncRootUtxo2, null));
+        await store.upsertMission(missionViewOf(asyncChildDatum, asyncChildUtxo, asyncRootId));
+
+        const asyncCloseRes = await fetch(
+          `${asyncServer.baseUrl}/api/missions/${asyncRootId}/close`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${clientToken}`,
+            },
+            body: JSON.stringify({ operationId: asyncOpId, async: true }),
+          },
+        );
+        expect(asyncCloseRes.status).toBe(202);
+        const acceptedJson = (await asyncCloseRes.json()) as { ok: boolean; data: Operation };
+        expect(acceptedJson.ok).toBe(true);
+        expect(acceptedJson.data.operationId).toBe(asyncOpId);
+        expect(acceptedJson.data.paymentState).not.toBe('CONFIRMED');
+
+        // Poll public UUID operation endpoint until the entire branch finishes CONFIRMED.
+        let finalOp: Operation | null = null;
+        const deadline = Date.now() + 90_000;
+        while (Date.now() < deadline) {
+          const pollRes = await fetch(`${asyncServer.baseUrl}/api/operations/${asyncOpId}`, {
+            headers: { Authorization: `Bearer ${clientToken}` },
+          });
+          expect(pollRes.status).toBe(200);
+          const pollJson = (await pollRes.json()) as { ok: boolean; data: Operation };
+          if (pollJson.data.paymentState === 'CONFIRMED') {
+            finalOp = pollJson.data;
+            break;
+          }
+          if (pollJson.data.paymentState === 'FAILED') {
+            throw new Error(`Async Yaci cascade failed: ${JSON.stringify(pollJson.data)}`);
+          }
+          await new Promise((r) => setTimeout(r, 500));
+        }
+        expect(finalOp, 'async cascade must settle via public UUID polling').not.toBeNull();
+
+        const asyncCascade = finalOp!.result?.cascade;
+        expect(asyncCascade).toBeDefined();
+        expect(asyncCascade!.phase).toBe('CONFIRMED');
+        expect(asyncCascade!.totalNodes).toBe(2);
+        expect(asyncCascade!.completedNodes).toBe(2);
+        expect(asyncCascade!.pendingNodes).toBe(0);
+        expect(asyncCascade!.nodes.map((n) => n.missionId)).toEqual([asyncChildId, asyncRootId]);
+        expect(store.listLocks()).toEqual([]);
+
+        const asyncChildTxHash = asyncCascade!.nodes[0]!.txHash!;
+        const asyncRootTxHash = asyncCascade!.nodes[1]!.txHash!;
+        expect(asyncChildTxHash).toBeTruthy();
+        expect(asyncRootTxHash).toBeTruthy();
+        expect(asyncChildTxHash).not.toBe(asyncRootTxHash);
+
+        for (const [label, txHash] of [
+          ['CloseAsync(child)', asyncChildTxHash],
+          ['CloseAsync(root)', asyncRootTxHash],
+        ] as const) {
+          const confirmed = await provider.getConfirmedTx(txHash);
+          steps.push({
+            step: label,
+            txHash,
+            feeLovelace: confirmed?.fee ?? '0',
+            slot: confirmed?.slot,
+            block: confirmed?.block,
+          });
+        }
+      } finally {
+        await asyncCoordinator?.stop();
+        await asyncServer.close();
+        store.close();
+      }
+
+      await waitForMissionToken(provider, script.scriptAddress, asyncChildUnit, false);
+      await waitForMissionToken(provider, script.scriptAddress, asyncRootUnit, false);
+      expect(
+        sumLovelace(await provider.listAddressUtxos(rootReturnAddress)) - ownerBeforeAsyncCascade,
+        "both async child and async root balances returned in full to the datum's owner_return_address",
+      ).toBe(BigInt(asyncChildUtxo.lovelace) + BigInt(asyncRootUtxo2.lovelace));
+
       // ── Final accounting: no mission of this journey is left on-chain. ──
       const scriptUtxos = await provider.listAddressUtxos(script.scriptAddress);
-      for (const unit of [rootUnit, childUnit]) {
+      for (const unit of [rootUnit, childUnit, asyncRootUnit, asyncChildUnit]) {
         expect(
           scriptUtxos.some((u) => u.assets[unit]),
           `token ${unit} must be burned`,
@@ -1005,6 +1202,10 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         'Pay(child)',
         'Close(child)',
         'Close(root)',
+        'CreateRoot(async)',
+        'Delegate(async)',
+        'CloseAsync(child)',
+        'CloseAsync(root)',
       ]);
       const totalFees = steps.reduce((acc, s) => acc + BigInt(s.feeLovelace), 0n);
       expect(totalFees, 'the sponsor paid every fee').toBeGreaterThan(0n);
@@ -1016,7 +1217,13 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         finding: 'AL-20',
         ranAt: new Date().toISOString(),
         network,
-        missions: { rootId, childId, policyId: script.policyId },
+        missions: { rootId, childId, asyncRootId, asyncChildId, policyId: script.policyId },
+        asyncCascade: {
+          operationId: asyncOpId,
+          httpStatus: 202,
+          totalNodes: 2,
+          completedNodes: 2,
+        },
         steps,
         totalFeeLovelace: totalFees.toString(),
         rejections,

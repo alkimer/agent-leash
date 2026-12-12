@@ -82,6 +82,7 @@ export type CloseMode = 'sponsored' | 'sovereign';
 export type CloseRequest = {
   operationId: string;
   mode?: CloseMode;
+  async?: boolean;
   details?: OperationDetails;
 };
 
@@ -137,24 +138,58 @@ export type ApiError = {
 
 export type CascadeNodeStatus = 'PENDING' | 'CONFIRMED' | 'UNKNOWN' | 'FAILED' | 'ALREADY_CLOSED';
 
+export type CascadeNodePhase =
+  | 'PENDING'
+  | 'PREPARING'
+  | 'WAITING_INPUTS'
+  | 'SIGNED'
+  | 'SUBMITTING'
+  | 'VERIFYING'
+  | 'NEEDS_REVIEW'
+  | 'CONFIRMED'
+  | 'FAILED';
+
+export type CascadeAggregatePhase =
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'WAITING'
+  | 'NEEDS_REVIEW'
+  | 'CONFIRMED'
+  | 'FAILED';
+
 export type CascadeNodeProgress = {
   missionId: MissionId;
   depth: number;
   parentId: MissionId | null;
   operationId: string;
   status: CascadeNodeStatus;
+  phase?: CascadeNodePhase;
   txHash?: string;
   returnedLovelace?: Lovelace;
   feeLovelace?: Lovelace;
   reason?: string;
+  lastReason?: string;
+  nextCheckAt?: string;
+  attemptCount?: number;
 };
 
 export type CascadeProgress = {
+  cascadeId?: string;
   targetMissionId: MissionId;
   totalNodes: number;
   completedNodes: number;
   pendingNodes: number;
+  phase?: CascadeAggregatePhase;
+  blockingMissionId?: MissionId;
+  blockingTxHash?: string;
+  lastReason?: string;
+  nextCheckAt?: string;
   nodes: CascadeNodeProgress[];
+};
+
+export type OperationReviewClassification = {
+  requiresReview: Operation[];
+  historicalUnsubmitted: Operation[];
 };
 
 export type Operation = {
@@ -178,6 +213,13 @@ export type Operation = {
   publishedMetadata?: Cip20Metadata;
   result?: {
     message: string;
+    reconciliation?: {
+      required: boolean;
+      autoRetryBlocked: boolean;
+      reason: string;
+      observed: string;
+      lastCheckedAt: string;
+    };
     cascade?: CascadeProgress;
   };
   error?: ApiError;

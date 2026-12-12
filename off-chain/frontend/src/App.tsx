@@ -3,6 +3,7 @@ import { api, ApiClientError } from './api';
 import { DebugWalletsView, OwnersView, RealWalletsInventory } from './OwnersDebug';
 import { ProvidersView } from './ProvidersView';
 import type {
+  CascadeProgress,
   ChildRequest,
   ClientWalletsView,
   CloseMode,
@@ -16,6 +17,7 @@ import type {
   NetworkManifest,
   Operation,
   OperationDetails,
+  OperationReviewClassification,
   DistributorView,
   OrgSummary,
   ProviderRecord,
@@ -100,6 +102,43 @@ function sessionStorageOrUndefined(): Storage | undefined {
     return typeof window === 'undefined' ? undefined : window.sessionStorage;
   } catch {
     return undefined;
+  }
+}
+
+function closeIntentStorageKey(network: string, orgId: string, missionId: string): string {
+  return `al.close.intent:${network}:${orgId}:${missionId}`;
+}
+
+function loadPendingCloseIntentId(network: string, orgId: string, missionId: string): string | null {
+  try {
+    const raw = sessionStorageOrUndefined()?.getItem(closeIntentStorageKey(network, orgId, missionId));
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingCloseIntentId(
+  network: string,
+  orgId: string,
+  missionId: string,
+  operationId: string,
+): void {
+  try {
+    sessionStorageOrUndefined()?.setItem(
+      closeIntentStorageKey(network, orgId, missionId),
+      operationId,
+    );
+  } catch {
+    // storage unavailable
+  }
+}
+
+function clearPendingCloseIntentId(network: string, orgId: string, missionId: string): void {
+  try {
+    sessionStorageOrUndefined()?.removeItem(closeIntentStorageKey(network, orgId, missionId));
+  } catch {
+    // storage unavailable
   }
 }
 
@@ -270,6 +309,13 @@ export function App() {
 
   // Close mission loading state
   const [closingId, setClosingId] = useState<MissionId | null>(null);
+  const [closeCascades, setCloseCascades] = useState<CascadeProgress[]>([]);
+  const [cascadesFetchStatus, setCascadesFetchStatus] = useState<'idle' | 'ok' | 'error'>('idle');
+  const [operationReview, setOperationReview] = useState<OperationReviewClassification | null>(null);
+  const [pendingLocalCloses, setPendingLocalCloses] = useState<
+    Record<MissionId, { operationId: string; targetMissionId: MissionId; totalNodes: number }>
+  >({});
+  const [cascadeCheckingId, setCascadeCheckingId] = useState<string | null>(null);
 
   const showError = useCallback((err: unknown, fallback: string) => {
     if (err instanceof ApiClientError && err.status === 401) {
@@ -352,17 +398,29 @@ export function App() {
       }
     }
 
-    const [manifestRes, missionsRes, exposureRes, opsRes, walletsRes, feesRes, topupsRes, distRes] =
-      await Promise.allSettled([
-        api.getManifest(),
-        api.getMissions(undefined, orgId),
-        api.getExposure(undefined, orgId),
-        api.getOperations(undefined, orgId),
-        api.getClientWallets(orgId),
-        api.getClientFees(orgId),
-        api.getClientTopUps(orgId),
-        api.getDistributor(),
-      ]);
+    const [
+      manifestRes,
+      missionsRes,
+      exposureRes,
+      opsRes,
+      cascadesRes,
+      reviewRes,
+      walletsRes,
+      feesRes,
+      topupsRes,
+      distRes,
+    ] = await Promise.allSettled([
+      api.getManifest(),
+      api.getMissions(undefined, orgId),
+      api.getExposure(undefined, orgId),
+      api.getOperations(undefined, orgId),
+      api.getCloseCascades(orgId),
+      api.getOperationReview(orgId),
+      api.getClientWallets(orgId),
+      api.getClientFees(orgId),
+      api.getClientTopUps(orgId),
+      api.getDistributor(),
+    ]);
     if (!isCurrent()) {
       // A newer load already started (typically an organization switch): drop
       // this late response entirely.
@@ -387,6 +445,18 @@ export function App() {
     }
     if (opsRes.status === 'fulfilled') {
       setOperations(opsRes.value);
+    }
+    if (cascadesRes.status === 'fulfilled') {
+      setCloseCascades(cascadesRes.value);
+      setCascadesFetchStatus('ok');
+    } else {
+      setCloseCascades([]);
+      setCascadesFetchStatus('error');
+    }
+    if (reviewRes.status === 'fulfilled') {
+      setOperationReview(reviewRes.value);
+    } else {
+      setOperationReview(null);
     }
     if (walletsRes.status === 'fulfilled') {
       setWallets(walletsRes.value);
@@ -417,6 +487,190 @@ export function App() {
     }, 6000);
     return () => window.clearInterval(timer);
   }, [autoRefresh, refreshAll]);
+
+  const activeCascades = useMemo<CascadeProgress[]>(() => {
+    const isNonTerminalPhase = (phase?: CascadeProgress['phase']) =>
+      !phase ||
+      phase === 'QUEUED' ||
+      phase === 'RUNNING' ||
+      phase === 'WAITING' ||
+      phase === 'NEEDS_REVIEW';
+
+    const byId = new Map<string, CascadeProgress>();
+    // Authoritative persisted cascades from GET /api/close-cascades.
+    for (const c of closeCascades) {
+      const key = c.cascadeId ?? c.targetMissionId;
+      if (isNonTerminalPhase(c.phase)) {
+        byId.set(key, c);
+      }
+    }
+
+    // Include ONLY unacknowledged local close intents triggered in this session (never historical rows).
+    for (const localIntent of Object.values(pendingLocalCloses)) {
+      if (!byId.has(localIntent.operationId)) {
+        byId.set(localIntent.operationId, {
+          cascadeId: localIntent.operationId,
+          targetMissionId: localIntent.targetMissionId,
+          totalNodes: localIntent.totalNodes,
+          completedNodes: 0,
+          pendingNodes: localIntent.totalNodes,
+          phase: 'QUEUED',
+          lastReason: 'Enviando solicitud de cierre al servidor…',
+          nodes: [
+            {
+              missionId: localIntent.targetMissionId,
+              depth: 0,
+              parentId: null,
+              operationId: localIntent.operationId,
+              status: 'PENDING',
+              phase: 'PENDING',
+            },
+          ],
+        });
+      }
+    }
+
+    // Degraded fallback ONLY when /api/close-cascades failed: reconstruct live cascades without
+    // ever treating bare historical CLOSE/CREATED rows (no txHash, no cascade state) as active.
+    if (cascadesFetchStatus === 'error') {
+      for (const op of operations) {
+        if (op.kind !== 'CLOSE') continue;
+        const c = op.result?.cascade;
+        if (c && isNonTerminalPhase(c.phase)) {
+          const key = c.cascadeId ?? op.operationId;
+          if (!byId.has(key)) {
+            byId.set(key, {
+              ...c,
+              cascadeId: key,
+              phase:
+                c.phase ??
+                (op.paymentState === 'SUBMITTED' || op.paymentState === 'SIGNED'
+                  ? 'RUNNING'
+                  : 'WAITING'),
+              ...(op.result?.reconciliation?.reason && !c.lastReason
+                ? { lastReason: op.result.reconciliation.reason }
+                : {}),
+            });
+          }
+          continue;
+        }
+        const hasRealCloseActivity =
+          op.paymentState === 'SIGNED' ||
+          op.paymentState === 'SUBMITTED' ||
+          (op.paymentState === 'UNKNOWN' &&
+            (Boolean(op.txHash) || Boolean(op.result?.reconciliation?.required)));
+        if (hasRealCloseActivity && op.missionId && !byId.has(op.operationId)) {
+          byId.set(op.operationId, {
+            cascadeId: op.operationId,
+            targetMissionId: op.missionId,
+            totalNodes: 1,
+            completedNodes: 0,
+            pendingNodes: 1,
+            phase:
+              op.paymentState === 'SUBMITTED' || op.paymentState === 'SIGNED'
+                ? 'RUNNING'
+                : 'WAITING',
+            lastReason: op.result?.reconciliation?.reason ?? op.result?.message,
+            nodes: [
+              {
+                missionId: op.missionId,
+                depth: 0,
+                parentId: null,
+                operationId: op.operationId,
+                status: op.paymentState === 'UNKNOWN' ? 'UNKNOWN' : 'PENDING',
+                txHash: op.txHash,
+                lastReason: op.result?.reconciliation?.reason,
+              },
+            ],
+          });
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }, [closeCascades, pendingLocalCloses, cascadesFetchStatus, operations]);
+
+  const activeCascadeByMissionId = useMemo(() => {
+    const map = new Map<MissionId, CascadeProgress>();
+    for (const c of activeCascades) {
+      map.set(c.targetMissionId, c);
+      for (const n of c.nodes) {
+        map.set(n.missionId, c);
+      }
+    }
+    return map;
+  }, [activeCascades]);
+
+  const { reviewOperations, historicalUnsubmittedCount, uncertainMissionIds } = useMemo(() => {
+    const activeCascadeOpIds = new Set<string>();
+    for (const c of activeCascades) {
+      if (c.cascadeId) activeCascadeOpIds.add(c.cascadeId);
+      for (const n of c.nodes) activeCascadeOpIds.add(n.operationId);
+    }
+
+    let requiresReview: Operation[];
+    let historicalUnsubmitted: Operation[];
+    if (operationReview) {
+      requiresReview = operationReview.requiresReview.filter(
+        (op) => !activeCascadeOpIds.has(op.operationId),
+      );
+      historicalUnsubmitted = operationReview.historicalUnsubmitted.filter(
+        (op) => !activeCascadeOpIds.has(op.operationId),
+      );
+    } else {
+      requiresReview = [];
+      historicalUnsubmitted = [];
+      for (const op of operations) {
+        if (activeCascadeOpIds.has(op.operationId)) continue;
+        if (
+          op.paymentState !== 'CREATED' &&
+          op.paymentState !== 'SIGNED' &&
+          op.paymentState !== 'SUBMITTED' &&
+          op.paymentState !== 'UNKNOWN'
+        ) {
+          continue;
+        }
+        const isUncertain =
+          Boolean(op.txHash) ||
+          op.paymentState === 'SIGNED' ||
+          op.paymentState === 'SUBMITTED' ||
+          (op.kind !== 'CLOSE' && op.paymentState === 'UNKNOWN') ||
+          (op.kind === 'CLOSE' &&
+            op.paymentState === 'UNKNOWN' &&
+            Boolean(op.result?.reconciliation?.required));
+        if (isUncertain) {
+          requiresReview.push(op);
+        } else if (op.kind === 'CLOSE') {
+          historicalUnsubmitted.push(op);
+        }
+      }
+    }
+
+    const missionIds = new Set<MissionId>();
+    for (const op of requiresReview) {
+      if (op.missionId) missionIds.add(op.missionId);
+    }
+    return {
+      reviewOperations: requiresReview,
+      historicalUnsubmittedCount: historicalUnsubmitted.length,
+      uncertainMissionIds: missionIds,
+    };
+  }, [activeCascades, operationReview, operations]);
+
+  const hasPollingCascade = useMemo(
+    () =>
+      activeCascades.some(
+        (c) => c.phase === 'QUEUED' || c.phase === 'RUNNING' || c.phase === 'WAITING' || !c.phase,
+      ),
+    [activeCascades],
+  );
+
+  useEffect(() => {
+    if (!hasPollingCascade) return;
+    const timer = window.setInterval(() => {
+      void refreshAll();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasPollingCascade, refreshAll]);
 
   const activeMissions = useMemo(
     () => missions.filter((m) => m.status === 'ACTIVE'),
@@ -508,7 +762,14 @@ export function App() {
     const fromMs = missionDateFrom ? new Date(`${missionDateFrom}T00:00:00`).getTime() : null;
     const toMs = missionDateTo ? new Date(`${missionDateTo}T23:59:59.999`).getTime() : null;
     return missions.filter((m) => {
-      if (!showAllMissions && m.status !== 'ACTIVE') return false;
+      if (
+        !showAllMissions &&
+        m.status !== 'ACTIVE' &&
+        m.status !== 'UNKNOWN' &&
+        !activeCascadeByMissionId.has(m.id)
+      ) {
+        return false;
+      }
       if (fromMs !== null || toMs !== null) {
         const ts = Date.parse(m.observedAt);
         if (Number.isNaN(ts)) return false;
@@ -517,7 +778,7 @@ export function App() {
       }
       return true;
     });
-  }, [missions, showAllMissions, missionDateFrom, missionDateTo]);
+  }, [missions, showAllMissions, missionDateFrom, missionDateTo, activeCascadeByMissionId]);
 
   const missionTree = useMemo(() => buildMissionTree(filteredMissions), [filteredMissions]);
 
@@ -1131,6 +1392,16 @@ export function App() {
   };
 
   const handleCloseMission = async (mission: MissionView, mode: CloseMode = 'sponsored') => {
+    const existingCascade = activeCascadeByMissionId.get(mission.id);
+    if (existingCascade) {
+      setBanner({
+        kind: 'info',
+        text: `Ya hay un cierre en curso para esta rama (${existingCascade.completedNodes}/${existingCascade.totalNodes}, ${existingCascade.phase ?? 'RUNNING'}). Consultá su progreso abajo sin volver a enviar.`,
+      });
+      await refreshAll();
+      return;
+    }
+
     const missionLabelText = mission.name || truncateMiddle(mission.id, 8, 6);
     // ADR-003 §2.2 (AL-10): closing a mission automatically cascades to all pending
     // descendants in its branch, from leaves up to this mission (one tx per node).
@@ -1161,14 +1432,39 @@ export function App() {
       }
       if (!confirmed) return;
     }
+
+    // AL-10 / Plan §4: persist non-secret UUID before POST so a lost response reuses the same intent.
+    const existingIntentId = loadPendingCloseIntentId(networkName, orgId, mission.id);
+    const operationId = existingIntentId ?? newOperationId();
+    savePendingCloseIntentId(networkName, orgId, mission.id, operationId);
+    const clearLocalIntent = () =>
+      setPendingLocalCloses((prev) => {
+        if (!(mission.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[mission.id];
+        return next;
+      });
+    setPendingLocalCloses((prev) => ({
+      ...prev,
+      [mission.id]: {
+        operationId,
+        targetMissionId: mission.id,
+        totalNodes: pendingDescendants.length + 1,
+      },
+    }));
+
     setClosingId(mission.id);
     try {
       const op = await api.closeMission(mission.id, {
-        operationId: newOperationId(),
+        operationId,
         mode,
+        async: true,
       });
       // AL-30 / AL-10: a close is only done when CONFIRMED across the whole branch.
       const outcome = classifyPaymentState(op.paymentState);
+      if (outcome === 'CONFIRMED' || outcome === 'FAILED') {
+        clearPendingCloseIntentId(networkName, orgId, mission.id);
+      }
       const label = mission.name || truncateMiddle(mission.id, 8, 6);
       const cascade = op.result?.cascade;
       const cascadeText =
@@ -1182,14 +1478,226 @@ export function App() {
             ? `Cierre (${mode}) confirmado para ${label}${cascadeText} · operationId ${op.operationId}`
             : outcome === 'FAILED'
               ? `El cierre (${mode}) de ${label} falló (${op.paymentState})${cascadeText} · operationId ${op.operationId}${op.error?.message ? ` · ${op.error.message}` : ''}`
-              : `Cierre (${mode}) de ${label} sin confirmar (${op.paymentState})${cascadeText} · operationId ${op.operationId}. Consultá el estado y conciliá antes de reintentar.`,
+              : `Cierre (${mode}) de ${label} en curso (${cascade?.phase ?? op.paymentState})${cascadeText} · operationId ${op.operationId}. Continúa en segundo plano en el servidor; podés recargar o cerrar esta pestaña.`,
       });
       await refreshAll();
+      clearLocalIntent();
     } catch (err) {
+      // If the HTTP response was lost, try read-only lookup by UUID before surfacing the error.
+      try {
+        const recovered = await api.getOperation(operationId);
+        if (recovered) {
+          const outcome = classifyPaymentState(recovered.paymentState);
+          if (outcome === 'CONFIRMED' || outcome === 'FAILED') {
+            clearPendingCloseIntentId(networkName, orgId, mission.id);
+          }
+          setBanner({
+            kind: bannerKindFor(outcome),
+            text: `Operación ${operationId} recuperada (${recovered.result?.cascade?.phase ?? recovered.paymentState}).`,
+          });
+          await refreshAll();
+          clearLocalIntent();
+          return;
+        }
+      } catch {
+        // Keep stored operationId so a manual retry reuses the same intent.
+      }
+      if (err instanceof ApiClientError) {
+        clearLocalIntent();
+      }
       showError(err, `Failed to close mission (${mode})`);
     } finally {
       setClosingId(null);
     }
+  };
+
+  const handleCheckOperationById = async (operationId: string, targetMissionId?: MissionId) => {
+    setCascadeCheckingId(operationId);
+    try {
+      const op = await api.getOperation(operationId);
+      if ((op.paymentState === 'CONFIRMED' || op.paymentState === 'FAILED') && targetMissionId) {
+        clearPendingCloseIntentId(networkName, orgId, targetMissionId);
+      }
+      setBanner({
+        kind: bannerKindFor(classifyPaymentState(op.paymentState)),
+        text: `${op.result?.message ?? `Operación ${operationId}: ${op.paymentState}`} · operationId ${op.operationId}`,
+      });
+      await refreshAll();
+    } catch (err) {
+      showError(err, 'No se pudo consultar el estado de la operación');
+    } finally {
+      setCascadeCheckingId(null);
+    }
+  };
+
+  const handleCheckCascade = async (cascade: CascadeProgress) => {
+    if (!cascade.cascadeId) {
+      await refreshAll();
+      return;
+    }
+    await handleCheckOperationById(cascade.cascadeId, cascade.targetMissionId);
+  };
+
+  const renderActiveCloseCascades = () => {
+    if (activeCascades.length === 0 && cascadesFetchStatus !== 'error') return null;
+    return (
+      <>
+        {cascadesFetchStatus === 'error' && (
+          <div className="form-notice form-notice--error" role="status" data-testid="cascades-fetch-error">
+            No se pudo consultar `/api/close-cascades` en el servidor. Se protegen operaciones
+            inciertas y en curso conocidas hasta recuperar la lectura.
+          </div>
+        )}
+        {activeCascades.length > 0 && (
+          <div className="panel" data-testid="active-close-cascades">
+            <div className="panel-header">
+              <h2>Cierres en cascada en curso</h2>
+              <span className="count-pill">{activeCascades.length}</span>
+            </div>
+            <p className="muted-note">
+              El servidor procesa y concilia la cascada automáticamente en segundo plano. Podés
+              cerrar o recargar esta pestaña sin perder el progreso ni duplicar transacciones.
+            </p>
+            <ul className="recipient-list">
+              {activeCascades.map((c) => {
+                const targetMission = missions.find((m) => m.id === c.targetMissionId);
+                const targetName =
+                  targetMission?.name || truncateMiddle(c.targetMissionId, 8, 6);
+                const cid = c.cascadeId ?? c.targetMissionId;
+                return (
+                  <li key={cid} data-testid={`active-cascade-${cid}`}>
+                    <div style={{ width: '100%' }}>
+                      <div className="mission-card__top">
+                        <div>
+                          <strong>{targetName}</strong> ·{' '}
+                          <code>{truncateMiddle(cid, 10, 6)}</code>
+                        </div>
+                        <span className={`status-badge status-badge--${(c.phase ?? 'WAITING').toLowerCase()}`}>
+                          {c.completedNodes}/{c.totalNodes} · {c.phase ?? 'WAITING'}
+                        </span>
+                      </div>
+                      {(c.blockingMissionId || c.lastReason || c.nextCheckAt) && (
+                        <div className="muted-note" style={{ marginTop: 4 }}>
+                          {c.blockingMissionId && (
+                            <span>
+                              Bloqueado en <code>{truncateMiddle(c.blockingMissionId, 8, 6)}</code>
+                              {c.blockingTxHash ? (
+                                <>
+                                  {' '}
+                                  (tx <code>{truncateMiddle(c.blockingTxHash, 8, 6)}</code>)
+                                </>
+                              ) : null}
+                              {' · '}
+                            </span>
+                          )}
+                          {c.lastReason && <span>{c.lastReason}</span>}
+                          {c.nextCheckAt && (
+                            <span>
+                              {' '}
+                              · Próximo control: {new Date(c.nextCheckAt).toLocaleTimeString()}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        {c.nodes.map((n) => (
+                          <span
+                            key={n.missionId}
+                            className="addr-chip"
+                            title={n.lastReason ?? n.reason ?? n.missionId}
+                          >
+                            {truncateMiddle(n.missionId, 6, 4)}: {n.phase ?? n.status}
+                            {n.txHash ? ` (${truncateMiddle(n.txHash, 6, 4)})` : ''}
+                          </span>
+                        ))}
+                      </div>
+                      {c.cascadeId && (
+                        <div style={{ marginTop: 8 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-secondary"
+                            disabled={cascadeCheckingId === c.cascadeId}
+                            onClick={() => void handleCheckCascade(c)}
+                            data-testid={`cascade-check-${c.cascadeId}`}
+                          >
+                            {cascadeCheckingId === c.cascadeId ? 'Consultando…' : 'Consultar estado'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+      </>
+    );
+  };
+
+  const renderReviewOperations = () => {
+    if (reviewOperations.length === 0) return null;
+    return (
+      <div className="panel" data-testid="review-operations">
+        <div className="panel-header">
+          <h2>Operaciones inciertas / pendientes de revisión</h2>
+          <span className="count-pill">{reviewOperations.length}</span>
+        </div>
+        <p className="muted-note">
+          Estas operaciones no pertenecen a una cascada activa en curso, pero tienen actividad
+          pendiente o txHash sin confirmar. Consultá su estado antes de operar sobre la misma misión.
+          {historicalUnsubmittedCount > 0
+            ? ` (${historicalUnsubmittedCount} intento(s) histórico(s) sin envío se conservan solo en el historial.)`
+            : ''}
+        </p>
+        <ul className="recipient-list">
+          {reviewOperations.map((op) => {
+            const targetMission = op.missionId
+              ? missions.find((m) => m.id === op.missionId)
+              : undefined;
+            const targetName =
+              targetMission?.name ||
+              (op.missionId ? truncateMiddle(op.missionId, 8, 6) : 'Org operation');
+            return (
+              <li key={op.operationId} data-testid={`review-op-${op.operationId}`}>
+                <div style={{ width: '100%' }}>
+                  <div className="mission-card__top">
+                    <div>
+                      <strong>
+                        {op.kind} · {targetName}
+                      </strong>{' '}
+                      · <code>{truncateMiddle(op.operationId, 10, 6)}</code>
+                    </div>
+                    <span className="status-badge status-badge--unknown">{op.paymentState}</span>
+                  </div>
+                  {(op.txHash || op.result?.reconciliation?.reason || op.result?.message) && (
+                    <div className="muted-note" style={{ marginTop: 4 }}>
+                      {op.txHash && (
+                        <span>
+                          tx <code>{truncateMiddle(op.txHash, 8, 6)}</code> ·{' '}
+                        </span>
+                      )}
+                      <span>{op.result?.reconciliation?.reason ?? op.result?.message}</span>
+                    </div>
+                  )}
+                  <div style={{ marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-secondary"
+                      disabled={cascadeCheckingId === op.operationId}
+                      onClick={() => void handleCheckOperationById(op.operationId, op.missionId)}
+                      data-testid={`review-check-${op.operationId}`}
+                    >
+                      {cascadeCheckingId === op.operationId ? 'Consultando…' : 'Consultar estado'}
+                    </button>
+                  </div>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    );
   };
 
   // AL-29: opening the form fixes organization + mission id + recipient.
@@ -1352,9 +1860,13 @@ export function App() {
 
   const renderTreeNode = (node: MissionTreeNode): React.ReactNode => {
     const m = node.mission;
-    const isActive = m.status === 'ACTIVE';
+    const nodeCascade = activeCascadeByMissionId.get(m.id);
+    const nodeProgress = nodeCascade?.nodes.find((n) => n.missionId === m.id);
+    const isClosingCascade = Boolean(nodeCascade);
+    const hasUncertainSpend = uncertainMissionIds.has(m.id);
+    const isActive = m.status === 'ACTIVE' && !isClosingCascade && !hasUncertainSpend;
     const canDelegate = isActive && m.policy.mayDelegate && m.depth < m.policy.maxDepth;
-    const canClose = m.status !== 'CLOSED';
+    const canClose = m.status !== 'CLOSED' && !isClosingCascade && !hasUncertainSpend;
     const depthLabel = m.depth === 0 ? 'Root' : m.depth === 1 ? 'Child' : `Depth ${m.depth}`;
 
     return (
@@ -1381,6 +1893,19 @@ export function App() {
               {m.status}
             </span>
           </div>
+
+          {nodeCascade && (
+            <div className="muted-note" style={{ marginBottom: 6 }} data-testid={`mission-cascade-badge-${m.id}`}>
+              Cierre en curso ({nodeCascade.completedNodes}/{nodeCascade.totalNodes} ·{' '}
+              {nodeProgress?.phase ?? nodeCascade.phase ?? 'RUNNING'})
+              {nodeProgress?.lastReason ? ` · ${nodeProgress.lastReason}` : ''}
+            </div>
+          )}
+          {!nodeCascade && hasUncertainSpend && (
+            <div className="muted-note" style={{ marginBottom: 6 }} data-testid={`mission-review-badge-${m.id}`}>
+              Operación incierta pendiente de revisión (acciones protegidas hasta conciliar).
+            </div>
+          )}
 
           <div className="mission-card__metrics">
             <div>
@@ -1439,11 +1964,13 @@ export function App() {
               disabled={!canDelegate}
               onClick={() => openDelegateModal(m)}
               title={
-                !m.policy.mayDelegate
-                  ? 'Delegation disabled by policy'
-                  : m.depth >= m.policy.maxDepth
-                    ? 'Max depth reached'
-                    : 'Delegate sub-missions'
+                isClosingCascade
+                  ? 'Cierre en cascada en curso'
+                  : !m.policy.mayDelegate
+                    ? 'Delegation disabled by policy'
+                    : m.depth >= m.policy.maxDepth
+                      ? 'Max depth reached'
+                      : 'Delegate sub-missions'
               }
             >
               Delegate
@@ -1463,7 +1990,7 @@ export function App() {
               disabled={!canClose || closingId === m.id}
               onClick={() => void handleCloseMission(m, 'sponsored')}
             >
-              {closingId === m.id ? 'Closing…' : 'Close'}
+              {closingId === m.id || isClosingCascade ? 'Closing…' : 'Close'}
             </button>
           </div>
         </div>
@@ -2150,8 +2677,10 @@ export function App() {
           {renderPendingSettlements()}
         </section>
 
-        {/* Center/Right Column: Mission Hierarchy Tree + Exposure & Operations */}
+        {/* Center/Right Column: Active Cascades + Mission Hierarchy Tree + Exposure & Operations */}
         <section className="column-stack">
+          {renderActiveCloseCascades()}
+          {renderReviewOperations()}
           <div className="panel">
             <div className="panel-header">
               <h2>Mission Hierarchy Tree</h2>

@@ -31,6 +31,7 @@ export type CloseEvidence =
 export type OutputStateSnapshot = {
   state: 'UNSPENT' | 'SPENT' | 'UNKNOWN';
   utxo: ChainUtxo | null;
+  consumedByTx?: string | null;
 };
 
 const IN_FLIGHT_STATES: ReadonlySet<string> = new Set(['SIGNED', 'SUBMITTED', 'UNKNOWN']);

@@ -41,6 +41,7 @@ import {
   type KeyRootCipher,
 } from '../storage/index.js';
 import { createApp } from './app.js';
+import type { CascadeCoordinator } from './cascade-coordinator.js';
 
 const ORG_B_TREASURY_ADDRESS =
   'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq000023';
@@ -384,16 +385,31 @@ export async function startServer(): Promise<void> {
     ...(keyring ? { keyring } : {}),
   });
 
+  const coordinator = (app as { cascadeCoordinator?: CascadeCoordinator }).cascadeCoordinator;
+
   const server = app.listen(port, host, () => {
     console.log(
       `[agent-leash-api] listening on http://${host}:${port} (mode=${mode}, network=${network}, db=${dbPath})`,
     );
+    coordinator?.start();
+    void coordinator?.tick().catch((err: unknown) => {
+      console.error(
+        `[agent-leash-api] initial cascade recovery tick failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
   });
 
+  let shuttingDown = false;
   const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     server.close(() => {
-      store.close();
-      process.exit(0);
+      void Promise.resolve(coordinator?.stop())
+        .catch(() => {})
+        .finally(() => {
+          store.close();
+          process.exit(0);
+        });
     });
   };
 

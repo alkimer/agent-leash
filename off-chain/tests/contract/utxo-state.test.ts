@@ -80,12 +80,30 @@ describe('T07 — historical vs. unspent outputs (real provider)', () => {
 
         const state = await provider.getOutputState(ref);
         expect(state.state satisfies OutputState).toBe('SPENT');
+        expect(state).toMatchObject({ consumedByTx: SPENDER });
 
         // The live reads must not surface a spent output, i.e. no phantom balance.
         expect(await provider.getUnspentOutput(ref)).toBeNull();
         expect(await provider.getUtxo(ref)).toBeNull();
       },
     );
+  });
+
+  it('normalizes the spending hash for comparison and never attributes an invalid hash', async () => {
+    for (const raw of [SPENDER.toUpperCase(), 'incomplete']) {
+      await withStubbedFetch(
+        { [`/txs/${TX}/utxos`]: () => ({ status: 200, body: txOutputs(raw) }) },
+        async (provider) => {
+          const state = await provider.getOutputState({ txHash: TX, outputIndex: 0 });
+          if (raw === 'incomplete') {
+            expect(state.state).toBe('UNKNOWN');
+            expect(state.consumedByTx).toBeUndefined();
+          } else {
+            expect(state).toMatchObject({ state: 'SPENT', consumedByTx: SPENDER });
+          }
+        },
+      );
+    }
   });
 
   it('reports UNSPENT when the adapter answers consumed_by_tx: null', async () => {

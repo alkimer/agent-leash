@@ -141,6 +141,7 @@ function exposureFor(missions: MissionView[]): ExposureResponse {
 }
 
 export type PayCall = { missionId: string; body: Record<string, unknown> };
+export type CloseCall = { missionId: string; body: Record<string, unknown> };
 
 export type MockServer = {
   fetch: typeof fetch;
@@ -152,10 +153,12 @@ export type MockServer = {
     missionsByOrg: Record<string, MissionView[]>;
     providers: ProviderRecord[];
     operations: Record<string, Operation>;
+    cascades?: import('../types').CascadeProgress[];
     /** Gate per organization, to deliver mission responses out of order. */
     hold: Record<string, Promise<void> | undefined>;
     /** What POST /pay answers. Default: CONFIRMED. */
     onPay: (call: PayCall) => Promise<Operation> | Operation;
+    onClose?: (call: CloseCall) => Promise<Operation> | Operation;
   };
 };
 
@@ -234,6 +237,29 @@ export function createMockServer(init: {
         return ok(exposureFor(server.state.missionsByOrg[orgId] ?? []));
       }
       if (path === '/api/operations') return ok(Object.values(server.state.operations));
+      if (path === '/api/close-cascades') return ok(server.state.cascades ?? []);
+      if (path === '/api/operations/review') {
+        const activeIds = new Set<string>();
+        for (const c of server.state.cascades ?? []) {
+          if (c.cascadeId) activeIds.add(c.cascadeId);
+          for (const n of c.nodes ?? []) activeIds.add(n.operationId);
+        }
+        const requiresReview: Operation[] = [];
+        const historicalUnsubmitted: Operation[] = [];
+        for (const op of Object.values(server.state.operations)) {
+          if (activeIds.has(op.operationId)) continue;
+          if (!['CREATED', 'SIGNED', 'SUBMITTED', 'UNKNOWN'].includes(op.paymentState)) continue;
+          const isUncertain =
+            Boolean(op.txHash) ||
+            op.paymentState === 'SIGNED' ||
+            op.paymentState === 'SUBMITTED' ||
+            (op.kind !== 'CLOSE' && op.paymentState === 'UNKNOWN') ||
+            (op.kind === 'CLOSE' && op.paymentState === 'UNKNOWN' && Boolean(op.result?.reconciliation?.required));
+          if (isUncertain) requiresReview.push(op);
+          else if (op.kind === 'CLOSE') historicalUnsubmitted.push(op);
+        }
+        return ok({ requiresReview, historicalUnsubmitted });
+      }
       if (path.startsWith('/api/operations/')) {
         const id = decodeURIComponent(path.slice('/api/operations/'.length));
         const op = server.state.operations[id];
@@ -253,6 +279,23 @@ export function createMockServer(init: {
       };
       server.payCalls.push(call);
       const op = await server.state.onPay(call);
+      server.state.operations[op.operationId] = op;
+      return ok(op);
+    }
+
+    const closeMatch = /^\/api\/missions\/([^/]+)\/close$/.exec(path);
+    if (method === 'POST' && closeMatch) {
+      const missionId = decodeURIComponent(closeMatch[1]!);
+      const call = { missionId, body: body ?? {} };
+      const op = server.state.onClose
+        ? await server.state.onClose(call)
+        : operation({
+            operationId: String(call.body.operationId),
+            kind: 'CLOSE',
+            missionId,
+            paymentState: 'CONFIRMED',
+            txHash: 'd'.repeat(64),
+          });
       server.state.operations[op.operationId] = op;
       return ok(op);
     }
