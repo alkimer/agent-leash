@@ -580,6 +580,9 @@ export type CustodyWallet = {
   createdAt: string;
   confirmedLovelace: Lovelace | null;
   utxoCount: number | null;
+  missionId?: string | null;
+  missionName?: string | null;
+  missionStatus?: string | null;
 };
 
 export type CustodyWalletsView = {

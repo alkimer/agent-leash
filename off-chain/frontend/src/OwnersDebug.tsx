@@ -665,7 +665,7 @@ const ROLE_LABELS: Record<string, string> = {
   distributor: 'Distributor · stock para recargas',
   treasury: 'Treasury · ADA disponibles',
   sponsor: 'Sponsor · fees + collateral',
-  agent: 'Agente · solo firma',
+  agent: 'Misión · solo firma',
   'smoke-owner': 'Smoke · cliente de prueba',
   'smoke-sponsor': 'Smoke · sponsor de prueba',
   'smoke-agent': 'Smoke · agente de prueba',
@@ -722,7 +722,10 @@ export function RealWalletsInventory({
     );
   }
 
-  const wallets = data?.wallets ?? [];
+  const allWallets = data?.wallets ?? [];
+  const wallets = allWallets.filter(
+    (w) => !(w.holder === 'client' && w.role === 'agent' && w.missionStatus !== 'ACTIVE'),
+  );
   const groups = new Map<string, CustodyWallet[]>();
   for (const w of wallets) {
     const key = w.holder === 'agent-leash' ? '__agent-leash' : (w.orgId ?? '?');
@@ -773,6 +776,7 @@ export function RealWalletsInventory({
                 <thead>
                   <tr>
                     <th>Rol</th>
+                    {!isHouse && <th>Misión</th>}
                     <th>Dirección</th>
                     <th>Clave (raíz · ruta)</th>
                     <th>Saldo</th>
@@ -786,6 +790,9 @@ export function RealWalletsInventory({
                         {ROLE_LABELS[w.role] ?? w.role}
                         {w.role === 'agent' && <div className="muted-note">{w.walletRef}</div>}
                       </td>
+                      {!isHouse && (
+                        <td>{w.role === 'agent' ? (w.missionName || w.missionId || '—') : '—'}</td>
+                      )}
                       <td>
                         <a href={explorer(w.address)} target="_blank" rel="noreferrer" title={w.address}>
                           <code>{truncateMiddle(w.address, 14, 8)}</code>

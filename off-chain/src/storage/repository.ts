@@ -310,6 +310,9 @@ export interface CustodyWalletRecord {
   address: string;
   keyHash: string;
   createdAt: string;
+  missionId?: string | null;
+  missionName?: string | null;
+  missionStatus?: string | null;
 }
 
 function rowToHouseWallet(r: Record<string, unknown>): HouseWalletRecord {
@@ -1998,24 +2001,65 @@ export class SqliteMissionStore implements MissionStorePort {
 
   /** Every real wallet (seed in key_roots) with its holder. Never returns seeds. */
   listCustodyWallets(network: Network): CustodyWalletRecord[] {
+    const activeMissions = this.database
+      .prepare(
+        `SELECT id, name, status, agent_pkh, agent_id
+         FROM missions
+         WHERE status = 'ACTIVE'
+         ORDER BY observed_at DESC`,
+      )
+      .all() as Array<{
+      id: string;
+      name: string | null;
+      status: string;
+      agent_pkh: string;
+      agent_id: string | null;
+    }>;
+
+    const byPkh = new Map<string, Array<{ id: string; name: string | null; status: string }>>();
+    const byAgentId = new Map<string, Array<{ id: string; name: string | null; status: string }>>();
+    for (const m of activeMissions) {
+      byPkh.set(m.agent_pkh, [...(byPkh.get(m.agent_pkh) ?? []), m]);
+      if (m.agent_id) {
+        byAgentId.set(m.agent_id, [...(byAgentId.get(m.agent_id) ?? []), m]);
+      }
+    }
+
     return (
       this.database
         .prepare(`SELECT * FROM custody_wallets WHERE network = ? ORDER BY holder, org_id, role, created_at`)
         .all(network) as Record<string, unknown>[]
-    ).map((r) => ({
-      network: r.network as Network,
-      holder: r.holder as 'agent-leash' | 'client',
-      orgId: (r.org_id as string | null) ?? null,
-      role: r.role as string,
-      walletRef: r.wallet_ref as string,
-      rootRef: r.root_ref as string,
-      accountIndex: Number(r.account_index),
-      derivationPath: r.derivation_path as string,
-      addressKind: r.address_kind as 'enterprise' | 'base',
-      address: r.address as string,
-      keyHash: r.key_hash as string,
-      createdAt: r.created_at as string,
-    }));
+    ).map((r) => {
+      const role = r.role as string;
+      const walletRef = r.wallet_ref as string;
+      const keyHash = r.key_hash as string;
+      const matched =
+        role === 'agent' ? (byPkh.get(keyHash) ?? byAgentId.get(walletRef) ?? []) : [];
+      const missionNames = Array.from(
+        new Set(matched.map((m) => m.name || m.id)),
+      );
+      return {
+        network: r.network as Network,
+        holder: r.holder as 'agent-leash' | 'client',
+        orgId: (r.org_id as string | null) ?? null,
+        role,
+        walletRef,
+        rootRef: r.root_ref as string,
+        accountIndex: Number(r.account_index),
+        derivationPath: r.derivation_path as string,
+        addressKind: r.address_kind as 'enterprise' | 'base',
+        address: r.address as string,
+        keyHash,
+        createdAt: r.created_at as string,
+        ...(role === 'agent'
+          ? {
+              missionId: matched[0]?.id ?? null,
+              missionName: missionNames.length > 0 ? missionNames.join(', ') : null,
+              missionStatus: matched[0]?.status ?? null,
+            }
+          : {}),
+      };
+    });
   }
 
   getKeyRoot(network: Network, rootRef: string): string | null {
