@@ -1,71 +1,61 @@
 # Agent-Leash
 
-**A budget leash for autonomous agents: a client locks a budget on Cardano, and an AI agent can spend it only within rules the on-chain validator enforces — per-payment cap, recipient allowlist, expiry, delegation depth — and can never redirect the remainder.**
+**Financial autonomy without losing control.**
 
-## The problem
+*Autonomía financiera sin perder el control.*
 
-Giving an autonomous agent a payment method today means giving it a key, an API key or a
-card, and trusting prompt-level instructions to hold. Nothing stops a confused or
-compromised agent from paying the wrong party, paying the wrong amount, or draining the
-account. Reviewing every payment by hand removes the point of autonomy.
+At **Neurentia**, we built Agent-Leash so you can give an AI agent a budget on Cardano and decide in advance how it can spend it. The agent can pay approved recipients, delegate part of the budget to other agents and return unused funds when it finishes. The same rules apply regardless of the model or framework running the agent.
 
-Agent-Leash replaces that trust with **budget-scoped authority enforced by a validator**. A
-client locks tADA at a script address with a datum that states the rules. A per-mission key
-can spend from it — a cap per payment, a closed recipient allowlist, an expiry, and the
-right to split the budget into *stricter* child missions for sub-agents. The agent decides
-*when* it is done and can close its own mission; it can never decide *where* the money goes,
-because the return address lives in the datum
-([ADR-003](docs/adr/ADR-003-autocierre-de-mision.md) §2.3).
+[Run locally](#run-locally) · [See the preprod transactions](#preprod-evidence) · [Explore the protocol](spec/mission.md) · [Read Neurentia’s pitch in Spanish](docs/pitch/PITCH.md)
 
-> ### Honest status · read this first
->
-> - **Cardano `preprod` testnet only.** Mainnet is prohibited in this MVP. No real value moves.
-> - **Custodial MVP.** Agent-Leash holds the client's keys ([ADR-001](docs/adr/ADR-001-modelo-custodio.md)).
->   Preprod stores encrypted roots in SQLite and requires an external encryption key.
->   Hardware-backed custody, key rotation and independent review remain prerequisites for real value.
-> - **x402 is not operational.** The `purchase` path returns `X402_DISABLED` and is disabled
->   for this delivery. The provider catalogue is a registry, not a marketplace.
-> - **The in-memory chain is a simulator**, not Cardano. Results from `CHAIN_MODE=memory`
->   are not chain evidence.
-> - See [Limitations](#limitations) for the full list. Nothing below is claimed as verified
->   unless a command or a transaction hash backs it.
+## Would you let an AI agent do your shopping?
 
----
+> “Buy three litres of milk, two kilos of beef, rice and cleaning supplies. Compare supermarket offers, use the discounts and arrange delivery for tomorrow morning. Keep the total under 100,000 pesos.”
 
-## Quick start — one command (RT-11)
+How much access to your money would you give that assistant? A pricing error could blow the budget. A prompt injection on a product page could tell it to pay a different account.
 
-From the repository root:
+**An agent’s decisions can be probabilistic. Its financial limits should be deterministic.**
+
+With Agent-Leash, the shopping assistant still chooses the offers. You define a **mission** with a total budget, a limit per payment, approved recipient addresses and a deadline. You can let one agent handle groceries and another handle cleaning supplies. Each gets a share of the original budget and can only keep or tighten the parent’s spending rules.
+
+If the assistant tries to pay an unlisted address, the Cardano validator rejects the transaction. If it buys the wrong item from an approved store within budget, the payment can still succeed. The contract checks payment terms. The shopping application must check the order.
+
+The shopping request illustrates the use case. **The MVP runs on Cardano preprod with test ADA (tADA)** and uses custodial keys. It does not process pesos, integrate with supermarkets or settle purchases through x402. Mainnet is disabled.
+
+## Why Cardano?
+
+The Cardano Developer Portal describes [spending control](https://developers.cardano.org/x402/#spending-control) as a use case for holding a budget in a smart contract. Agent-Leash extends that idea to a tree of agents. Each mission has its own locked balance and policy. Delegating funds reduces the parent’s balance, and every payment or delegation must satisfy the validator.
+
+**A completed example on preprod** is the [NAVIDAD-2026 mission tree](docs/actividades/al-10-cascada-asincrona-durable-2026-12-12.md). Across eight closures, the Treasury received 150 tADA back and the service revoked eight mission credentials. The [final root transaction](https://preprod.cardanoscan.io/transaction/ac32d79a7ae7e2cb7b4a3a707c61a69d1b32c4d6991ae170e82b082e84acd936) returned the last 80 tADA.
+
+## Run locally
+
+From the repository root on Linux, with Node.js 22+, npm, `just`, `curl` and `setsid` installed, run
 
 ```bash
 just frontend
 ```
 
-That single command prepares everything a clean clone needs and then reports availability:
+Open the [dashboard](http://127.0.0.1:5173) and check [API health](http://127.0.0.1:3001/api/health). With no configuration, you get a local simulator. The launcher installs missing dependencies, bundles the committed blueprint, checks the ports and verifies the API’s network and mode. It starts the API and web app. MCP runs separately.
 
-1. checks prerequisites (Node.js >= 22, npm, curl);
-2. installs backend and frontend dependencies if they are missing or stale;
-3. **generates `off-chain/src/blueprint.generated.ts`** with the project's own recipe
-   (`npm run bundle-blueprint`) — that module is a build artifact, is not in Git, and the
-   chain codec imports it, so without this step a fresh clone cannot start at all;
-4. validates the chain mode and **fails closed** on an unknown value (never silently falls
-   back to the simulator);
-5. checks for the blueprint, provider key and external custody encryption configuration in `preprod`,
-6. checks that the ports are free **without killing any process it did not start**;
-7. waits for `/api/health` and verifies the API reports the **expected network and mode**
-   before announcing that the stack is up.
+- Use the **client portal** (RT-10) to create a root mission, set a payment cap and maximum delegation depth, inspect Treasury and Sponsor balances and follow the mission tree.
+- Use the **operator dashboard** to inspect wallets, payments, operations and fees. Follow a pending close by its operation ID.
+- Run `just frontend-status` to check the processes or `just frontend-stop` to stop them. Logs are in `logs/api.log` and `logs/frontend.log`. Set `PORT` or `WEB_PORT` to change ports.
 
-```
-API        http://127.0.0.1:3001        (REST; /api/health)
-Dashboard  http://127.0.0.1:5173        (Vite dev server, proxies /api to the API)
-Stop       just frontend-stop           (stops only what it started)
-Status     just frontend-status
-Logs       tail -f logs/api.log logs/frontend.log
+### Try a mission without funding a wallet
+
+After the launcher installs dependencies, run this in a second terminal from the repository root.
+
+```bash
+cd off-chain
+CHAIN_MODE=memory npx tsx src/cli/demo.ts
 ```
 
-Override ports with `PORT=` / `WEB_PORT=`. If a port is taken by a foreign process the
-command aborts and names the PID instead of killing it.
+The demo starts with 100 tADA, allocates 40, 30 and 10 to three children and keeps 20 at the root. One child delegates 15 to a grandchild. After three payments the five missions hold **88 tADA** in total. Look for six rejected operations, including an over-limit payment and an attempt to widen a child’s policy.
 
-### Prerequisites
+The CLI uses its own in-memory database and exercises individual transactions. Its root close leaves children active. To see the **automatic branch closure** that the API coordinates, run the [Yaci integration test](#build-and-test) or follow the [preprod example](#preprod-evidence).
+
+### Prerequisites and tested versions
 
 | Tool | Version used | Needed for |
 |---|---|---|
@@ -90,7 +80,7 @@ cp .env.example .env
 
 | Variable | Meaning |
 |---|---|
-| `CHAIN_MODE` | `memory` (simulator, default), `yaci` (local devnet), `preprod` (real network). Any other value aborts the start. `mainnet` is rejected. |
+| `CHAIN_MODE` | `memory` (simulator, default), `yaci` (local devnet), `preprod` (public testnet). Any other value aborts the start. `mainnet` is rejected. |
 | `NETWORK` | `devnet` or `preprod`; must agree with `CHAIN_MODE`. |
 | `HOST` / `PORT` | API bind address. The dev proxy and the launcher read the same two keys. |
 | `DEMETER_API_KEY` | **Externally supplied** preprod provider key (RT-13). Never committed, never printed. |
@@ -101,45 +91,36 @@ cp .env.example .env
 
 Start with the default simulator to check the dashboard. Use a separate installation and database for preprod. Set `CHAIN_MODE=preprod`, `NETWORK=preprod`, `DEPLOYMENT_MANIFEST=./config/preprod.json`, a persistent `DB_PATH`, your preprod `INDEXER_URL` and provider key. Set `KEY_ROOT_SECRET_FILE` to the absolute path of the external custody key file, readable only by its owner (0600).
 
-For an existing installation, restore the matching external key. Replacing it prevents access to the encrypted roots. For a new installation, generate a random 32-byte key outside the repository and keep a separate offline copy. Never share custodial wallets between two running installations.
+For an existing installation, restore the matching external key. Replacing it prevents access to the encrypted roots. For a new installation, generate a random 32-byte key encoded as hexadecimal outside the repository and keep a separate offline copy. Never share custodial wallets between two running installations.
 
 Run `just frontend`. When prompted locally, enter the operator credential configured via `API_AUTH_TOKEN` or generated at `data/private/preprod/admin-api-token`. The credential is held in browser memory until sign-out or reload. Never paste a provider key or custody key into the dashboard. A funded test Treasury and Sponsor are required to execute transactions. Use the Yaci integration command below for a disposable end-to-end run.
 
 ---
 
-## Mission flow
+## How a mission works
 
-```
-  Client (custodial Treasury)                Agent (per-mission key)             Sponsor
-          │                                           │                             │
-          │ 1. CreateRoot ───────────────────────────────────────────────────────▶  │ pays fees
-          │    locks budget + mints 1 mission token at the script address            │ + collateral
-          │                                           │                             │
-          │                       2. Pay ─────────────▶ recipient on the allowlist, ≤ cap
-          │                                           │
-          │                       3. Delegate ────────▶ child missions with STRICTER rules
-          │                                           │   (new token each, depth+1)
-          │                                           │
-          │ 4. Close ◀──────────── or self-close ─────┤ remainder always returns to
-          │    token burned        (ADR-003)          │ owner_return_address in the datum
-```
+| Action | Who initiates it | Effect |
+|---|---|---|
+| `CreateRoot` | Client | The Treasury locks the budget. The contract records the policy and return address and mints a unique mission token. |
+| `Pay` | Authorised client or agent | The agent key signs a payment to an approved address. The validator checks the amount, deadline and remaining balance. |
+| `Delegate` | Authorised client or agent | A parent with delegation enabled can allocate funds to 1–4 children per transaction, up to depth 4. Each inherits the return address. |
+| `Close` | Client or the mission’s own agent | The service closes open descendants first. Each confirmed closure burns that mission’s token, returns its remaining funds and triggers credential revocation. |
 
-- **One mission input per transaction.** The service closes the subtree from leaves to root.
-  Each confirmed node burns one token, returns funds to its fixed beneficiary and revokes its
-  credential. An uncertain child pauses its ancestors. An asynchronous request returns HTTP 202
-  while work remains. Follow the same UUID with `get_operation` or `GET /api/operations/:operationId`.
-  See [ADR-003 §2.2](docs/adr/ADR-003-autocierre-de-mision.md).
-- **Self-close is deliberate** and is the product's differentiator: an autonomous agent
-  finishes its own mission without a human in the loop, while the destination of the funds
-  stays fixed by the datum.
-- Protocol specification: [`spec/mission.md`](spec/mission.md) (validator rules and
-  invariants) and [`spec/clients.md`](spec/clients.md) (credentials and custody).
+The **on-chain token** identifies a mission. The **API credential** lets an agent request actions. The service holds the signing keys. In a sponsored transaction the Sponsor supplies fee inputs and collateral.
 
-### Invariants — one single numbering
+### Autonomous closure and recovery
 
-`spec/mission.md` is the only authoritative numbering. Code and demos refer to these ids — the
-CLI demo's negative checks are labelled `NEG-1…NEG-6` and each one names the spec invariant it
-exercises, so no second numbering exists:
+An agent can finish when its objective is complete or it cannot continue. Its credential can target only its own mission. Closing that mission also closes its open descendants. The agent cannot select a child, parent, sibling or another organisation’s mission as a separate close target.
+
+1. The service checks the caller’s authority and plans the branch from the leaves up. The custodial owner key signs each close. The return address is fixed in the original mission data.
+2. Each transaction consumes one mission. Confirmed closures stand even if a later node stalls. An uncertain child pauses its ancestors while the coordinator checks the chain.
+3. With `async: true`, a pending request returns HTTP 202. Follow the same UUID with `GET /api/operations/:operationId` or MCP `get_operation`. The coordinator can resume after a restart. Once a mission credential is revoked, its authorised client can still check the outcome.
+
+Expiry stops payments and delegation. The remaining balance stays locked until closure. See [ADR-003](docs/adr/ADR-003-autocierre-de-mision.md) and the [client access model](spec/clients.md).
+
+### Validator invariants
+
+The IDs below follow [the mission specification](spec/mission.md). The CLI labels its negative checks `NEG-1` through `NEG-6` and names the relevant invariant in each result.
 
 | Id | Invariant |
 |---|---|
@@ -149,12 +130,7 @@ exercises, so no second numbering exists:
 | INV-04 | Payments respect cap, allowlist and expiry. |
 | INV-05 | Exact lovelace conservation in Pay/Delegate; full return on Close. |
 | INV-06 | Token identity: one token per mission, minted and burned exactly once. |
-| INV-07 | An agent can never be its own payee (ADR-001 D1). |
-
-`npx tsx src/cli/demo.ts` prints, for example,
-`[PASS] NEG-2 / INV-04 (Amount > cap): rejected (MAX_PAYMENT_EXCEEDED)`.
-
----
+| INV-07 | The mission’s own agent key is excluded from the recipient list (ADR-001 D1). |
 
 ## Architecture and trust model
 
@@ -173,21 +149,7 @@ agent-leash/
 └── docs/          ADRs, deployment, guides (mostly Spanish)
 ```
 
-**What the chain enforces** (cannot be bypassed by the API, the UI or an agent): single
-authentic mission input, per-payment cap, recipient allowlist, expiry, delegation that only
-narrows policy, depth limit, exact value conservation, one-token-per-mission minting and
-burning, and the agent-is-not-payee rule.
-
-**What the off-chain service enforces** (and therefore must be trusted): authorization of
-each API/MCP call, custody of client keys, idempotency of operations, and bookkeeping.
-A defect here cannot move funds outside the datum's rules, but it can refuse service or
-mis-record state.
-
-**What is explicitly trusted today:** Agent-Leash as custodian of client Treasury, Sponsor,
-per-mission and Distributor keys. That is the central limitation of the MVP, see
-[ADR-001](docs/adr/ADR-001-modelo-custodio.md).
-
----
+The Aiken validator checks spending rules against the mission data stored on Cardano. The service authenticates callers, manages signing keys, assigns a fresh agent key to each mission and tracks operations in SQLite. The [protocol specification](spec/mission.md) maps each guarantee to its enforcement layer.
 
 ## Deployed contract on preprod (RT-09)
 
@@ -199,7 +161,7 @@ per-mission and Distributor keys. That is the central limitation of the MVP, see
 | Blueprint hash | `eea25dbd13e4c1d2f98edf51d10118a7dd34fd530ab621b600b1b9079c7c39c0` |
 | Manifest | [`config/preprod.json`](config/preprod.json) |
 
-**Verified on 12/12/2026 against the compiled artifact**, not just copied from a document:
+The team verified the compiled artifact on 12 December 2026.
 
 - `just build` with Aiken `v1.1.24+bacbeb3` on a clean clone produces a `blueprint/plutus.json`
   that is **byte-identical** to the committed one (`sha256 3d417881…79799`) — the build is
@@ -213,38 +175,35 @@ per-mission and Distributor keys. That is the central limitation of the MVP, see
 > `blueprintHash` uses the JSON serialization digest. The byte-for-byte comparison
 > above uses the SHA-256 of the file produced by the Aiken build.
 >
-> The validator includes INV-07 (an agent can never be its own payee), introduced by
+> The validator includes INV-07 (the agent key is excluded from its own mission’s payees), introduced by
 > [ADR-001](docs/adr/ADR-001-modelo-custodio.md) D1.
 
-## On-chain evidence (RT-08)
+## Preprod evidence
 
-Verified against preprod on 12/12/2026 via a Demeter provider; every transaction below
-exists with `valid_contract = true`.
+These transactions come from several runs on the script above (RT-08). The team verified their contract validity through Demeter on 12 December 2026.
 
 | Step | Block | Fee (tADA) | Transaction |
 |---|---|---|---|
-| CreateRoot — locks budget, mints 1 mission token | 5517022 | 0.59–0.60 | [`e0cdb2a5…b1fdf`](https://preprod.cardanoscan.io/transaction/e0cdb2a5048ee0bf8dd73298ade18c28a85e5754d742ff5becc7aa9b993b1fdf) |
-| Pay — agent pays an allowlisted recipient | 5517023 | 0.59–0.60 | [`37d9fd78…eda8f`](https://preprod.cardanoscan.io/transaction/37d9fd787cf8c487aca8ec8efe315d82f8c65a308e02fd27ffd9927eb74eda8f) |
+| CreateRoot — locks budget, mints 1 mission token | 5517022 | 0.595557 | [`e0cdb2a5…b1fdf`](https://preprod.cardanoscan.io/transaction/e0cdb2a5048ee0bf8dd73298ade18c28a85e5754d742ff5becc7aa9b993b1fdf) |
+| Pay — agent pays an allowlisted recipient | 5517023 | 0.593706 | [`37d9fd78…eda8f`](https://preprod.cardanoscan.io/transaction/37d9fd787cf8c487aca8ec8efe315d82f8c65a308e02fd27ffd9927eb74eda8f) |
 | **Delegate — mints 4 child mission tokens** | 5518613 | 1.087024 | [`c892b0ff…97995`](https://preprod.cardanoscan.io/transaction/c892b0ff02059df54f50c7a93257b008a80e4d0f56e88e966824d258f9e97995) |
 | **Delegate — mints 3 child mission tokens** | 5518615 | 0.969898 | [`34246653…eb3e6`](https://preprod.cardanoscan.io/transaction/34246653f6a948f0fbf6dbabad8540a160e4e73c2a6da9a12e9fdcf0c60eb3e6) |
-| Close — remainder returns to the Treasury, token burned | 5517024 | 0.59–0.60 | [`e70433b1…05345`](https://preprod.cardanoscan.io/transaction/e70433b158f110514991778c4532cf7e911ef087369848e089b332f4b3605345) |
+| Close — remainder returns to the Treasury, token burned | 5517024 | 0.598424 | [`e70433b1…05345`](https://preprod.cardanoscan.io/transaction/e70433b158f110514991778c4532cf7e911ef087369848e089b332f4b3605345) |
 | Recovery CLI — closes a mission without API or database, token burned | 5517038 | 0.59–0.60 | [`2bfc5c8e…2189e`](https://preprod.cardanoscan.io/transaction/2bfc5c8e96f4406f58d123a5f224823a26a761233035aa2c7fa0641099c2189e) |
 
-**Delegation is the differentiator**: the two transactions above split a budget into 4 and 3
-child missions, each with its own token, its own key and strictly narrower rules.
+### Closing a branch on preprod
 
-**Evidence and scope**
+The two delegations above created seven children under NAVIDAD-2026. Five nodes had already closed when the team requested closure of the remaining branch. The last three transactions took about 126 seconds in total.
 
-- The smoke and recovery CLI runs above demonstrate ledger behavior. The [NAVIDAD-2026
-  follow-up](docs/actividades/al-10-cascada-asincrona-durable-2026-12-12.md) records eight
-  closed missions and 150 tADA returned. Five nodes had already closed when the last
-  three-node cascade ran. The service revoked all eight mission credentials.
-- The dashboard and MCP integration have separate automated tests. A transaction hash
-  alone does not establish which user interface submitted it.
-- The CreateRoot/Pay/Close run used a 5 tADA budget, a 2 tADA per-payment cap and a 1 tADA
-  payment. The in-memory simulator **rejects that same 1 tADA payment** because it applies a
-  fixed 1.5 tADA minimum (`off-chain/src/chain/builder.ts`); use >= 1.5 tADA when replaying
-  the example against `CHAIN_MODE=memory`.
+| Mission | Block | Returned to Treasury | Fee | Transaction |
+|---|---:|---:|---:|---|
+| Heladera | 5521213 | 10 tADA | 0.592348 tADA | [bc4be66c…](https://preprod.cardanoscan.io/transaction/bc4be66c9f2fdd2df2cbf32252250858fd18df18f21654e2d212e3148a36a4b6) |
+| Licuadora | 5521216 | 10 tADA | 0.591917 tADA | [f821e12b…](https://preprod.cardanoscan.io/transaction/f821e12b27ae07a99ac7dc21dd2cb62366ca66f64842ef0a3fe796d03179b64b) |
+| Root | 5521217 | 80 tADA | 0.591856 tADA | [ac32d79a…](https://preprod.cardanoscan.io/transaction/ac32d79a7ae7e2cb7b4a3a707c61a69d1b32c4d6991ae170e82b082e84acd936) |
+
+The [closure record](docs/actividades/al-10-cascada-asincrona-durable-2026-12-12.md) documents the eight credential revocations and the 150 tADA returned across all eight closures. Transaction hashes establish ledger activity. The dashboard and MCP have separate integration tests.
+
+The separate CreateRoot/Pay/Close run used a 5 tADA budget, a 2 tADA per-payment cap and a 1 tADA payment. When replaying it in the simulator, use at least 1.5 tADA for the payment because the [simulated builder](off-chain/src/chain/builder.ts) uses a fixed minimum.
 
 <details><summary>Earlier run on a previous script version (before INV-07)</summary>
 
@@ -257,26 +216,13 @@ These do **not** correspond to the script in the table above.
 
 ---
 
-## Frontend and authorized access (RT-10)
+## Build and test
 
-The dashboard is a React + Vite application in `off-chain/frontend/`. It shows the client's
-wallets, missions, delegation tree, operations and fees, and drives CreateRoot / Pay /
-Delegate / Close against the API.
-
-Run it locally with `just frontend` (above); it connects to whichever network `.env`
-selects, and the launcher refuses to announce it as ready unless the API reports the
-expected network.
-
-**Evaluator access.** The local dashboard can use an explicit operator credential.
-For a hosted demo the team must separately verify the deployment's access controls before
-sharing a URL or issuing credentials. See [deployment guide](docs/deploy-vps.md).
-Do not assume that building this repository changes an existing reverse proxy.
-
----
-
-## Build and test (RT-05, RT-06, RT-07)
+For a clean clone, install both sets of dependencies first. The following commands cover RT-05 through RT-07.
 
 ```bash
+(cd off-chain && npm ci)
+(cd off-chain/frontend && npm ci)
 just build    # Aiken validators → blueprint/plutus.json, then the off-chain library
 just test     # blueprint, Aiken tests, off-chain suite, then the devnet integration test
 ```
@@ -284,12 +230,12 @@ just test     # blueprint, Aiken tests, off-chain suite, then the devnet integra
 Narrower targets: `just build-on-chain`, `just test-on-chain`, `just build-off-chain`,
 `just test-off-chain`, `just test-integration` (needs Docker + Yaci DevKit).
 
-Reproducing the off-chain suite without a local indexer:
+To run the backend and dashboard checks without a local indexer, start at the repository root.
 
 ```bash
-cd off-chain && CHAIN_MODE=memory INDEXER_URL= npx vitest run --reporter=basic
-npm run typecheck
-CHAIN_MODE=memory npx tsx src/cli/demo.ts   # end-to-end walkthrough on the simulator
+CHAIN_MODE=memory INDEXER_URL= just test-off-chain
+(cd off-chain && npm run typecheck)
+(cd off-chain/frontend && npm run build)
 ```
 
 Validator tests written by the team live in `on-chain/lib/mission/*.ak` and
@@ -299,13 +245,16 @@ storage, MCP, the security invariants and the full mission flow.
 
 ### Measured results
 
-The [12 December verification record](docs/actividades/verificacion-p1-2026-12-12.md) identifies
-the tested implementation commit and records build, dashboard, Aiken and Yaci results.
-The run manifest in `devnet/.mission-yaci-run.json` must report `skipped: false`.
-To require a live devnet on a separate integration run, use
-`CARDANO_INIT_REQUIRE_DEVNET=1 just test-integration`.
+The [12 December 2026 verification record](docs/actividades/verificacion-p1-2026-12-12.md) reports the following results for commit `56b5df3` in a clean clone.
 
----
+| Suite | Result |
+|---|---|
+| Aiken | 83 checks, including 5 from the GiftCard example |
+| Backend in memory | 218 passed, 3 skipped |
+| Backend with Yaci | 220 passed, none skipped |
+| Dashboard | 43 passed in each phase |
+
+Run `CARDANO_INIT_REQUIRE_DEVNET=1 just test-integration` to require a live Yaci devnet. Check `devnet/.mission-yaci-run.json` for `skipped: false`. In the recorded run, T22 received HTTP 202 and confirmed both nodes of the asynchronous branch. The validator rejected a payment above the child’s cap. The transaction builder rejected an attempt to close the root with the child’s token.
 
 ## Interfaces
 
@@ -332,23 +281,19 @@ Tokens are shown once, stored only as SHA-256 hashes, and scoped to one organiza
 
 ---
 
-## Team (RT-14)
+## Neurentia and the business model (RT-14, RT-17)
 
-<!-- PENDIENTE RT-14: completar con nombres y correos reales del equipo.
-     No inventar datos. Rellenar una fila por integrante, con el mismo nombre y
-     correo declarados en el formulario oficial del hackathon, y el nombre del equipo. -->
+We’re **Ariel Niz** and **Marco Ustarroz**, the two engineers behind **Neurentia**. We build tools that let AI agents act on behalf of people and businesses. We started this hackathon with little Cardano experience and used AI agents to help build Agent-Leash.
 
-**Team name:** _pending_
+Our first prospective customers are businesses that let agents buy services or supplies. A purchasing team could approve vendors and budgets once, then review payments and recover unused funds across many agents. The value we want to test is how much manual approval work this saves while keeping spending within policy.
 
-| Member | Email | Role |
-|---|---|---|
-| _pending_ | _pending_ | _pending_ |
+We plan to test **SaaS subscriptions per organisation**, optional ADA provisioning and enterprise integration services. A pilot would measure approval time saved, completed missions per customer, network fees, custody costs and support time. Subscriptions and services must cover those costs for the model to be sustainable. Pricing is simulated and commercial demand is unvalidated.
 
-> This block is intentionally unfilled: the delivery front does not have the team's real
-> names and emails and will not invent them. It must be completed, with the same data as the
-> official entry form, before submission.
+A root with four open children needs five close transactions. Using the [preprod samples](#preprod-evidence), creation (0.595557), one payment (0.593706), one four-child delegation (1.087024) and five closes at 0.598424 each total **5.268407 tADA across eight transactions**. This estimate combines different runs. Test ADA has no cash value. Returned funds belong to the client.
 
----
+Our longer-term ambition is to connect buyers, suppliers and financial service providers in the agent economy, much as Mercado Pago connects participants in digital commerce. Our next steps are to validate the business with customers and work with Cardano specialists on production security.
+
+[Read the original Neurentia pitch in Spanish](docs/pitch/PITCH.md).
 
 ## Pre-existing and open-source components (RT-15)
 
@@ -380,42 +325,13 @@ bundled `LICENSE` files). This repository does not yet declare a license of its 
 
 ---
 
-## Limitations
+## Trust and limitations
 
-Stated so that nothing here is oversold:
-
-1. **Custody.** Agent-Leash holds every key; preprod encrypts root seeds in SQLite.
-   KMS/HSM, tested offline recovery and rotation are prerequisites for real
-   value ([ADR-001](docs/adr/ADR-001-modelo-custodio.md) §3.1).
-2. **x402 is not operational.** `purchase` returns `X402_DISABLED` with the flag either way;
-   no verified facilitator, no idempotent service delivery. The provider registry
-   (`off-chain/src/api/providers.ts`) and the sibling `test-services` catalogue are **not** a
-   marketplace, and direct `Pay` is a different mechanism from an x402 purchase.
-   Treasury consolidation is likewise hidden until it has a complete test.
-3. **The simulator is not the chain.** `CHAIN_MODE=memory` approximates fees, minimums
-   (fixed 1.5 tADA) and UTxO behaviour. Only preprod transaction hashes are evidence.
-4. **Parallelism is not measured.** Execution is serialised per mission UTxO; no concurrency
-   figure is claimed because none was measured.
-5. **Recovery.** The close coordinator resumes durable work. Uncertain non-close operations
-   may require `POST /api/operations/:operationId/reconcile`. Check the existing ID before
-   submitting a new intent. Expired missions still require closure.
-6. **Preprod only.** Mainnet needs the P0/P1 items closed, an independent audit and a
-   compliance review.
-7. **Pricing and billing are simulated.** Top-up prices in USD are computed from stored
-   parameters; there is no real charge, invoicing or validated customer.
-8. Open work items are tracked honestly in [`pendings-v1.md`](pendings-v1.md).
-
-## Commercial case (RT-17)
-
-The target customer hypothesis is organisations that delegate purchases or service
-consumption to autonomous agents and need verifiable budgets. Revenue model under
-evaluation: subscription per organisation and/or a fee per operation, with the sponsored
-network fee shown transparently. **These are hypotheses, not validated customers or
-revenue** — no interviews, letters of intent or booked revenue are claimed.
-
-The full commercial case is [`docs/pitch/PITCH.md`](docs/pitch/PITCH.md), where every claim
-is labelled **[measured]**, **[audited]**, **[assumption]** or **[hypothesis]** so a reader
-can tell what was verified from what is still a bet.
+- **Custody.** Agent-Leash holds the Treasury, Sponsor, Distributor and mission keys. Preprod encrypts root seeds in SQLite with an external key. The service controls access to wallets outside the contract. Production use would require stronger key management, recovery and rotation procedures, and independent review. See [ADR-001](docs/adr/ADR-001-modelo-custodio.md).
+- **Spending policy.** The cap applies to each payment. Repeated valid payments can consume the budget. The owner must vet recipient addresses. The validator excludes the mission’s own agent key but cannot identify a second address controlled by the same person.
+- **Settlement.** Operations on the same mission compete for one unspent output. For an uncertain creation, payment or delegation, check the original ID before retrying. The service supports `POST /api/operations/:operationId/reconcile`. The simulator approximates fees and minimum outputs.
+- **Service delivery.** Direct payments work. The provider catalogue is a registry. The `purchase` route returns `X402_DISABLED`. Treasury consolidation has a REST recovery test with a simulated provider and is absent from the MCP catalogue.
+- **Deployment.** For a hosted demo, verify the deployment’s access controls before sharing the URL or credentials. See the [deployment guide](docs/deploy-vps.md).
 
 ## Documentation
 
@@ -426,9 +342,10 @@ can tell what was verified from what is still a bet.
 | [`docs/adr/ADR-001-modelo-custodio.md`](docs/adr/ADR-001-modelo-custodio.md) | Custodial model (Spanish) |
 | [`docs/adr/ADR-002-tokens-por-mision.md`](docs/adr/ADR-002-tokens-por-mision.md) | Per-mission tokens and scopes (Spanish) |
 | [`docs/adr/ADR-003-autocierre-de-mision.md`](docs/adr/ADR-003-autocierre-de-mision.md) | Agent self-close (Spanish) |
-| [`docs/pitch/PITCH.md`](docs/pitch/PITCH.md) | Commercial case, differentiation and limitations (RT-17) |
+| [`docs/pitch/PITCH.md`](docs/pitch/PITCH.md) | Neurentia’s pitch and business vision (Spanish) |
 | [`docs/instalacion-local.md`](docs/instalacion-local.md) | Full local setup (Spanish) |
-| [`docs/guia-preprod-paso-a-paso.md`](docs/guia-preprod-paso-a-paso.md) | Preprod walkthrough (Spanish) |
+| [`docs/guia-preprod-paso-a-paso.md`](docs/guia-preprod-paso-a-paso.md) | Historical CLI walkthrough (Spanish, use the configuration above) |
 | [`docs/deploy-vps.md`](docs/deploy-vps.md) | Deployment, authenticated access, evaluator channel (Spanish) |
 | [`AGENTS.md`](AGENTS.md) | Component contract and rules for coding agents |
-| [`pendings-v1.md`](pendings-v1.md) | Open work items |
+| [Verification record](docs/actividades/verificacion-p1-2026-12-12.md) | Clean-clone results and test scope (Spanish) |
+| [NAVIDAD-2026](docs/actividades/al-10-cascada-asincrona-durable-2026-12-12.md) | Preprod branch closure and recovery (Spanish) |

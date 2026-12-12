@@ -302,13 +302,15 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
 
     try {
       const clientTools = (await clientMcp.listTools()).tools.map((t) => t.name);
-      expect(clientTools).toContain('create_mission');
+      expect(clientTools).not.toContain('create_mission');
+      expect(clientTools).not.toContain('revoke_mission_token');
+      expect(clientTools).not.toContain('rotate_mission_token');
       expect(clientTools).toContain('delegate_budget');
       expect(clientTools).toContain('pay');
       expect(clientTools).toContain('close_mission');
+      expect(clientTools).toContain('consolidate_treasury');
       expect(clientTools).toContain('list_providers');
       expect(clientTools).toContain('list_operations');
-      expect(clientTools).toContain('revoke_mission_token');
 
       const providersRes = await clientMcp.callTool({
         name: 'list_providers',
@@ -319,32 +321,52 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
       );
       expect(providersParsed.ok).toBe(true);
 
-      const createdRes = await clientMcp.callTool({
-        name: 'create_mission',
-        arguments: {
+      // Human creates the Root Mission in the web portal (REST) and receives TOKEN_MISSION_ROOT
+      const createRootRes = await fetch(`${baseUrl}/api/missions/root`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${clientToken}`,
+        },
+        body: JSON.stringify({
+          operationId: randomUUID(),
           name: 'Misión MCP E2E',
           amount: '50000000',
-          maxPayment: '10000000',
-          recipients: [TEST_ACTORS.V.address],
-          expiryMs: DEFAULT_FUTURE_EXPIRY_MS,
-          mayDelegate: true,
-          maxDepth: 2,
-        },
+          policy: {
+            maxPayment: '10000000',
+            recipients: [TEST_ACTORS.V.address],
+            expiryMs: DEFAULT_FUTURE_EXPIRY_MS,
+            mayDelegate: true,
+            maxDepth: 2,
+          },
+        }),
       });
-      const created = parseToolJson<{
-        mission: MissionView;
-        missionToken: string;
-      }>(createdRes as { content: Array<{ type: string; text?: string }> });
+      const created = (await createRootRes.json()) as {
+        ok: boolean;
+        data: { mission: MissionView; missionToken: string };
+      };
       expect(created.ok).toBe(true);
       if (!created.ok) return;
       expect(created.data.missionToken).toMatch(/^al_msn_/);
       expect(created.data.mission.name).toBe('Misión MCP E2E');
 
-      // Client token can also delegate_budget directly in the same MCP session
+      // Connector with TOKEN_CLIENTE cannot call pay without a valid missionToken
+      const missingTokenPay = await clientMcp.callTool({
+        name: 'pay',
+        arguments: {
+          missionToken: '',
+          operationId: randomUUID(),
+          recipient: TEST_ACTORS.V.address,
+          amount: '2000000',
+        },
+      });
+      expect(missingTokenPay.isError).toBe(true);
+
+      // Connector with TOKEN_CLIENTE delegates using missionToken (missionId resolved automatically)
       const clientDelegateRes = await clientMcp.callTool({
         name: 'delegate_budget',
         arguments: {
-          missionId: created.data.mission.id,
+          missionToken: created.data.missionToken,
           operationId: randomUUID(),
           children: [
             {
@@ -359,18 +381,20 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
           ],
         },
       });
-      const clientDelegated = parseToolJson<Operation & { childIds?: string[] }>(
-        clientDelegateRes as { content: Array<{ type: string; text?: string }> },
-      );
+      const clientDelegated = parseToolJson<
+        Operation & { childIds?: string[]; childMissions?: Array<{ missionId: string; missionToken: string }> }
+      >(clientDelegateRes as { content: Array<{ type: string; text?: string }> });
       expect(clientDelegated.ok).toBe(true);
       if (!clientDelegated.ok) return;
       const childId = clientDelegated.data.childIds![0]!;
+      const childToken = clientDelegated.data.childMissions![0]!.missionToken;
+      expect(childToken).toMatch(/^al_msn_/);
 
-      // Client token can also pay directly from the child mission
+      // Connector pays from child mission using childToken (no missionId needed)
       const clientPayRes = await clientMcp.callTool({
         name: 'pay',
         arguments: {
-          missionId: childId,
+          missionToken: childToken,
           operationId: randomUUID(),
           recipient: TEST_ACTORS.V.address,
           amount: '2000000',
@@ -393,7 +417,7 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
         expect(opsParsed.data.length).toBeGreaterThanOrEqual(1);
       }
 
-      // 2. Connect Mission MCP with TOKEN_MISSION
+      // 2. Connect Mission MCP directly with TOKEN_MISSION (auto-resolves missionId)
       const missionTransport = new StdioClientTransport({
         command: resolve(offChainDir, 'node_modules/.bin/tsx'),
         args: [resolve(offChainDir, 'src/mcp/index.ts')],
@@ -411,7 +435,6 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
         const payRes = await missionMcp.callTool({
           name: 'pay',
           arguments: {
-            missionId: created.data.mission.id,
             operationId: randomUUID(),
             recipient: TEST_ACTORS.V.address,
             amount: '3000000',
@@ -425,29 +448,10 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
         expect(paid.data.paymentState).toBe('CONFIRMED');
         expect(paid.data.agentLabel).toBe('mcp-worker-1');
 
-        // Close policy — ADR-003 §2.1/§2.2 (amends ADR-002 §2.1 and §2.4), team clarification of
-        // 12/12/2026: self-close by the mission's own TOKEN_MISSION is deliberate (the agent ends
-        // its own mission and releases the remainder without a human). The token can only specify
-        // its own mission as direct target, the service cascades to pending descendants bottom-up,
-        // and the remainder always returns to `owner_return_address`.
-        // Mandatory adversarial cases live in tests/security/authorization.test.ts (ADR-003 §4).
-
-        // A mission token cannot close a mission that is not its own (here, its own child).
-        const forbiddenCloseRes = await missionMcp.callTool({
-          name: 'close_mission',
-          arguments: { missionId: childId },
-        });
-        expect(forbiddenCloseRes.isError).toBe(true);
-        const forbiddenParsed = parseToolJson<unknown>(
-          forbiddenCloseRes as { content: Array<{ type: string; text?: string }> },
-        );
-        expect(forbiddenParsed.ok).toBe(false);
-        if (!forbiddenParsed.ok) expect(forbiddenParsed.error.code).toBe('FORBIDDEN');
-
-        // Mission token CAN close its own mission (ADR-003 §2.1), cascading to its child (§2.2).
+        // Mission token CAN close its own mission (auto-resolved), cascading to its child (§2.2).
         const closeOwnRes = await missionMcp.callTool({
           name: 'close_mission',
-          arguments: { missionId: created.data.mission.id },
+          arguments: {},
         });
         const closedOwn = parseToolJson<Operation>(
           closeOwnRes as { content: Array<{ type: string; text?: string }> },

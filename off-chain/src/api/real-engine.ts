@@ -79,6 +79,27 @@ import { buildMcpConfig } from './orgs.js';
 const MIN_CONTINUATION = 1_500_000n;
 /** Sponsor UTxO reserved as collateral when a top-up funds the Sponsor (mesh-builder needs >= 5 ADA). */
 const SPONSOR_COLLATERAL_OUTPUT = 5_000_000n;
+/** Short TTL for idempotent DELEGATE replay so a parent can recover child tokens after a dropped response. */
+const DELEGATE_REPLAY_TTL_MS = 5 * 60 * 1000;
+const delegateReplayCache = new Map<string, { expiresAt: number; childMissions: unknown[] }>();
+
+function setDelegateReplay(operationId: string, childMissions: unknown[]): void {
+  const now = Date.now();
+  for (const [k, v] of delegateReplayCache) {
+    if (v.expiresAt <= now) delegateReplayCache.delete(k);
+  }
+  delegateReplayCache.set(operationId, { expiresAt: now + DELEGATE_REPLAY_TTL_MS, childMissions });
+}
+
+function getDelegateReplay(operationId: string): unknown[] | undefined {
+  const entry = delegateReplayCache.get(operationId);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    delegateReplayCache.delete(operationId);
+    return undefined;
+  }
+  return entry.childMissions;
+}
 
 /**
  * Compute the exact Cardano protocol min-UTxO (in lovelace) required to keep
@@ -1168,7 +1189,10 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
           ...(payload.details ? { details: payload.details } : {}),
           payload: { missionId: mission.id, ...payload },
           sponsorAddress: keys.data.sponsor.address,
-          onReplay: async (op) => send(res, ok(op)),
+          onReplay: async (op) => {
+            const cached = getDelegateReplay(op.operationId);
+            send(res, ok(cached ? { ...op, childMissions: cached } : op));
+          },
         },
         async () => {
           const childAgentPkhs: Record<string, string> = {};
@@ -1259,6 +1283,9 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
                   };
                 })
               : undefined;
+          if (childMissions && childMissions.length > 0) {
+            setDelegateReplay(payload.operationId, childMissions);
+          }
           send(
             res,
             ok({

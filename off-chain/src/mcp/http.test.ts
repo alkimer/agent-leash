@@ -85,7 +85,7 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
     await client.close();
   });
 
-  it('serves client orchestrator tools (including delegate_budget and pay) to a TOKEN_CLIENTE client', async () => {
+  it('serves client connector read-only, consolidate_treasury, and missionToken-gated tools to TOKEN_CLIENTE', async () => {
     const client = new Client({ name: 'test-client-orchestrator', version: '0.0.1' });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
@@ -93,22 +93,25 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
       }),
     );
     const tools = (await client.listTools()).tools.map((t) => t.name);
-    expect(tools).toContain('create_mission');
     expect(tools).toContain('list_missions');
     expect(tools).toContain('get_mission');
     expect(tools).toContain('get_exposure');
     expect(tools).toContain('delegate_budget');
     expect(tools).toContain('pay');
     expect(tools).toContain('close_mission');
-    expect(tools).toContain('revoke_mission_token');
-    expect(tools).toContain('rotate_mission_token');
     expect(tools).toContain('get_balance');
+    expect(tools).toContain('consolidate_treasury');
     expect(tools).toContain('list_operations');
     expect(tools).toContain('list_providers');
-    // Disabled for this delivery (decision 6 of 12/12/2026): never advertised as operative.
-    expect(tools).not.toContain('consolidate_treasury');
-    expect(tools).not.toContain('purchase_service');
-    expect(tools).not.toContain('sign_arbitrary_tx');
+    for (const forbidden of [
+      'create_mission',
+      'revoke_mission_token',
+      'rotate_mission_token',
+      'purchase_service',
+      'sign_arbitrary_tx',
+    ]) {
+      expect(tools).not.toContain(forbidden);
+    }
     await client.close();
   });
 });

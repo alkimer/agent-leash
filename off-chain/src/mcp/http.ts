@@ -53,46 +53,64 @@ export function createMcpHttpApp(options: McpHttpOptions): express.Express {
   // only caches a positive answer for VALIDATION_TTL_MS. The API re-authenticates every action,
   // so a revocation takes effect immediately for the operation itself; only this handshake can
   // lag by at most the TTL (AL-24).
-  const cache = new Map<string, number>();
+  const cache = new Map<string, { until: number; orgId?: string; missionId?: string }>();
   const cacheKey = (token: string): string => createHash('sha256').update(token).digest('hex');
 
   const purgeExpired = (now: number): void => {
-    for (const [key, until] of cache) {
-      if (until <= now) cache.delete(key);
+    for (const [key, entry] of cache) {
+      if (entry.until <= now) cache.delete(key);
     }
   };
 
-  const validate =
-    options.validateToken ??
-    (async (token: string) => {
-      const res = await fetch(`${options.apiUrl.replace(/\/+$/, '')}/auth/whoami`, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS),
-      });
-      if (!res.ok) return false;
-      const body = (await res.json()) as { ok?: boolean; data?: { kind?: string } };
-      return (
-        body?.ok === true &&
-        (body.data?.kind === 'client' || body.data?.kind === 'mission')
-      );
+  const validate = async (
+    token: string,
+  ): Promise<{ valid: boolean; orgId?: string; missionId?: string }> => {
+    if (options.validateToken) {
+      return { valid: await options.validateToken(token) };
+    }
+    const res = await fetch(`${options.apiUrl.replace(/\/+$/, '')}/auth/whoami`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS),
     });
+    if (!res.ok) return { valid: false };
+    const body = (await res.json()) as {
+      ok?: boolean;
+      data?: { kind?: string; orgId?: string; missionId?: string };
+    };
+    const valid =
+      body?.ok === true &&
+      (body.data?.kind === 'client' || body.data?.kind === 'mission');
+    return {
+      valid,
+      ...(body.data?.orgId ? { orgId: body.data.orgId } : {}),
+      ...(body.data?.missionId ? { missionId: body.data.missionId } : {}),
+    };
+  };
 
-  const isValid = async (token: string): Promise<boolean> => {
+  const resolveAuth = async (
+    token: string,
+  ): Promise<{ valid: boolean; orgId?: string; missionId?: string }> => {
     const key = cacheKey(token);
     const now = Date.now();
-    const until = cache.get(key);
-    if (until && until > now) return true;
+    const cached = cache.get(key);
+    if (cached && cached.until > now) {
+      return { valid: true, orgId: cached.orgId, missionId: cached.missionId };
+    }
     cache.delete(key);
-    const valid = await validate(token);
-    if (!valid) return false;
+    const info = await validate(token);
+    if (!info.valid) return { valid: false };
     purgeExpired(now);
     if (cache.size >= VALIDATION_CACHE_MAX) {
       // Drop the oldest insertion to keep the cache bounded.
       const oldest = cache.keys().next();
       if (!oldest.done) cache.delete(oldest.value);
     }
-    cache.set(key, now + VALIDATION_TTL_MS);
-    return true;
+    cache.set(key, {
+      until: now + VALIDATION_TTL_MS,
+      ...(info.orgId ? { orgId: info.orgId } : {}),
+      ...(info.missionId ? { missionId: info.missionId } : {}),
+    });
+    return info;
   };
 
   app.get('/health', (_req, res) => {
@@ -112,7 +130,8 @@ export function createMcpHttpApp(options: McpHttpOptions): express.Express {
       return;
     }
     try {
-      if (!(await isValid(token))) {
+      const authInfo = await resolveAuth(token);
+      if (!authInfo.valid) {
         res.setHeader('WWW-Authenticate', 'Bearer realm="agent-leash-mcp", error="invalid_token"');
         jsonRpcError(res, 401, 'Invalid, revoked or expired token');
         return;
@@ -122,6 +141,8 @@ export function createMcpHttpApp(options: McpHttpOptions): express.Express {
         apiUrl: options.apiUrl,
         token,
         tokenKind,
+        ...(authInfo.orgId ? { orgId: authInfo.orgId } : {}),
+        ...(authInfo.missionId ? { missionId: authInfo.missionId } : {}),
         ...(agentLabel ? { agentLabel } : {}),
       });
       const transport = new StreamableHTTPServerTransport({

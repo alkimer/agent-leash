@@ -1,29 +1,20 @@
 /**
  * C06 — MCP Server for Agent-Leash (stdio and Streamable HTTP).
  *
- * The tool catalogue mirrors the REST authorization matrix one-for-one (`src/api/access.ts`,
- * §9 of the audit of 12/12/2026): a tool is only registered when the token kind is allowed to
- * perform that action over REST, so MCP can never advertise a capability the API refuses
- * (AL-24).
- *
- * Shared tools (TOKEN_CLIENTE and TOKEN_MISSION):
- *   get_mission, get_exposure, delegate_budget, pay, close_mission,
- *   get_operation, list_operations, list_providers.
- *
- * `close_mission` is shared on purpose: ADR-003 §2.1 (which amends ADR-002 §2.1/§2.4) grants the
- * mission's own token the ability to close THAT mission — agent autonomy. The REST layer resolves
- * the target mission against the token identity, so the same tool cannot touch a parent, a child,
- * a sibling or another organization's mission (ADR-003 §4).
- *
- * Role-specific tools:
+ * Role separation:
  *  - TOKEN_CLIENTE (`al_cli_…`, tokenKind='client'):
- *      create_mission, list_missions, revoke_mission_token, rotate_mission_token, get_balance.
+ *      Permanent connector credential with full read-only visibility (`list_missions`,
+ *      `get_mission`, `get_balance`, `get_exposure`, `list_operations`, `get_operation`,
+ *      `list_providers`) plus `consolidate_treasury`. Has NO financial authority on its own:
+ *      cannot create root missions, rotate/revoke tokens, or spend/delegate/close without
+ *      a valid `missionToken` (`al_msn_…`).
  *  - TOKEN_MISSION (`al_msn_…`, tokenKind='mission', or open local dev):
- *      get_missions (its own mission and descendants).
+ *      The sole financial authority for `pay`, `delegate_budget`, and `close_mission`
+ *      (missionId is resolved automatically from the missionToken).
  *
- * Deliberately NOT exposed (decision 6 of 12/12/2026):
- *  - `purchase_service` (x402) and `consolidate_treasury`: both are disabled until they have a
- *    complete proof, so they must not look operative to an agent or a client.
+ * When connected with `TOKEN_CLIENTE`, `pay`, `delegate_budget`, and `close_mission` require
+ * `missionToken` (`al_msn_…`), verify it belongs to the same organization, and execute against
+ * the API using that `missionToken` as Bearer.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -120,6 +111,126 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
       ),
     });
 
+  let cachedClientOrgId: string | undefined = orgId;
+  const getClientOrgId = async (): Promise<string | undefined> => {
+    if (cachedClientOrgId) return cachedClientOrgId;
+    if (tokenKind !== 'client' || !token) return undefined;
+    const who = await api.whoami();
+    if (who.ok && who.data.orgId) {
+      cachedClientOrgId = who.data.orgId;
+    }
+    return cachedClientOrgId;
+  };
+
+  /**
+   * Resolve the API client and target missionId for financial write operations
+   * (`pay`, `delegate_budget`, `close_mission`).
+   *  - Under `TOKEN_CLIENTE`, `missionToken` (`al_msn_…`) is mandatory, verified via `/auth/whoami`,
+   *    pinned to the same client organization, and used as the Bearer token for the API request.
+   *  - Under `TOKEN_MISSION`, `missionToken` is optional (defaults to the connection's token).
+   *  - In open local dev mode (no token), falls back to the unauthenticated local client + `missionId`.
+   */
+  const resolveMissionClient = async (
+    missionToken?: string,
+    explicitMissionId?: string,
+  ): Promise<Result<{ client: AgentLeashApiClient; missionId: string }>> => {
+    const trimmed = missionToken?.trim();
+    if (tokenKind === 'client') {
+      if (!trimmed) {
+        return {
+          ok: false,
+          error: createApiError(
+            ErrorCodes.UNAUTHORIZED,
+            'missionToken (al_msn_…) is required to authorize this operation',
+            false,
+          ),
+        };
+      }
+      if (!trimmed.startsWith('al_msn_')) {
+        return {
+          ok: false,
+          error: createApiError(
+            ErrorCodes.UNAUTHORIZED,
+            'Invalid missionToken format: expected al_msn_…',
+            false,
+          ),
+        };
+      }
+      const missionApi = new AgentLeashApiClient({ apiUrl, token: trimmed, agentLabel });
+      const [who, clientOrg] = await Promise.all([missionApi.whoami(), getClientOrgId()]);
+      if (!who.ok) return who;
+      if (who.data.kind !== 'mission' || !who.data.missionId) {
+        return {
+          ok: false,
+          error: createApiError(
+            ErrorCodes.UNAUTHORIZED,
+            'Provided token is not an active TOKEN_MISSION',
+            false,
+          ),
+        };
+      }
+      if (clientOrg && who.data.orgId && who.data.orgId !== clientOrg) {
+        return {
+          ok: false,
+          error: createApiError(
+            ErrorCodes.FORBIDDEN,
+            `missionToken belongs to client '${who.data.orgId}', not '${clientOrg}'`,
+            false,
+          ),
+        };
+      }
+      return { ok: true, data: { client: missionApi, missionId: who.data.missionId } };
+    }
+
+    const effectiveToken = trimmed || token;
+    if (effectiveToken) {
+      if (!effectiveToken.startsWith('al_msn_')) {
+        return {
+          ok: false,
+          error: createApiError(
+            ErrorCodes.UNAUTHORIZED,
+            'Invalid missionToken format: expected al_msn_…',
+            false,
+          ),
+        };
+      }
+      const missionApi =
+        effectiveToken === token
+          ? api
+          : new AgentLeashApiClient({ apiUrl, token: effectiveToken, agentLabel });
+      if (effectiveToken === token && defaultMissionId) {
+        return { ok: true, data: { client: missionApi, missionId: defaultMissionId } };
+      }
+      const who = await missionApi.whoami();
+      if (!who.ok) return who;
+      if (who.data.kind !== 'mission' || !who.data.missionId) {
+        return {
+          ok: false,
+          error: createApiError(
+            ErrorCodes.UNAUTHORIZED,
+            'Provided token is not an active TOKEN_MISSION',
+            false,
+          ),
+        };
+      }
+      return { ok: true, data: { client: missionApi, missionId: who.data.missionId } };
+    }
+
+    const fallbackId = explicitMissionId ?? defaultMissionId;
+    if (!fallbackId) {
+      return {
+        ok: false,
+        error: createApiError(ErrorCodes.VALIDATION_ERROR, 'missionId is required', false),
+      };
+    }
+    return { ok: true, data: { client: api, missionId: fallbackId } };
+  };
+
+  const missionTokenSchema =
+    tokenKind === 'client'
+      ? z.string().trim().min(1, 'missionToken (al_msn_…) is required')
+      : z.string().trim().min(1).optional();
+
   // ---------------------------------------------------------------------------
   // Shared tools (TOKEN_CLIENTE and TOKEN_MISSION)
   // ---------------------------------------------------------------------------
@@ -152,16 +263,19 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
 
   server.tool(
     'delegate_budget',
-    'Atomically delegate 1-4 child sub-missions with narrowed policies. Returns a new TOKEN_MISSION (al_msn_...) for each child mission to hand to sub-agents.',
+    'Atomically delegate 1-4 child sub-missions with narrowed policies from the mission identified by missionToken. Returns a new TOKEN_MISSION (al_msn_...) for each child mission to hand to sub-agents. Retrying with the same operationId within 5 minutes recovers the issued tokens.',
     {
-      missionId: MissionIdSchema,
+      missionToken: missionTokenSchema,
+      missionId: MissionIdSchema.optional(),
       operationId: OperationIdSchema,
       children: z.array(ChildRequestSchema).min(1).max(4),
       details: OperationDetailsSchema.optional(),
     },
-    async ({ missionId, operationId, children, details }) => {
-      const result = await api.delegateBudget({
-        missionId,
+    async ({ missionToken, missionId, operationId, children, details }) => {
+      const resolved = await resolveMissionClient(missionToken, missionId);
+      if (!resolved.ok) return formatToolResult(resolved);
+      const result = await resolved.data.client.delegateBudget({
+        missionId: resolved.data.missionId,
         operationId,
         children,
         details,
@@ -172,23 +286,26 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
 
   server.tool(
     'pay',
-    'Execute a policy-constrained payment from an active mission to an allowed recipient. Pass a unique UUID v4 operationId per intent; if status is uncertain, query get_operation instead of retrying with a new operationId.',
+    'Execute a policy-constrained payment from the mission identified by missionToken to an allowed recipient. Pass a unique UUID v4 operationId per intent; if status is uncertain, query get_operation instead of retrying with a new operationId.',
     {
-      missionId: MissionIdSchema,
+      missionToken: missionTokenSchema,
+      missionId: MissionIdSchema.optional(),
       operationId: OperationIdSchema,
       recipient: AddressSchema,
       amount: PositiveLovelaceSchema,
       details: OperationDetailsSchema.optional(),
     },
-    async ({ missionId, operationId, recipient, amount, details }) => {
+    async ({ missionToken, missionId, operationId, recipient, amount, details }) => {
+      const resolved = await resolveMissionClient(missionToken, missionId);
+      if (!resolved.ok) return formatToolResult(resolved);
       const normalizedDetails = details
         ? {
             ...details,
             publishOnChain: details.publishOnChain ?? false,
           }
         : undefined;
-      const result = await api.pay({
-        missionId,
+      const result = await resolved.data.client.pay({
+        missionId: resolved.data.missionId,
         operationId,
         recipient,
         amount,
@@ -198,26 +315,22 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
     },
   );
 
-  // ADR-003 §2.1-§2.3 (amends ADR-002 §2.1/§2.4): a TOKEN_MISSION may close ITS OWN mission —
-  // that is the agent's autonomy — and nothing else directly. When accepted, the service closes
-  // any pending descendants of that branch from leaves up to the target (§2.2), returning each
-  // node's remainder to the client Treasury (`owner_return_address`, §2.3); the agent decides
-  // *when* its mission ends, never *where* the money goes.
   server.tool(
     'close_mission',
-    'Close a mission and automatically cascade-close all pending descendants in its branch (leaves first, one transaction per node). Returns the aggregate Operation (including its public UUID v4 operationId and result.cascade progress). Pass async=true to enqueue and poll progress with get_operation(operationId). Self-close revokes the mission token when settled. The authorized client can read the final result after revocation. Equivalent retries recover the active branch without duplicating spends.',
+    'Close the mission identified by missionToken and automatically cascade-close all pending descendants in its branch (leaves first, returning remainder to client Treasury). Revokes the mission token when settled. Pass async=true to enqueue and poll progress with get_operation(operationId).',
     {
+      missionToken: missionTokenSchema,
       missionId: MissionIdSchema.optional(),
       operationId: OperationIdSchema.optional(),
       async: z.boolean().optional(),
       details: OperationDetailsSchema.optional(),
     },
-    async ({ missionId, operationId, async: asyncMode, details }) => {
-      const resolvedId = resolveMissionId(missionId);
-      if (!resolvedId) return missingMissionIdResult();
+    async ({ missionToken, missionId, operationId, async: asyncMode, details }) => {
+      const resolved = await resolveMissionClient(missionToken, missionId);
+      if (!resolved.ok) return formatToolResult(resolved);
       const resolvedOpId = operationId ?? randomUUID();
-      const result = await api.closeMission({
-        missionId: resolvedId,
+      const result = await resolved.data.client.closeMission({
+        missionId: resolved.data.missionId,
         operationId: resolvedOpId,
         ...(asyncMode !== undefined ? { async: asyncMode } : {}),
         details,
@@ -261,65 +374,10 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
   );
 
   // ---------------------------------------------------------------------------
-  // Client orchestrator tools (TOKEN_CLIENTE: al_cli_…)
+  // Client connector read-only & Treasury consolidation tools (TOKEN_CLIENTE)
   // ---------------------------------------------------------------------------
 
   if (tokenKind === 'client') {
-    server.tool(
-      'create_mission',
-      'If setting operationId, reuse an absolute expiryMs. Create a new Root Mission from the client Treasury and issue a one-time TOKEN_MISSION (al_msn_...) for the agent that will spend it.',
-      {
-        name: z.string().trim().min(1).max(80),
-        amount: PositiveLovelaceSchema,
-        maxPayment: PositiveLovelaceSchema,
-        recipients: z.array(AddressSchema).min(1).max(16),
-        expiryHours: z.number().positive().max(8760).optional(),
-        expiryMs: z.number().int().positive().safe().optional(),
-        mayDelegate: z.boolean().optional().default(true),
-        maxDepth: z.number().int().min(0).max(4).optional().default(2),
-        operationId: OperationIdSchema.optional(),
-        details: OperationDetailsSchema.optional(),
-      },
-      async ({
-        name,
-        amount,
-        maxPayment,
-        recipients,
-        expiryHours,
-        expiryMs,
-        mayDelegate,
-        maxDepth,
-        operationId,
-        details,
-      }) => {
-        // A relative duration is evaluated only for a fresh command. Replayable requests
-        // must pin their timestamp across restarts and independent MCP sessions.
-        if (operationId && expiryMs === undefined) {
-          return formatToolResult({ ok: false, error: createApiError(
-            ErrorCodes.VALIDATION_ERROR,
-            'When supplying operationId, supply an absolute expiryMs and reuse it on every retry.',
-            false,
-          ) });
-        }
-        const resolvedExpiryMs =
-          expiryMs ?? Date.now() + Math.round((expiryHours ?? 24) * 3_600_000);
-        const result = await api.createRootMission({
-          operationId: operationId ?? randomUUID(),
-          name,
-          amount,
-          policy: {
-            maxPayment,
-            recipients,
-            expiryMs: resolvedExpiryMs,
-            mayDelegate,
-            maxDepth: mayDelegate ? maxDepth : 0,
-          },
-          details,
-        });
-        return formatToolResult(result);
-      },
-    );
-
     server.tool(
       'list_missions',
       'List all missions belonging to the client organization, optionally filtered by rootId or status.',
@@ -329,30 +387,6 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
       },
       async ({ rootId, status }) => {
         const result = await api.getMissions(rootId, status);
-        return formatToolResult(result);
-      },
-    );
-
-    server.tool(
-      'revoke_mission_token',
-      'Revoke the active TOKEN_MISSION of a mission immediately without closing the mission on-chain.',
-      {
-        missionId: MissionIdSchema,
-      },
-      async ({ missionId }) => {
-        const result = await api.revokeMissionToken(missionId);
-        return formatToolResult(result);
-      },
-    );
-
-    server.tool(
-      'rotate_mission_token',
-      'Issue a fresh TOKEN_MISSION for an active mission (revoking the previous one) without touching the on-chain UTxO.',
-      {
-        missionId: MissionIdSchema,
-      },
-      async ({ missionId }) => {
-        const result = await api.rotateMissionToken(missionId);
         return formatToolResult(result);
       },
     );
@@ -378,8 +412,17 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
       },
     );
 
-    // `consolidate_treasury` stays unregistered on purpose (decision 6 of 12/12/2026): Treasury
-    // consolidation is disabled until it has a complete proof.
+    server.tool(
+      'consolidate_treasury',
+      'Merge fragmented ADA-only UTxOs in the client Treasury into a single UTxO (Sponsor pays the tx fee; Treasury ADA is preserved 100%). No-op if <= 1 UTxO.',
+      {
+        maxInputs: z.number().int().min(2).max(80).optional(),
+      },
+      async ({ maxInputs }) => {
+        const result = await api.consolidateTreasury(maxInputs);
+        return formatToolResult(result);
+      },
+    );
 
     return server;
   }
