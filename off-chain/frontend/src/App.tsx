@@ -207,25 +207,71 @@ function makeChildDraft(parent: MissionView, index: number): ChildDraft {
   };
 }
 
-export function App() {
+export type AppProps = {
+  initialView?: View;
+  initialDebugMode?: boolean;
+  skipClientGate?: boolean;
+};
+
+function resolveInitialUrlMode(): { view: View; debug: boolean } {
+  if (typeof window !== 'undefined') {
+    const hash = window.location.hash.toLowerCase();
+    const params = new URLSearchParams(window.location.search);
+    const paramView = params.get('view')?.toLowerCase();
+    const target = paramView || hash.replace(/^#/, '');
+    if (target === 'ops' || target === 'owners' || target === 'providers' || target === 'debug') {
+      return { view: target, debug: true };
+    }
+  }
+  return { view: 'client', debug: false };
+}
+
+export function App({ initialView, initialDebugMode, skipClientGate = false }: AppProps = {}) {
   const [orgId, setOrgId] = useState<OrgId>('');
   const orgPickedRef = useRef(false);
   const [orgs, setOrgs] = useState<OrgSummary[]>([]);
+  const urlInit = useMemo(() => resolveInitialUrlMode(), []);
 
-  const [view, setView] = useState<View>(() => {
-    if (typeof window !== 'undefined') {
-      const hash = window.location.hash.toLowerCase();
-      const params = new URLSearchParams(window.location.search);
-      if (hash === '#client' || params.get('view') === 'client') return 'client';
-    }
-    return 'ops';
-  });
+  const [view, setView] = useState<View>(initialView ?? urlInit.view);
+  const [debugMode, setDebugMode] = useState<boolean>(initialDebugMode ?? urlInit.debug);
+  const [unlockedOrgId, setUnlockedOrgId] = useState<string | null>(
+    skipClientGate ? 'unlocked' : null,
+  );
 
   // A different organization gets a fresh tree, including forms, consent and modal state.
-  return <Workspace key={orgId} {...{ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView }} />;
+  return (
+    <Workspace
+      key={orgId}
+      {...{
+        orgId,
+        setOrgId,
+        orgPickedRef,
+        orgs,
+        setOrgs,
+        view,
+        setView,
+        debugMode,
+        setDebugMode,
+        unlockedOrgId,
+        setUnlockedOrgId,
+      }}
+    />
+  );
 }
 
-function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView }: {
+function Workspace({
+  orgId,
+  setOrgId,
+  orgPickedRef,
+  orgs,
+  setOrgs,
+  view,
+  setView,
+  debugMode,
+  setDebugMode,
+  unlockedOrgId,
+  setUnlockedOrgId,
+}: {
   orgId: string;
   setOrgId: React.Dispatch<React.SetStateAction<string>>;
   orgPickedRef: React.MutableRefObject<boolean>;
@@ -233,7 +279,14 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
   setOrgs: React.Dispatch<React.SetStateAction<OrgSummary[]>>;
   view: View;
   setView: React.Dispatch<React.SetStateAction<View>>;
+  debugMode: boolean;
+  setDebugMode: React.Dispatch<React.SetStateAction<boolean>>;
+  unlockedOrgId: string | null;
+  setUnlockedOrgId: React.Dispatch<React.SetStateAction<string | null>>;
 }) {
+  const [pendingClient, setPendingClient] = useState<OrgSummary | null>(null);
+  const [gatePassword, setGatePassword] = useState('');
+  const [gateError, setGateError] = useState<string | null>(null);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -383,7 +436,10 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
         }
         return current;
       });
-    } catch {
+    } catch (err) {
+      if (mounted.current && err instanceof ApiClientError && err.status === 401) {
+        setNeedsToken(true);
+      }
       // Keep the last known list; health/banners already surface API problems.
     }
   }, []);
@@ -2137,6 +2193,42 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
     );
   };
 
+  const showingClientGate = unlockedOrgId === null && !debugMode;
+  const activeOrg = orgs.find((o) => o.orgId === orgId);
+  const visibleGateOrgs = useMemo(() => {
+    const active = orgs.filter((o) => o.status === 'ACTIVE');
+    return active.length > 0 ? active : orgs;
+  }, [orgs]);
+
+  const toggleDebugMode = () => {
+    if (debugMode) {
+      setDebugMode(false);
+      setView('client');
+      return;
+    }
+    setDebugMode(true);
+    if (unlockedOrgId === null) {
+      setUnlockedOrgId(orgId || visibleGateOrgs[0]?.orgId || 'debug');
+    }
+  };
+
+  const handleClientPasswordSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingClient) return;
+    if (gatePassword !== '1234') {
+      setGateError('Incorrect password.');
+      return;
+    }
+    setGateError(null);
+    setGatePassword('');
+    const chosenId = pendingClient.orgId;
+    setPendingClient(null);
+    orgPickedRef.current = true;
+    setOrgId(chosenId);
+    setUnlockedOrgId(chosenId);
+    setView('client');
+  };
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -2158,44 +2250,109 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
             <span>{apiOnline ? 'API Online' : 'API Offline'}</span>
           </div>
 
-          <label className="org-select-wrap">
-            <span className="org-select-label">Cliente</span>
-            <select
-              className="org-select"
-              value={orgId}
-              onChange={(e) => setOrgId(e.target.value)}
-              disabled={operationBusy}
-              title={busyTitle}
-              aria-label="Client selector"
-            >
-              {orgId && !orgs.some((o) => o.orgId === orgId) && <option value={orgId}>{orgId}</option>}
-              {orgs.map((o) => (
-                <option key={o.orgId} value={o.orgId}>
-                  {o.name ? `${o.name} (${o.orgId})` : o.orgId}
-                </option>
-              ))}
-            </select>
-          </label>
+          {!showingClientGate && !debugMode && (
+            <>
+              <span className="count-pill">{activeOrg?.name || orgId}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                disabled={operationBusy}
+                onClick={() => {
+                  setPendingClient(null);
+                  setGatePassword('');
+                  setGateError(null);
+                  setUnlockedOrgId(null);
+                }}
+              >
+                Switch Client
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => void refreshAll()}
+                disabled={loading}
+              >
+                {loading ? 'Syncing…' : 'Refresh'}
+              </button>
+            </>
+          )}
 
-          <label className="poll-toggle">
-            <input
-              type="checkbox"
-              checked={autoRefresh}
-              onChange={(e) => setAutoRefresh(e.target.checked)}
-            />
-            Auto-sync
-          </label>
+          {debugMode && (
+            <>
+              <label className="org-select-wrap">
+                <span className="org-select-label">Cliente</span>
+                <select
+                  className="org-select"
+                  value={orgId}
+                  onChange={(e) => setOrgId(e.target.value)}
+                  disabled={operationBusy}
+                  title={busyTitle}
+                  aria-label="Client selector"
+                >
+                  {orgId && !orgs.some((o) => o.orgId === orgId) && <option value={orgId}>{orgId}</option>}
+                  {orgs.map((o) => (
+                    <option key={o.orgId} value={o.orgId}>
+                      {o.name ? `${o.name} (${o.orgId})` : o.orgId}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="poll-toggle">
+                <input
+                  type="checkbox"
+                  checked={autoRefresh}
+                  onChange={(e) => setAutoRefresh(e.target.checked)}
+                />
+                Auto-sync
+              </label>
+
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => void refreshAll()}
+                disabled={loading}
+              >
+                {loading ? 'Syncing…' : 'Refresh'}
+              </button>
+            </>
+          )}
 
           <button
             type="button"
-            className="btn btn-sm btn-secondary"
-            onClick={() => void refreshAll()}
-            disabled={loading}
+            className={`debug-icon-btn ${debugMode ? 'debug-icon-btn--active' : ''}`}
+            data-testid="debug-mode-toggle"
+            aria-label={debugMode ? 'Hide debug tabs' : 'Enable debug mode'}
+            aria-pressed={debugMode}
+            title={debugMode ? 'Exit Debug Mode' : 'Debug / Operator Mode'}
+            onClick={toggleDebugMode}
           >
-            {loading ? 'Syncing…' : 'Refresh'}
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m8 2 1.88 1.88" />
+              <path d="M14.12 3.88 16 2" />
+              <path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1" />
+              <path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6" />
+              <path d="M12 20v-9" />
+              <path d="M6.53 9C4.6 8.8 3 7.1 3 5" />
+              <path d="M6 13H2" />
+              <path d="M3 21c0-2.1 1.7-3.9 3.8-4" />
+              <path d="M20.97 5c0 2.1-1.6 3.8-3.5 4" />
+              <path d="M22 13h-4" />
+              <path d="M17.2 17c2.1.1 3.8 1.9 3.8 4" />
+            </svg>
           </button>
         </div>
-        {hasSessionToken() && <button type="button" onClick={() => {
+        {debugMode && hasSessionToken() && <button type="button" onClick={() => {
           setSessionToken('');
           window.location.reload();
         }}>Salir</button>}
@@ -2210,28 +2367,30 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
         </div>
       )}
 
-      <nav className="view-tabs" aria-label="Vistas">
-        {(
-          [
-            ['client', 'Client Portal'],
-            ['ops', 'Operación'],
-            ['owners', 'Clients'],
-            ['providers', 'Vendors'],
-            ['debug', 'Debug · Wallets'],
-          ] as Array<[View, string]>
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            className={`log-tab ${view === key ? 'log-tab--active' : ''}`}
-            disabled={operationBusy && view !== key}
-            title={busyTitle}
-            onClick={() => setView(key)}
-          >
-            {label}
-          </button>
-        ))}
-      </nav>
+      {debugMode && (
+        <nav className="view-tabs" aria-label="Vistas">
+          {(
+            [
+              ['client', 'Client Portal'],
+              ['ops', 'Operación'],
+              ['owners', 'Clients'],
+              ['providers', 'Vendors'],
+              ['debug', 'Debug · Wallets'],
+            ] as Array<[View, string]>
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`log-tab ${view === key ? 'log-tab--active' : ''}`}
+              disabled={operationBusy && view !== key}
+              title={busyTitle}
+              onClick={() => setView(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
+      )}
 
       {needsToken && (
         <section className="panel access-gate" aria-label="Acceso">
@@ -2250,7 +2409,106 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
         </section>
       )}
 
-      {!needsToken && view === 'client' && (
+      {!needsToken && showingClientGate && (
+        <section className="cp-gate" data-testid="client-gate" aria-label="Select Client">
+          <div className="cp-gate__head">
+            <span className="cp-eyebrow">Cardano {networkName.toUpperCase()} · Client Access</span>
+            <h2 className="cp-gate__title">
+              {pendingClient ? `Sign in to ${pendingClient.name || pendingClient.orgId}` : 'Select Client'}
+            </h2>
+            <p className="cp-gate__sub">
+              {pendingClient
+                ? 'Enter your access password to open your Client Portal.'
+                : 'Choose your organization to manage missions, wallets, and movements.'}
+            </p>
+          </div>
+
+          {!pendingClient ? (
+            visibleGateOrgs.length === 0 ? (
+              <div className="cp-empty">
+                <h3>{loading ? 'Loading clients…' : 'No clients available'}</h3>
+                <p>Wait a moment or open Debug mode to create an organization.</p>
+              </div>
+            ) : (
+              <div className="cp-gate-grid" data-testid="client-gate-list">
+                {visibleGateOrgs.map((o) => (
+                  <button
+                    key={o.orgId}
+                    type="button"
+                    className="cp-gate-card"
+                    data-testid={`client-gate-card-${o.orgId}`}
+                    onClick={() => {
+                      setPendingClient(o);
+                      setGatePassword('');
+                      setGateError(null);
+                    }}
+                  >
+                    <div>
+                      <div className="cp-gate-card__name">{o.name || o.orgId}</div>
+                      <div className="cp-gate-card__id">{o.orgId}</div>
+                    </div>
+                    <div className="cp-gate-card__foot">
+                      <span>
+                        {o.activeMissionCount} active{' '}
+                        {o.activeMissionCount === 1 ? 'mission' : 'missions'}
+                      </span>
+                      <span aria-hidden="true">→</span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )
+          ) : (
+            <form
+              className="cp-card cp-form cp-gate-auth"
+              data-testid="client-gate-password-form"
+              onSubmit={handleClientPasswordSubmit}
+            >
+              <label className="cp-field">
+                <span className="cp-field__label">Password</span>
+                <input
+                  className="cp-input"
+                  type="password"
+                  value={gatePassword}
+                  onChange={(e) => {
+                    setGatePassword(e.target.value);
+                    if (gateError) setGateError(null);
+                  }}
+                  placeholder="Enter password"
+                  aria-label="Password"
+                  autoFocus
+                  required
+                />
+              </label>
+
+              {gateError && (
+                <div className="cp-error-box" role="alert" data-testid="client-gate-error">
+                  {gateError}
+                </div>
+              )}
+
+              <div className="cp-modal__footer" style={{ justifyContent: 'space-between' }}>
+                <button
+                  type="button"
+                  className="cp-btn cp-btn--subtle"
+                  onClick={() => {
+                    setPendingClient(null);
+                    setGatePassword('');
+                    setGateError(null);
+                  }}
+                >
+                  ← Back
+                </button>
+                <button type="submit" className="cp-btn cp-btn--primary">
+                  Sign In
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+      )}
+
+      {!needsToken && !showingClientGate && (view === 'client' || !debugMode) && (
         <ClientPortalView
           blockedIds={blockedIds}
           orgId={orgId}
@@ -2282,7 +2540,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
         />
       )}
 
-      {!needsToken && view === 'owners' && (
+      {!needsToken && !showingClientGate && debugMode && view === 'owners' && (
         <OwnersView
           onOpenDebug={(id) => {
             setOrgId(id);
@@ -2294,7 +2552,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
         />
       )}
 
-      {!needsToken && view === 'providers' && (
+      {!needsToken && !showingClientGate && debugMode && view === 'providers' && (
         <ProvidersView
           onError={showError}
           onSuccess={showSuccess}
@@ -2302,7 +2560,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
         />
       )}
 
-      {!needsToken && view === 'debug' && (
+      {!needsToken && !showingClientGate && debugMode && view === 'debug' && (
         <RealWalletsInventory
           selectedOrgId={orgId}
           onSelectOrg={(id) => setOrgId(id)}
@@ -2310,11 +2568,11 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
         />
       )}
 
-      {!needsToken && view === 'debug' && orgId && (
+      {!needsToken && !showingClientGate && debugMode && view === 'debug' && orgId && (
         <DebugWalletsView orgId={orgId} onError={showError} onSuccess={showSuccess} />
       )}
 
-      {!needsToken && view === 'ops' && (
+      {!needsToken && !showingClientGate && debugMode && view === 'ops' && (
       <>
       {/* Client Wallets (Live On-Chain UTxOs) */}
       <section className="wallets-section" aria-label="Client Wallets">

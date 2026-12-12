@@ -47,7 +47,7 @@ describe('AL-10 · Dashboard async close cascade recovery', () => {
       return server.fetch(input, init);
     });
     try {
-      render(<App />);
+      render(<App initialView="ops" initialDebugMode skipClientGate />);
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       expect(screen.queryByTestId('mission-closing-overlay-' + ROOT.id)).not.toBeNull();
       const loads = () => server.calls.filter(c => c.url.startsWith('/api/missions')).length;
@@ -128,7 +128,7 @@ describe('AL-10 · Dashboard async close cascade recovery', () => {
 
     vi.stubGlobal('fetch', server.fetch);
     const user = userEvent.setup();
-    render(<App />);
+    render(<App initialView="ops" initialDebugMode skipClientGate />);
 
     await waitFor(() => {
       expect(findTreeCard('NAVIDAD-2026')).not.toBeNull();
@@ -173,7 +173,7 @@ describe('AL-10 · Dashboard async close cascade recovery', () => {
 
     // Simulate closing and reopening the tab (unmount + remount App against same server).
     cleanup();
-    render(<App />);
+    render(<App initialView="ops" initialDebugMode skipClientGate />);
 
     const recoveredPanel = await screen.findByTestId('active-close-cascades');
     expect(recoveredPanel.textContent).toContain('0/2');
@@ -213,7 +213,7 @@ describe('AL-10 · Dashboard async close cascade recovery', () => {
       paymentState: 'CREATED',
     });
     vi.stubGlobal('fetch', server.fetch);
-    render(<App />);
+    render(<App initialView="ops" initialDebugMode skipClientGate />);
     await waitFor(() => expect(findTreeCard('NAVIDAD-2026')).not.toBeNull());
     const card = findTreeCard('NAVIDAD-2026')!;
     const buttons = within(card).getAllByRole('button') as HTMLButtonElement[];
@@ -300,7 +300,7 @@ describe('AL-10 · Dashboard async close cascade recovery', () => {
 
     vi.stubGlobal('fetch', server.fetch);
     const user = userEvent.setup();
-    render(<App />);
+    render(<App initialView="ops" initialDebugMode skipClientGate />);
 
     await waitFor(() => expect(findTreeCard('NAVIDAD-2026')).not.toBeNull());
 
@@ -323,7 +323,7 @@ describe('AL-10 · Dashboard async close cascade recovery', () => {
     // 3. After reload when live cascade completes (cascades -> []), legacy row does NOT reactivate Closing...
     server.state.cascades = [];
     cleanup();
-    render(<App />);
+    render(<App initialView="ops" initialDebugMode skipClientGate />);
     await waitFor(() => expect(findTreeCard('NAVIDAD-2026')).not.toBeNull());
     expect(screen.queryByTestId('active-close-cascades')).toBeNull();
     expect(screen.getByTestId('review-operations').textContent).toContain('MISION-INCIERTA');
@@ -356,7 +356,7 @@ describe('AL-10 · Dashboard async close cascade recovery', () => {
       return baseFetch(input, init);
     });
     cleanup();
-    render(<App />);
+    render(<App initialView="ops" initialDebugMode skipClientGate />);
     const errBanner = await screen.findByTestId('cascades-fetch-error');
     expect(errBanner.textContent).toContain('/api/close-cascades');
     await waitFor(() => expect(findTreeCard('NAVIDAD-2026')).not.toBeNull());
@@ -399,7 +399,7 @@ describe('AL-10 · Dashboard async close cascade recovery', () => {
 
     vi.stubGlobal('fetch', server.fetch);
     const user = userEvent.setup();
-    render(<App />);
+    render(<App initialView="ops" initialDebugMode skipClientGate />);
 
     await waitFor(() => expect(findTreeCard('NAVIDAD-2026')).not.toBeNull());
     await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));

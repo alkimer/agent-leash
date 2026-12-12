@@ -87,8 +87,20 @@ function withPortalEndpoints(
   }) as unknown as typeof fetch;
 }
 
+async function signInAsClient(
+  user: ReturnType<typeof userEvent.setup>,
+  orgId: string,
+): Promise<HTMLElement> {
+  const card = await screen.findByTestId(`client-gate-card-${orgId}`);
+  await user.click(card);
+  const form = await screen.findByTestId('client-gate-password-form');
+  await user.type(within(form).getByLabelText('Password'), '1234');
+  await user.click(within(form).getByRole('button', { name: 'Sign In' }));
+  return screen.findByTestId('client-portal');
+}
+
 describe('Client Portal (Apple-style minimalist view)', () => {
-  it('displays exact preprod balances without double-counting and reveals Cardano links in Advanced Mode', async () => {
+  it('shows big client selector, requires password 1234, hides operator tabs until debug icon is clicked, and reveals Cardano links in Advanced Mode', async () => {
     const rootMission = mission({
       id: 'root-1',
       name: 'Cloud Operations Q4',
@@ -207,12 +219,29 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await screen.findAllByText('Cloud Operations Q4');
-    await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));
-    await user.click(screen.getByRole('button', { name: 'Client Portal' }));
+    // Starts on big Client Picker landing screen
+    const gateCard = await screen.findByTestId('client-gate-card-org-a');
+    expect(within(gateCard).getByText('Acme Corp')).toBeTruthy();
+    await user.click(gateCard);
+
+    // Rejects wrong password, accepts 1234
+    const pwForm = await screen.findByTestId('client-gate-password-form');
+    await user.type(within(pwForm).getByLabelText('Password'), '9999');
+    await user.click(within(pwForm).getByRole('button', { name: 'Sign In' }));
+    expect(screen.getByTestId('client-gate-error').textContent).toBe('Incorrect password.');
+
+    await user.clear(within(pwForm).getByLabelText('Password'));
+    await user.type(within(pwForm).getByLabelText('Password'), '1234');
+    await user.click(within(pwForm).getByRole('button', { name: 'Sign In' }));
 
     const portal = await screen.findByTestId('client-portal');
     expect(within(portal).getByText('Acme Corp')).toBeTruthy();
+
+    // Operator tabs are hidden by default in demo mode
+    expect(screen.queryByRole('button', { name: 'Operación' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Clients' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Vendors' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Debug · Wallets' })).toBeNull();
 
     // Balance summary: 500 treasury + (60 + 20 + 10) reserved in missions + 25 sponsor = 615 tADA
     expect(within(portal).getByTestId('cp-total-balance').textContent).toBe('615 tADA');
@@ -279,6 +308,13 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     expect(within(portal).getByTestId('cp-mission-tech-root-1')).toBeTruthy();
     expect(within(portal).getByRole('tab', { name: 'Sponsor Fees' })).toBeTruthy();
     expect(within(portal).getAllByRole('link', { name: /Cardanoscan/i }).length).toBeGreaterThan(0);
+
+    // Clicking the Debug icon button enables all operator tabs & controls
+    await user.click(screen.getByTestId('debug-mode-toggle'));
+    expect(screen.getByRole('button', { name: 'Operación' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Clients' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Vendors' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Debug · Wallets' })).toBeTruthy();
   });
 
   it('creates a mission with Max Depth, displays TOKEN_MISSION with Copy button, and tops up funds', async () => {
@@ -337,9 +373,7 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await screen.findByText('Client Portal');
-    await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));
-    await user.click(screen.getByRole('button', { name: 'Client Portal' }));
+    await signInAsClient(user, 'org-a');
 
     // Empty state uses "+ New Mission" (never "Create first mission")
     expect(screen.getAllByRole('button', { name: '+ New Mission' }).length).toBeGreaterThanOrEqual(2);
@@ -420,9 +454,9 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await screen.findByText('Client Portal');
+    await signInAsClient(user, 'org-a');
+    await user.click(screen.getByTestId('debug-mode-toggle'));
     await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));
-    await user.click(screen.getByRole('button', { name: 'Client Portal' }));
     await user.click(screen.getAllByRole('button', { name: '+ New Mission' })[0]!);
     const createDialog = await screen.findByRole('dialog', { name: 'New Mission' });
     await user.type(within(createDialog).getByLabelText('Mission Name'), 'Slow Campaign');
