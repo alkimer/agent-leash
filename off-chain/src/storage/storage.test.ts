@@ -470,6 +470,10 @@ describe('C03 SQLite Storage, Locks & Risk Exposure', () => {
       state: 'CREATED',
     });
     expect(regress.ok).toBe(false);
+    const staleRead = await store.updateTopUpState('topup-1', { state: 'UNKNOWN', txHash: 'a'.repeat(64) });
+    expect(staleRead.ok && staleRead.data.state).toBe('CONFIRMED');
+    const conflicting = await store.updateTopUpState('topup-1', { state: 'UNKNOWN', txHash: 'b'.repeat(64) });
+    expect(conflicting.ok).toBe(false);
 
     const topups = await store.listTopUps('org-1', 'devnet');
     expect(topups).toHaveLength(1);

@@ -1602,7 +1602,9 @@ export class SqliteMissionStore implements MissionStorePort {
       }
 
       if (existing.state === 'CONFIRMED' && patch.state && patch.state !== 'CONFIRMED') {
-        return ok(rowToTopUp(existing));
+        // Concurrent readback may arrive after another observer has already finalized.
+        if (patch.state === 'UNKNOWN' && patch.txHash === existing.tx_hash) return ok(rowToTopUp(existing));
+        return errCode(ErrorCodes.POLICY_VIOLATION, 'A confirmed top-up cannot regress');
       }
       if (existing.tx_hash && patch.txHash && existing.tx_hash !== patch.txHash) {
         return errCode(
