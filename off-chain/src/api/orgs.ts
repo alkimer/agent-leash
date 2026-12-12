@@ -11,6 +11,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { ORG_ID_PATTERN, orgIdCandidates } from './orgId.js';
 import path from 'node:path';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
@@ -87,11 +88,12 @@ export interface OrgRoutesContext {
 const OrgIdSchema = z
   .string()
   .trim()
-  .regex(/^[a-z0-9][a-z0-9-]{1,39}$/, 'orgId: 2-40 chars, lowercase letters, digits or "-"');
+  .regex(ORG_ID_PATTERN, 'orgId: 2-40 chars, lowercase letters, digits or "-"');
 
 const CreateOrgSchema = z
   .object({
-    orgId: OrgIdSchema,
+    // Optional: when omitted the service generates one from the name (never reusing an id).
+    orgId: OrgIdSchema.optional(),
     name: z.string().trim().min(1).max(80),
   })
   .strict();
@@ -274,8 +276,19 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
         send(res, errCode(ErrorCodes.VALIDATION_ERROR, zodMessage(parsed.error)));
         return;
       }
-      const { orgId, name } = parsed.data;
-      const created = store.createOrganization(orgId, name);
+      const { name } = parsed.data;
+      // No orgId given: generate one from the name. createOrganization (INSERT OR IGNORE)
+      // is the atomic uniqueness check, so the first free candidate wins even under races.
+      const orgId =
+        parsed.data.orgId ??
+        orgIdCandidates(name).find((candidate) => store.createOrganization(candidate, name) !== null);
+      if (!orgId) {
+        send(res, errCode(ErrorCodes.ORG_CONFLICT, 'Could not generate a free client id; try again'));
+        return;
+      }
+      const created = parsed.data.orgId
+        ? store.createOrganization(orgId, name)
+        : store.getOrganization(orgId);
       if (!created) {
         const existing = store.getOrganization(orgId);
         send(

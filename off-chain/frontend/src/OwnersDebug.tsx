@@ -106,7 +106,6 @@ export function OwnersView({
 }: Notify & { onOpenDebug: (orgId: string) => void; onOrgsChanged: () => void }) {
   const [orgs, setOrgs] = useState<OrgSummary[]>([]);
   const [showArchived, setShowArchived] = useState(false);
-  const [newOrgId, setNewOrgId] = useState('');
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
   const [secret, setSecret] = useState<RevealedSecret | null>(null);
@@ -132,7 +131,7 @@ export function OwnersView({
     e.preventDefault();
     setCreating(true);
     try {
-      const res = await api.createOrg(newOrgId.trim(), newName.trim());
+      const res = await api.createOrg(newName.trim());
       setSecret({
         title: `TOKEN_CLIENTE de ${res.org.orgId}`,
         credential: res.clientCredential,
@@ -140,7 +139,6 @@ export function OwnersView({
         apiBaseUrl: res.apiBaseUrl,
       });
       onSuccess(`Cliente ${res.org.orgId} creado con su Treasury y su Sponsor.`);
-      setNewOrgId('');
       setNewName('');
       await load();
       onOrgsChanged();
@@ -183,19 +181,10 @@ export function OwnersView({
         </div>
         <p className="muted-note">
           Crea la organización cliente, su <strong>Treasury</strong> y su <strong>Sponsor</strong>{' '}
-          (custodiadas por Agent-Leash, una sola vez) y emite la <strong>API key del cliente</strong>.
+          (custodiadas por Agent-Leash, una sola vez) y emite la <strong>API key del cliente</strong>. El ID
+          del cliente se genera solo a partir del nombre.
         </p>
         <form className="owners-form" onSubmit={(e) => void handleCreate(e)}>
-          <label className="field">
-            <span>ID (slug)</span>
-            <input
-              value={newOrgId}
-              onChange={(e) => setNewOrgId(e.target.value.toLowerCase())}
-              placeholder="fravega"
-              pattern="[a-z0-9][a-z0-9-]{1,39}"
-              required
-            />
-          </label>
           <label className="field">
             <span>Nombre</span>
             <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="Fravega" required />

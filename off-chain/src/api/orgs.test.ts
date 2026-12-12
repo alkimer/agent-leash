@@ -93,6 +93,16 @@ describe('Clients, credentials and mission-token scoping — ADR-001 + ADR-002',
     expect(dup.status).toBe(409);
     expect(dup.json.error?.code).toBe('ORG_CONFLICT');
 
+    // --- without an orgId the service generates one from the name, never reusing a taken id
+    const generated = await call('POST', '/api/orgs', { body: { name: 'Garbarino S.A.' } });
+    expect(generated.status, generated.text).toBe(201);
+    expect(generated.json.data.org.orgId).toBe('garbarino-s-a');
+    expect(generated.json.data.clientCredential.token).toMatch(/^al_cli_/);
+    const sameName = await call('POST', '/api/orgs', { body: { name: 'Frávega' } });
+    expect(sameName.status, sameName.text).toBe(201);
+    expect(sameName.json.data.org.orgId).toMatch(/^fravega-[0-9a-f]{6}$/);
+    expect(sameName.json.data.org.treasuryAddress).not.toBe(fravegaTreasury);
+
     const musimundo = await call('POST', '/api/orgs', { body: { orgId: 'musimundo', name: 'Musimundo' } });
     expect(musimundo.status).toBe(201);
     const musiKey: string = musimundo.json.data.clientCredential.token;

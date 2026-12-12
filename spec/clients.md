@@ -43,6 +43,9 @@ mueven por la API y firma Agent-Leash.
 - **Alta** (`POST /api/orgs`, admin): crea el cliente, deriva su Treasury (raíz `hd-treasury-v1`), su
   Sponsor (`hd-sponsor-v1`) y emite `TOKEN_CLIENTE` (`al_cli_…`). Los índices de cuenta se asignan
   atómica y secuencialmente y **nunca se reutilizan**.
+  - El `orgId` es **opcional**: si no se envía, el servicio lo genera a partir del nombre (slug sin
+    acentos ni signos, p. ej. «Frávega S.A.» → `fravega-s-a`). Si ya existe —también archivado, porque
+    los ids nunca se reutilizan— agrega un sufijo aleatorio (`fravega-1a2b3c`). La web ya no lo pide.
 - **Creación de misión** (`POST /api/missions/root`, admin o cliente): recibe el nombre libre de la
   misión (`name`), presupuesto, política y destinatarios; el servidor deriva una clave dedicada desde
   `hd-agent-v1`, confirma `CreateRoot` en la cadena y devuelve `TOKEN_MISSION` (`al_msn_…`).

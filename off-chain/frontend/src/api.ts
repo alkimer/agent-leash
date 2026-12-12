@@ -406,10 +406,11 @@ export const api = {
     return request<OrgSummary[]>(`/api/orgs${includeArchived ? '?includeArchived=true' : ''}`);
   },
 
-  createOrg(orgId: string, name: string): Promise<CreateOrgResponse> {
+  /** The service generates the client id from the name. */
+  createOrg(name: string): Promise<CreateOrgResponse> {
     return request<CreateOrgResponse>('/api/orgs', {
       method: 'POST',
-      body: JSON.stringify({ orgId, name }),
+      body: JSON.stringify({ name }),
     });
   },
 
