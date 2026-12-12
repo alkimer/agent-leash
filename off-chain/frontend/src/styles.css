@@ -444,6 +444,7 @@ p {
 }
 
 .mission-card {
+  position: relative;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -456,6 +457,45 @@ p {
 .mission-card--selected {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+}
+
+.mission-card--closing {
+  background: rgba(18, 24, 38, 0.72);
+  border-color: rgba(148, 163, 184, 0.25);
+}
+
+.mission-card--closing > :not(.mission-card__closing-overlay) {
+  opacity: 0.45;
+  filter: grayscale(0.45);
+  pointer-events: none;
+  user-select: none;
+}
+
+.mission-card__closing-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.mission-card__spinner {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 3px solid rgba(56, 189, 248, 0.22);
+  border-top-color: var(--accent);
+  background: rgba(11, 15, 23, 0.55);
+  box-shadow: 0 0 12px rgba(11, 15, 23, 0.7);
+  animation: mission-card-spin 0.85s linear infinite;
+}
+
+@keyframes mission-card-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .mission-card__top {

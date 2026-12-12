@@ -326,4 +326,77 @@ describe('AL-10 · Dashboard async close cascade recovery', () => {
     expect((within(findTreeCard('NAVIDAD-2026')!).getByRole('button', { name: 'Close' }) as HTMLButtonElement).disabled).toBe(false);
     cleanup();
   });
+
+  it('dims parent and all child cards with a centered spinner and disables all buttons while closing', async () => {
+    window.sessionStorage.clear();
+    const CHILD_A = mission({
+      id: 'mission-child-a',
+      rootId: ROOT.id,
+      parentId: ROOT.id,
+      depth: 1,
+      name: 'NAVIDAD-2026-Licuadora',
+      status: 'ACTIVE',
+      spendable: '10000000',
+    });
+    const CHILD_B = mission({
+      id: 'mission-child-b',
+      rootId: ROOT.id,
+      parentId: ROOT.id,
+      depth: 1,
+      name: 'NAVIDAD-2026-Heladera',
+      status: 'ACTIVE',
+      spendable: '10000000',
+    });
+
+    const server = createMockServer({
+      orgs: [org('org-a')],
+      missionsByOrg: { 'org-a': [ROOT, CHILD_A, CHILD_B] },
+    });
+
+    let resolveClose!: (op: ReturnType<typeof operation>) => void;
+    server.state.onClose = (call) =>
+      new Promise((resolve) => {
+        resolveClose = resolve;
+        void call;
+      }) as unknown as ReturnType<typeof operation>;
+
+    vi.stubGlobal('fetch', server.fetch);
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => expect(findTreeCard('NAVIDAD-2026')).not.toBeNull());
+    await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));
+
+    await user.click(within(findTreeCard('NAVIDAD-2026')!).getByRole('button', { name: 'Close' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`mission-closing-overlay-${ROOT.id}`)).toBeTruthy();
+    });
+
+    for (const [name, id] of [
+      ['NAVIDAD-2026', ROOT.id],
+      ['NAVIDAD-2026-Licuadora', CHILD_A.id],
+      ['NAVIDAD-2026-Heladera', CHILD_B.id],
+    ] as const) {
+      const card = findTreeCard(name)!;
+      expect(card.classList.contains('mission-card--closing')).toBe(true);
+      expect(within(card).getByTestId(`mission-closing-overlay-${id}`)).toBeTruthy();
+      for (const btn of within(card).getAllByRole('button') as HTMLButtonElement[]) {
+        expect(btn.disabled).toBe(true);
+      }
+      expect(within(card).getByRole('button', { name: 'Closing…' })).toBeTruthy();
+    }
+
+    resolveClose(
+      operation({
+        operationId: 'op-close-done',
+        kind: 'CLOSE',
+        missionId: ROOT.id,
+        paymentState: 'CONFIRMED',
+        txHash: 'aa'.repeat(32),
+      }),
+    );
+    cleanup();
+  });
 });
+

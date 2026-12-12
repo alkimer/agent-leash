@@ -1858,27 +1858,40 @@ export function App() {
     );
   };
 
-  const renderTreeNode = (node: MissionTreeNode): React.ReactNode => {
+  const renderTreeNode = (node: MissionTreeNode, ancestorClosing = false): React.ReactNode => {
     const m = node.mission;
     const nodeCascade = activeCascadeByMissionId.get(m.id);
     const nodeProgress = nodeCascade?.nodes.find((n) => n.missionId === m.id);
     const isClosingCascade = Boolean(nodeCascade);
+    const isSelfClosing = isClosingCascade || closingId === m.id;
+    const isBranchClosing = isSelfClosing || ancestorClosing;
+    const isClosing = isBranchClosing && m.status !== 'CLOSED';
     const hasUncertainSpend = uncertainMissionIds.has(m.id);
-    const isActive = m.status === 'ACTIVE' && !isClosingCascade && !hasUncertainSpend;
+    const isActive = m.status === 'ACTIVE' && !isClosing && !hasUncertainSpend;
     const canDelegate = isActive && m.policy.mayDelegate && m.depth < m.policy.maxDepth;
-    const canClose = m.status !== 'CLOSED' && !isClosingCascade && !hasUncertainSpend;
+    const canClose = m.status !== 'CLOSED' && !isClosing && !hasUncertainSpend;
     const depthLabel = m.depth === 0 ? 'Root' : m.depth === 1 ? 'Child' : `Depth ${m.depth}`;
 
     return (
       <div key={m.id} className="tree-branch">
         <div
-          className={`mission-card ${payIntent?.missionId === m.id ? 'mission-card--selected' : ''}`}
+          className={`mission-card ${payIntent?.missionId === m.id ? 'mission-card--selected' : ''} ${isClosing ? 'mission-card--closing' : ''}`}
           style={{ cursor: isActive ? 'pointer' : 'default' }}
           onClick={() => {
             if (!isActive) return;
             openPayFormFor(m);
           }}
         >
+          {isClosing && (
+            <div
+              className="mission-card__closing-overlay"
+              aria-label="Closing mission"
+              data-testid={`mission-closing-overlay-${m.id}`}
+            >
+              <div className="mission-card__spinner" aria-hidden="true" />
+            </div>
+          )}
+
           <div className="mission-card__top">
             <div className="mission-card__identity">
               <span className="depth-pill">{depthLabel}</span>
@@ -1964,7 +1977,7 @@ export function App() {
               disabled={!canDelegate}
               onClick={() => openDelegateModal(m)}
               title={
-                isClosingCascade
+                isClosing
                   ? 'Cierre en cascada en curso'
                   : !m.policy.mayDelegate
                     ? 'Delegation disabled by policy'
@@ -1987,16 +2000,18 @@ export function App() {
             <button
               type="button"
               className="btn btn-sm btn-danger"
-              disabled={!canClose || closingId === m.id}
+              disabled={!canClose}
               onClick={() => void handleCloseMission(m, 'sponsored')}
             >
-              {closingId === m.id || isClosingCascade ? 'Closing…' : 'Close'}
+              {isClosing ? 'Closing…' : 'Close'}
             </button>
           </div>
         </div>
 
         {node.children.length > 0 && (
-          <div className="tree-children">{node.children.map((child) => renderTreeNode(child))}</div>
+          <div className="tree-children">
+            {node.children.map((child) => renderTreeNode(child, isBranchClosing))}
+          </div>
         )}
       </div>
     );
