@@ -68,12 +68,14 @@ DB_PATH="${DB_PATH:-$(env_value DB_PATH)}"
 # Decisión 4 del brief: etiquetas inequívocas y falla cerrada. `devnet` se
 # acepta como alias histórico de `yaci` porque el código todavía lo usa.
 case "$CHAIN_MODE" in
-  memory) EXPECTED_NETWORK="${NETWORK:-devnet}" ;;
-  yaci|devnet) EXPECTED_NETWORK="${NETWORK:-devnet}" ;;
-  preprod) EXPECTED_NETWORK="${NETWORK:-preprod}" ;;
+  memory|yaci|devnet) EXPECTED_NETWORK=devnet ;;
+  preprod) EXPECTED_NETWORK=preprod ;;
   mainnet) fail "CHAIN_MODE=mainnet está prohibido en este MVP." ;;
   *) fail "CHAIN_MODE='$CHAIN_MODE' desconocido. Valores válidos: memory | yaci | preprod." ;;
 esac
+if [ "${1:-start}" = start ] && [ -n "$NETWORK" ] && [ "$NETWORK" != "$EXPECTED_NETWORK" ]; then
+  fail "NETWORK=$NETWORK no coincide con CHAIN_MODE=$CHAIN_MODE. Se esperaba $EXPECTED_NETWORK."
+fi
 # `yaci` todavía no es un modo del servidor: se le pasa su alias actual.
 SERVER_CHAIN_MODE="$CHAIN_MODE"
 [ "$CHAIN_MODE" = "yaci" ] && SERVER_CHAIN_MODE="devnet"
@@ -223,6 +225,7 @@ MANIFEST="${DEPLOYMENT_MANIFEST:-$MANIFEST}"
 if [ "$CHAIN_MODE" = "preprod" ]; then
   [ "$HAVE_SCRIPT" = 1 ] || fail "CHAIN_MODE=preprod exige blueprint/plutus.json: una firma real sin script válido queda bloqueada."
   [ -n "$(env_value DEMETER_API_KEY)${DEMETER_API_KEY:-}" ] || fail "CHAIN_MODE=preprod exige DEMETER_API_KEY (clave de proveedor externa, RT-13). No se publica ninguna clave en el repo."
+  [ -n "$(env_value KEY_ROOT_SECRET_FILE)${KEY_ROOT_SECRET_FILE:-}$(env_value KEY_ROOT_SECRET)${KEY_ROOT_SECRET:-}" ] || fail "Preprod requiere KEY_ROOT_SECRET_FILE con la clave externa de custodia."
   if [ -n "$MANIFEST" ]; then
     MANIFEST_PATH="$MANIFEST"; [ "${MANIFEST_PATH#/}" = "$MANIFEST_PATH" ] && MANIFEST_PATH="$ROOT/${MANIFEST#./}"
     [ -f "$MANIFEST_PATH" ] || fail "DEPLOYMENT_MANIFEST=$MANIFEST no existe."
@@ -239,7 +242,7 @@ info "Levantando la API en http://$HOST:$PORT …"
 (
   cd "$ROOT/off-chain"
   HOST="$HOST" PORT="$PORT" CHAIN_MODE="$SERVER_CHAIN_MODE" DB_PATH="$DB_PATH" \
-    ${NETWORK:+NETWORK="$NETWORK"} \
+    NETWORK="$EXPECTED_NETWORK" \
     setsid nohup npx tsx src/api/server.ts >"$LOG_DIR/api.log" 2>&1 &
   echo $! >"$(pid_file api)"
 )
@@ -290,8 +293,7 @@ check_health() {
 
 status=0
 for _ in {1..80}; do
-  if check_health; then break; fi
-  rc=$?
+  if check_health; then break; else rc=$?; fi
   if [ "$rc" -ge 4 ]; then
     printf '%s✗ La API responde pero no con la red/el modo esperados (%s/%s): %s%s\n' \
       "$RED" "$EXPECTED_NETWORK" "$SERVER_CHAIN_MODE" "${HEALTH_BODY:-sin cuerpo}" "$OFF" >&2

@@ -48,8 +48,15 @@ export class ApiClientError extends Error {
   }
 }
 
-// MVP: the dashboard sends no token. The local Vite proxy adds the admin token server-side
-// (vite.config.ts), so nothing secret lives in the browser. Clear any token saved by older builds.
+// Operator credentials are supplied explicitly, scoped to this page's lifetime.
+let sessionToken = '';
+export function setSessionToken(value: string): void {
+  sessionToken = value.trim();
+}
+export function hasSessionToken(): boolean {
+  return sessionToken.length > 0;
+}
+
 try {
   sessionStorage.removeItem('agent-leash.api-token');
 } catch {
@@ -70,6 +77,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     Accept: 'application/json',
   };
 
+  if (sessionToken) headers.Authorization = 'Bearer ' + sessionToken;
   if (init?.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
@@ -139,6 +147,86 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
+// One pending command per organization and target, shared by both dashboards.
+// No response or credential is cached. Keep the original expiry on an explicit retry.
+const busyKeys = new Set<string>();
+const terminal = (state: string) => ['CONFIRMED','FAILED','REJECTED','EXPIRED'].includes(state);
+function intentKey(network: string, org: string, target: string) {
+  return 'agent-leash.pending.' + JSON.stringify([network, org, target]);
+}
+
+type MissionCommand = RootRequest | DelegateRequest;
+async function runMissionCommand<P extends MissionCommand, T>(
+  key: string, payload: P, submit: (frozen: P) => Promise<T>, operation: (result: T) => Operation,
+): Promise<T> {
+  if (busyKeys.has(key)) throw new Error('Hay una solicitud en curso.');
+  const previous = sessionStorage.getItem(key);
+  const frozen: P = previous ? JSON.parse(previous) : payload;
+  const id = frozen.operationId;
+  busyKeys.add(key);
+  try {
+    if (previous) {
+      let op: Operation | undefined;
+      try {
+        op = await api.getOperation(id);
+      } catch (error) {
+        // GET hides inaccessible IDs as well. Never generate another identifier on absence.
+        if (!(error instanceof ApiClientError && error.code === 'VALIDATION_ERROR' &&
+              error.message === `Operation '${id}' not found`)) throw error;
+      }
+      if (op) {
+        if (terminal(op.paymentState)) sessionStorage.removeItem(key);
+        throw new Error(`Orden anterior ${id} · ${op.paymentState}. No se envió otra orden. Revisá el registro antes de continuar.`);
+      }
+      if (!window.confirm(`No se encontró la operación ${id}. ¿Reenviar exactamente la solicitud original con el mismo identificador y vencimiento? Los cambios del formulario se descartan.`)) {
+        throw new Error('Se conservó la solicitud original.');
+      }
+    }
+    sessionStorage.setItem(key, JSON.stringify(frozen));
+    const result = await submit(frozen);
+    if (terminal(operation(result).paymentState)) sessionStorage.removeItem(key);
+    return result;
+  } catch (err) {
+    if (err instanceof ApiClientError && !previous && [400,401,403,404,422].includes(err.status)) {
+      sessionStorage.removeItem(key);
+      throw err;
+    }
+    if (sessionStorage.getItem(key)) {
+      throw new Error(`Operación ${id} pendiente. Consultá su estado antes de continuar. ${err instanceof Error ? err.message : ''}`);
+    }
+    throw err;
+  } finally {
+    busyKeys.delete(key);
+  }
+}
+
+/** Reload recovery only reads existing UUIDs and never issues a second command. */
+export async function recoverMissionCommands(network: string, org: string): Promise<string[]> {
+  const labels: string[] = [];
+  const prefix = 'agent-leash.pending.' + JSON.stringify([network, org]).slice(0, -1) + ',';
+  for (const key of Object.keys(sessionStorage).filter(k => k.startsWith(prefix))) {
+    if (busyKeys.has(key)) continue;
+    const saved = sessionStorage.getItem(key);
+    if (!saved) continue;
+    try {
+      const { operationId, topupId } = JSON.parse(saved);
+      if (topupId) {
+        const record = (await api.getClientTopUps(org)).find(r => r.topupId === topupId);
+        const status = record?.state ?? record?.status;
+        if (status && terminal(status) && sessionStorage.getItem(key) === saved) sessionStorage.removeItem(key);
+        labels.push(`Recarga ${topupId} · ${status ?? 'pendiente'}`);
+      } else if (operationId) {
+        const op = await api.getOperation(operationId);
+        if (terminal(op.paymentState) && sessionStorage.getItem(key) === saved) sessionStorage.removeItem(key);
+        labels.push(`${op.kind} ${operationId} · ${op.paymentState}`);
+      }
+    } catch {
+      labels.push('Queda una orden pendiente de consulta. Conservamos su identificador.');
+    }
+  }
+  return labels;
+}
+
 export const api = {
   getHealth(): Promise<HealthResponse> {
     return request<HealthResponse>('/api/health');
@@ -157,22 +245,18 @@ export const api = {
     return Array.isArray(res) ? res : res.missions;
   },
 
-  async createRootMission(orgId: string, payload: RootRequest): Promise<CreateRootResponse> {
-    const qs = `?orgId=${encodeURIComponent(orgId)}`;
-    return request<CreateRootResponse>(`/api/missions/root${qs}`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+  async createRootMission(orgId: string, payload: RootRequest, network = 'devnet'): Promise<CreateRootResponse> {
+    return runMissionCommand(intentKey(network, orgId, 'root'), payload,
+      frozen => request<CreateRootResponse>(`/api/missions/root?orgId=${encodeURIComponent(orgId)}`, {
+        method: 'POST', body: JSON.stringify(frozen),
+      }), result => result.operation);
   },
 
-  async delegateMission(missionId: MissionId, payload: DelegateRequest): Promise<DelegateResponse> {
-    return request<DelegateResponse>(
-      `/api/missions/${encodeURIComponent(missionId)}/delegate`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-    );
+  async delegateMission(missionId: MissionId, payload: DelegateRequest, orgId = '', network = 'devnet'): Promise<DelegateResponse> {
+    return runMissionCommand(intentKey(network, orgId, 'delegate:' + missionId), payload,
+      frozen => request<DelegateResponse>(`/api/missions/${encodeURIComponent(missionId)}/delegate`, {
+        method: 'POST', body: JSON.stringify(frozen),
+      }), result => result);
   },
 
   rotateMissionToken(
@@ -289,12 +373,32 @@ export const api = {
     return Array.isArray(res) ? res : res.topups;
   },
 
-  async createTestTopUp(payload: TopUpRequest): Promise<TopUpRecord> {
-    const res = await request<TopUpRecord | { topup: TopUpRecord }>('/api/admin/test-topups', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    return 'topup' in res ? res.topup : res;
+  async createTestTopUp(payload: TopUpRequest, network = 'devnet'): Promise<TopUpRecord> {
+    const key = intentKey(network, payload.orgId, 'topup');
+    if (busyKeys.has(key)) throw new Error('Recarga en curso.');
+    const saved = sessionStorage.getItem(key);
+    const frozen: TopUpRequest = saved ? JSON.parse(saved) : payload;
+    if (saved && JSON.stringify({ ...payload, topupId: frozen.topupId }) !== saved) {
+      throw new Error(`Recarga pendiente ${frozen.topupId}. Revisá la recarga anterior antes de cambiar el importe o destino.`);
+    }
+    sessionStorage.setItem(key, JSON.stringify(frozen));
+    busyKeys.add(key);
+    try {
+      const res = await request<TopUpRecord | { topup: TopUpRecord }>('/api/admin/test-topups', {
+        method: 'POST', body: JSON.stringify(frozen),
+      });
+      const record = 'topup' in res ? res.topup : res;
+      if (terminal(record.state ?? record.status)) sessionStorage.removeItem(key);
+      return record;
+    } catch (err) {
+      if (!saved && err instanceof ApiClientError && [400,401,403,404,422].includes(err.status)) {
+        sessionStorage.removeItem(key);
+        throw err;
+      }
+      throw new Error(`Recarga ${frozen.topupId} sin confirmar. Volvé a consultar con el mismo importe y destino.`);
+    } finally {
+      busyKeys.delete(key);
+    }
   },
 
   // --- Organizations (owners), credentials & debug (ADR-001 phase 1)

@@ -194,6 +194,8 @@ export type OperationReconciliation = {
  * It never holds signing material: only the hash of the signed body.
  */
 export type OperationIntent = {
+  /** Display labels survive a delayed ledger receipt and restart. */
+  missionNames?: Record<string, string>;
   kind: OperationKind;
   missionId?: MissionId;
   /** Payment destination as requested; for Close it is the protocol beneficiary of the datum. */

@@ -52,6 +52,7 @@ type IssuedTokenModalPayload = {
 };
 
 export interface ClientPortalViewProps {
+  blockedIds?: ReadonlySet<string>;
   orgId: string;
   orgName?: string;
   network: Network | undefined;
@@ -120,6 +121,7 @@ function missionStatusSpanish(status: MissionView['status']): { label: string; p
 }
 
 export function ClientPortalView({
+  blockedIds,
   orgId,
   orgName,
   network,
@@ -335,7 +337,7 @@ export function ClientPortalView({
           mayDelegate: newMayDelegate,
           maxDepth: maxDepthNum,
         },
-      });
+      }, network);
       const op = res.operation;
       const outcome = classifyPaymentState(op.paymentState);
       onBanner({
@@ -447,12 +449,16 @@ export function ClientPortalView({
       return;
     }
 
+    if (blockedIds?.has(delegateTarget.id)) {
+      setDelegateError('La misión está en cierre o pendiente de conciliación.');
+      return;
+    }
     setDelegateSubmitting(true);
     try {
       const op = await api.delegateMission(delegateTarget.id, {
         operationId: newOperationId(),
         children,
-      });
+      }, orgId, network);
       const outcome = classifyPaymentState(op.paymentState);
       onBanner({
         kind: bannerKindFor(outcome),
@@ -515,7 +521,7 @@ export function ClientPortalView({
         topupId: newOperationId(),
         orgId,
         ...targetPayload,
-      });
+      }, network);
       const outcome = classifyTopUpStatus(rec.state ?? rec.status);
       onBanner({
         kind: bannerKindFor(outcome),
@@ -552,7 +558,7 @@ export function ClientPortalView({
 
   const renderMissionCardTree = (node: MissionTreeNode, isChild = false): React.ReactNode => {
     const m = node.mission;
-    const isActive = m.status === 'ACTIVE';
+    const isActive = m.status === 'ACTIVE' && !blockedIds?.has(m.id);
     const canDelegate = isActive && m.policy.mayDelegate && m.depth < m.policy.maxDepth;
     const canClose = m.status !== 'CLOSED';
     const statusInfo = missionStatusSpanish(m.status);

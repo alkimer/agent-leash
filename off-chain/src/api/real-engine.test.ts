@@ -1,4 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { serializeData } from '@meshsdk/core';
+import { getAppliedMissionScript } from '../chain/codec.js';
+import { plutusMissionDatum } from '../chain/mesh-codec.js';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -25,9 +28,10 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
   let store: SqliteMissionStore;
   let keyring: CustodialKeyring;
   let auditReads = 0;
+  let chain: DemeterBlockfrostProvider;
 
   beforeAll(async () => {
-    const chain = new DemeterBlockfrostProvider({
+    chain = new DemeterBlockfrostProvider({
       indexerUrl: 'http://127.0.0.1:9/unused',
       apiKey: 'unused',
       network: 'preprod',
@@ -227,6 +231,116 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
     });
     expect(topup.json.ok).toBe(false);
     expect(topup.json.error?.code).toBe('INSUFFICIENT_FUNDS');
+  });
+
+  it.each(['CREATE_ROOT', 'PAY', 'DELEGATE'] as const)(
+    'R04 · %s requires every Mesh output before finalizing and records a single fee',
+    async kind => {
+      const script = getAppliedMissionScript();
+      const treasury = store.getTreasuryWallet('fravega', 'preprod')!;
+      const sponsor = store.getSponsorWalletSync('fravega', 'preprod')!;
+      const agent = store.listAgents('fravega')[0]!;
+      const txHash = ({ CREATE_ROOT: '91', PAY: '92', DELEGATE: '93' }[kind]).repeat(32);
+      const rootId = txHash;
+      const childIds = kind === 'DELEGATE' ? ['95'.repeat(32)] : [];
+      const operationId = randomUUID();
+      const createdAt = new Date().toISOString();
+      await store.createOperationIdempotent('admin', {
+        operationId, orgId: 'fravega', kind, missionId: rootId, childIds, txHash,
+        paymentState: 'UNKNOWN', serviceState: 'NOT_REQUESTED', createdAt, updatedAt: createdAt,
+      }, operationId);
+      store.acquireLock('mission:' + rootId, operationId, 'utxo');
+      const outputs = [rootId, ...childIds].map((missionId, outputIndex) => ({
+        ref: { txHash, outputIndex }, address: script.scriptAddress,
+        lovelace: '10000000', assets: { [script.policyId + missionId]: '1' },
+        inlineDatumCbor: serializeData(plutusMissionDatum({
+          version: 1, missionId, rootId, parentId: outputIndex ? rootId : null,
+          ownerPkh: treasury.treasuryPkh, ownerReturnAddress: treasury.treasuryAddress,
+          agentPkh: agent.keyHash, sponsorAddress: sponsor.sponsorAddress, depth: outputIndex,
+          policy: { recipients: [treasury.treasuryAddress], maxPayment: '1000000',
+            expiryMs: Date.now() + 3600000, mayDelegate: false, maxDepth: 2 },
+          asset: 'lovelace',
+        }), 'Mesh'),
+      }));
+      let complete = false;
+      Object.assign(chain, {
+        transactionStatus: async () => 'CONFIRMED',
+        getConfirmedTx: async () => ({
+          txHash, network: 'preprod', inputs: [{ txHash: 'aa'.repeat(32), outputIndex: 0 }],
+          outputs: complete ? outputs : [...outputs.slice(0, -1), { ...outputs[0], address: treasury.treasuryAddress }],
+          fee: '250000', validContract: true,
+        }),
+      });
+      const reconcile = () => call('POST', '/api/operations/' + operationId + '/reconcile', { token: ADMIN, body: {} });
+      expect((await reconcile()).json.data.paymentState).toBe('UNKNOWN');
+      expect(await store.getMission(rootId)).toBeNull();
+      const locks = () => store.db.prepare('SELECT * FROM utxo_locks WHERE operation_id=?').all(operationId);
+      expect(locks()).toHaveLength(1);
+      complete = true;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await reconcile();
+        expect(result.json.data.paymentState, JSON.stringify(result.json)).toBe('CONFIRMED');
+      }
+      for (const id of [rootId, ...childIds]) expect((await store.getMission(id))?.utxo?.txHash).toBe(txHash);
+      expect(locks()).toHaveLength(0);
+      expect(store.db.prepare('SELECT amount FROM fee_records WHERE tx_hash=?').all(txHash)).toEqual([{amount:'250000'}]);
+    },
+  );
+
+  it('R06 · a delayed top-up reuses its durable hash even after 404 and does not submit again', async () => {
+    const topupId = randomUUID();
+    const hash = 'ea'.repeat(32);
+    const orgId = 'fravega';
+    const body = { topupId, orgId, treasuryLovelace:'10000000', sponsorLovelace:'0' };
+    const key = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+    const sponsorAddress = store.getSponsorWalletSync(orgId, 'preprod')!.sponsorAddress;
+    await store.createTopUpIdempotent({ topupId, orgId, network:'preprod', actorId:'admin',
+      sponsorAddress, requestHash:key, amount:'10000000', txHash:hash, state:'SUBMITTED' });
+    let status = 'NOT_FOUND';
+    let submits = 0;
+    Object.assign(chain, {
+      transactionStatus: async () => status,
+      submit: async () => { submits++; throw new Error('must not submit'); },
+      getConfirmedTx: async () => ({txHash:hash,network:'preprod',inputs:[{}],outputs:[{}],fee:'190000'}),
+    });
+    const replay = () => call('POST', '/api/admin/test-topups', { token: ADMIN, body });
+    const missing = await replay();
+    expect(missing.json.data?.state, JSON.stringify(missing.json)).toBe('UNKNOWN');
+    status = 'CONFIRMED';
+    expect((await replay()).json.data).toMatchObject({state:'CONFIRMED',txHash:hash,fee:'190000'});
+    expect(submits).toBe(0);
+  });
+
+  it('R05 · retry ignores only untouched nodes from a terminal plan after restart', async () => {
+    const db = new SqliteMissionStore(':memory:');
+    try {
+      const ids = ['aa','bb','cc'].map(x => x.repeat(32));
+      const nodes: MissionView[] = ids.map((id, i) => ({
+        id, rootId: ids[2]!, parentId: i === 2 ? null : ids[2]!, depth: i === 2 ? 0 : 1,
+        status: 'ACTIVE', asset: 'lovelace', ownerPkh: 'owner', agentPkh: 'agent',
+        sponsorAddress: 'sponsor', ownerReturnAddress: 'return', observedAt: new Date().toISOString(),
+        policy: { recipients: [], expiryMs: Date.now() + 3600000, maxPayment: '1', mayDelegate: false, maxDepth: 2 },
+        reserved: '10000000', minContinuation: '1500000', spendable: '8500000',
+        utxo: { txHash: id, outputIndex: 0 },
+      }));
+      const cascadeId = randomUUID();
+      const plan = { cascadeId, orgId: 'fravega', network: 'preprod' as const, actorId:'admin',
+        closeMode: 'sponsored' as const, targetMissionId: ids[2]!, orderedNodes: nodes, requestHash:'plan' };
+      expect(db.createOrResumeCloseCascade(plan).ok).toBe(true);
+      const turn = db.claimCascadeTurn(cascadeId, 'executor').cascade!;
+      db.updateCascadeNodeStep(cascadeId, ids[0]!, { phase: 'CONFIRMED', txHash: ids[0] });
+      db.updateCascadeNodeStep(cascadeId, ids[1]!, { phase: 'FAILED' });
+      expect(db.parkCascadeTurn(cascadeId, 'executor', turn.version, { phase: 'FAILED' })).toBe(true);
+      expect(db.getCloseCascade(cascadeId)?.nodes.map(n => n.phase)).toEqual(['CONFIRMED','FAILED','FAILED']);
+      // Reproduce a legacy pending ancestor and reopen the connection through the store.
+      db.db.prepare("UPDATE close_cascade_nodes SET phase='PENDING' WHERE mission_id=?").run(ids[2]);
+      const restarted = new SqliteMissionStore(db.db);
+      const next = restarted.createOrResumeCloseCascade({ ...plan, orderedNodes: nodes.slice(1), cascadeId: randomUUID() });
+      expect(next.ok && next.data.created).toBe(true);
+      expect(next.ok && next.data.nodes.map(n => n.missionId)).toEqual(ids.slice(1));
+    } finally {
+      db.close();
+    }
   });
 
   it('AL-10: real-engine close resolves full branch bottom-up and never closes on UNKNOWN chain data', async () => {

@@ -178,6 +178,43 @@ describe('T16 · AL-29 payment identity', () => {
     expect(payPosts(server)).toHaveLength(0);
   });
 
+  it('R07 · clears the previous cards, private text and consent while B is loading', async () => {
+    const server = createMockServer({
+      orgs: [org('org-a'), org('org-b')],
+      missionsByOrg: { 'org-a': [MISSION_A], 'org-b': [MISSION_B] },
+    });
+    const user = await boot(server);
+    const form = await openPaymentOf(user, 'Mission A');
+    await user.type(within(form).getByLabelText('Description'), 'Private notes A');
+    await user.click(within(form).getByLabelText(/Publish details/));
+    const gate = deferred();
+    server.state.hold['org-b'] = gate.promise;
+    await user.selectOptions(screen.getByLabelText('Client selector'), 'org-b');
+    expect(findTreeCard('Mission A')).toBeNull();
+    expect(screen.queryByTestId('pay-form-modal')).toBeNull();
+    gate.resolve();
+    await waitForTreeCard('Mission B');
+    const next = await openPaymentOf(user, 'Mission B');
+    expect((within(next).getByLabelText('Description') as HTMLInputElement).value).toBe('');
+    expect((within(next).getByLabelText(/Publish details/) as HTMLInputElement).checked).toBe(false);
+    expect(payPosts(server)).toHaveLength(0);
+  });
+
+  it('R09 · a cascade starting after the form opened prevents payment even on submit', async () => {
+    const server = createMockServer({ orgs: [org('org-a')], missionsByOrg: { 'org-a': [MISSION_A] } });
+    const user = await boot(server);
+    const form = await openPaymentOf(user, 'Mission A');
+    server.state.cascades = [{
+      cascadeId: 'cascade-a', targetMissionId: MISSION_A.id, totalNodes: 1,
+      completedNodes: 0, pendingNodes: 1, phase: 'WAITING', nodes: [],
+    }];
+    await user.click(refreshButton());
+    await waitFor(() => expect((within(form).getByRole('button', {name:'Send Direct Payment'}) as HTMLButtonElement).disabled).toBe(true));
+    const { fireEvent } = await import('@testing-library/react');
+    fireEvent.submit(form);
+    expect(payPosts(server)).toHaveLength(0);
+  });
+
   it('organization change with inverted responses: the late load never wins', async () => {
     const server = createMockServer({
       orgs: [org('org-a'), org('org-b')],

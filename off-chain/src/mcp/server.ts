@@ -205,7 +205,7 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
   // *when* its mission ends, never *where* the money goes.
   server.tool(
     'close_mission',
-    'Close a mission and automatically cascade-close all pending descendants in its branch (leaves first, one transaction per node). Returns the aggregate Operation (including its public UUID v4 operationId and result.cascade progress). Pass async=true to enqueue and poll progress with get_operation(operationId). Equivalent retries recover the active branch without duplicating spends.',
+    'Close a mission and automatically cascade-close all pending descendants in its branch (leaves first, one transaction per node). Returns the aggregate Operation (including its public UUID v4 operationId and result.cascade progress). Pass async=true to enqueue and poll progress with get_operation(operationId). Self-close revokes the mission token when settled. The authorized client can read the final result after revocation. Equivalent retries recover the active branch without duplicating spends.',
     {
       missionId: MissionIdSchema.optional(),
       operationId: OperationIdSchema.optional(),
@@ -267,7 +267,7 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
   if (tokenKind === 'client') {
     server.tool(
       'create_mission',
-      'Create a new Root Mission from the client Treasury and issue a one-time TOKEN_MISSION (al_msn_...) for the agent that will spend it.',
+      'If setting operationId, reuse an absolute expiryMs. Create a new Root Mission from the client Treasury and issue a one-time TOKEN_MISSION (al_msn_...) for the agent that will spend it.',
       {
         name: z.string().trim().min(1).max(80),
         amount: PositiveLovelaceSchema,
@@ -292,6 +292,15 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
         operationId,
         details,
       }) => {
+        // A relative duration is evaluated only for a fresh command. Replayable requests
+        // must pin their timestamp across restarts and independent MCP sessions.
+        if (operationId && expiryMs === undefined) {
+          return formatToolResult({ ok: false, error: createApiError(
+            ErrorCodes.VALIDATION_ERROR,
+            'When supplying operationId, supply an absolute expiryMs and reuse it on every retry.',
+            false,
+          ) });
+        }
         const resolvedExpiryMs =
           expiryMs ?? Date.now() + Math.round((expiryHours ?? 24) * 3_600_000);
         const result = await api.createRootMission({

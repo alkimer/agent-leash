@@ -164,6 +164,91 @@ function queryValue(value: unknown): string | undefined {
   return undefined;
 }
 
+/** Apply one real ledger receipt on both the immediate and read-only recovery paths. */
+export async function finalizeRealMission(
+  store: SqliteMissionStore, network: Network, operationId: string,
+  tx: ConfirmedTx | null, metadata: Awaited<ReturnType<RealEngineContext['reconcile']>>,
+) {
+  const op = await store.getOperation(operationId);
+  if (!op?.missionId || !op.txHash || !op.orgId) {
+    return errCode(ErrorCodes.VALIDATION_ERROR, 'Missing durable mission identity');
+  }
+  const { intent } = op.result ?? {};
+  const observedAt = new Date().toISOString();
+  const pending = async (reason: string) => {
+    const current = await store.getOperation(operationId);
+    if (current?.paymentState === 'CONFIRMED' && op.paymentState !== 'CONFIRMED') return ok(current);
+    const result: OperationResult = {
+      message: reason, intent,
+      reconciliation: { required: true, autoRetryBlocked: true, reason,
+        observed: 'CONFIRMED', lastCheckedAt: observedAt },
+    };
+    return store.updateOperationState(operationId, { paymentState: 'UNKNOWN', result });
+  };
+  if (!tx || tx.txHash !== op.txHash || tx.network !== network || tx.validContract === false ||
+      tx.outputsComplete === false || tx.inputsComplete === false || !(tx.spendInputs ?? tx.inputs).length) {
+    return pending('Confirmed transaction details are incomplete. Reconcile by operation ID.');
+  }
+  const script = getAppliedMissionScript();
+  const expected = new Set([op.missionId, ...(op.childIds ?? [])]);
+  if (op.kind === 'DELEGATE' && expected.size < 2) return pending('Missing expected child IDs');
+  const agents = store.listAgents();
+  const views: MissionView[] = [];
+  try {
+    for (const out of tx.outputs) {
+      if (out.address !== script.scriptAddress || !out.inlineDatumCbor) continue;
+      const datum = decodeOnChainMissionDatum(out.inlineDatumCbor);
+      if (!expected.has(datum.missionId)) continue;
+      if (out.ref.txHash !== tx.txHash || String(out.assets[script.policyId + datum.missionId]) !== '1' ||
+          (datum.missionId !== op.missionId && datum.parentId !== op.missionId)) {
+        return pending('Mission reference, asset or parent mismatch');
+      }
+      expected.delete(datum.missionId);
+      const reserved = BigInt(out.lovelace);
+      const agent = agents.find(a => a.keyHash === datum.agentPkh);
+      const name = intent?.missionNames?.[datum.missionId];
+      const minContinuation = computeMissionMinContinuation(out);
+      const view: MissionView = {
+        id: datum.missionId,
+        rootId: datum.rootId,
+        parentId: datum.parentId,
+        ...(name ? { name } : {}),
+        ownerPkh: datum.ownerPkh,
+        ownerReturnAddress: datum.ownerReturnAddress,
+        sponsorAddress: datum.sponsorAddress,
+        agentPkh: datum.agentPkh,
+        ...(agent && !agent.agentId.startsWith('msn-') ? { agentId: agent.agentId } : {}),
+        depth: datum.depth,
+        policy: datum.policy,
+        asset: 'lovelace',
+        reserved: reserved.toString(),
+        minContinuation: minContinuation.toString(),
+        spendable: (reserved > minContinuation ? reserved - minContinuation : 0n).toString(),
+        utxo: out.ref,
+        status: 'ACTIVE',
+        observedAt,
+      };
+      views.push(view);
+    }
+  } catch {
+    return pending('Could not decode all mission outputs');
+  }
+  if (expected.size) return pending('Missing mission output or continuation');
+  const primary = views.find(v => v.id === op.missionId)!;
+  if (views.some(v => v.rootId !== primary.rootId || v.ownerReturnAddress !== primary.ownerReturnAddress ||
+      v.sponsorAddress !== primary.sponsorAddress)) return pending('Inconsistent mission branch');
+  const fee = metadata.confirmedFeeLovelace;
+  if (!fee) return pending('Missing fee on the confirmed transaction');
+  const result: OperationResult = { message: 'Mission outputs confirmed on chain.', intent };
+  return store.finalizeMissionEffects(operationId, views, tx.spendInputs ?? tx.inputs, {
+    paymentState: 'CONFIRMED', txHash: tx.txHash, error: null, result, rail: 'direct',
+    ...metadata, fee,
+  }, {
+    orgId: op.orgId, network, txHash: tx.txHash, costType: 'NETWORK_FEE',
+    amount: fee, operationId, missionId: op.missionId, sponsorAddress: primary.sponsorAddress,
+  });
+}
+
 export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): void {
   const { store, network, chain, keyring } = ctx;
   const meshProvider = new DemeterMeshProvider(chain);
@@ -308,53 +393,6 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
     return ok({ mission, utxo, datum: decodeOnChainMissionDatum(utxo.inlineDatumCbor), orgId });
   };
 
-  /** Rebuild mission rows from the mission outputs a confirmed transaction created. */
-  const syncMissionOutputs = async (
-    txHash: string,
-    namesByMissionId?: ReadonlyMap<string, string>,
-  ): Promise<MissionView[]> => {
-    let outputs: ChainUtxo[] = [];
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      outputs = await chain.getTxOutputs(txHash);
-      if (outputs.length > 0) break;
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-    const observedAt = new Date().toISOString();
-    const views: MissionView[] = [];
-    for (const out of outputs) {
-      if (out.address !== script.scriptAddress || !out.inlineDatumCbor) continue;
-      const datum = decodeOnChainMissionDatum(out.inlineDatumCbor);
-      if (!out.assets[`${script.policyId}${datum.missionId}`]) continue;
-      const reserved = BigInt(out.lovelace);
-      const agent = agentByPkh(datum.agentPkh);
-      const name = namesByMissionId?.get(datum.missionId);
-      const minContinuation = computeMissionMinContinuation(out);
-      const view: MissionView = {
-        id: datum.missionId,
-        rootId: datum.rootId,
-        parentId: datum.parentId,
-        ...(name ? { name } : {}),
-        ownerPkh: datum.ownerPkh,
-        ownerReturnAddress: datum.ownerReturnAddress,
-        sponsorAddress: datum.sponsorAddress,
-        agentPkh: datum.agentPkh,
-        ...(agent && !agent.agentId.startsWith('msn-') ? { agentId: agent.agentId } : {}),
-        depth: datum.depth,
-        policy: datum.policy,
-        asset: 'lovelace',
-        reserved: reserved.toString(),
-        minContinuation: minContinuation.toString(),
-        spendable: (reserved > minContinuation ? reserved - minContinuation : 0n).toString(),
-        utxo: out.ref,
-        status: 'ACTIVE',
-        observedAt,
-      };
-      await store.upsertMission(view);
-      views.push(view);
-    }
-    return views;
-  };
-
   const failOp = async (operationId: string, error: ApiError) => {
     await store.updateOperationState(operationId, { paymentState: 'FAILED', error });
   };
@@ -410,6 +448,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
     /** Destination recorded in the intent; for Close it is the datum beneficiary. */
     recipient?: Address;
     childIds?: string[];
+    missionNames?: Record<string, string>;
     details?: OperationDetails;
     deferConfirmUntilVerified?: boolean;
     sponsorFundingRefs?: OutRef[];
@@ -471,6 +510,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
       ...(params.recipient ? { recipient: params.recipient } : {}),
       ...(params.amount ? { amount: params.amount } : {}),
       txHash: plannedHash,
+      missionNames: params.missionNames,
       recordedAt: new Date().toISOString(),
     };
 
@@ -508,6 +548,8 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
     } else {
       const signedSaved = await store.updateOperationState(params.operationId, {
         paymentState: 'SIGNED',
+        childIds: params.childIds,
+        amount: params.amount,
         missionId: params.missionId,
         txHash: plannedHash,
         result: resultPatch({
@@ -558,6 +600,13 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
           maxRetries: 2,
           baseDelayMs: 50,
         });
+        if (!params.deferConfirmUntilVerified) {
+          const metadata = await ctx.reconcile({ ...params, txHash: plannedHash, confirmedTx: recoveredTx.confirmedTx });
+          const applied = await finalizeRealMission(store, network, params.operationId, recoveredTx.confirmedTx, metadata);
+          if (!applied.ok) return applied;
+          return ok({ operation: applied.data, txHash: plannedHash,
+            confirmed: applied.data.paymentState === 'CONFIRMED', confirmedTx: recoveredTx.confirmedTx, intent });
+        }
         const recovered = await store.updateOperationState(params.operationId, {
           paymentState: params.deferConfirmUntilVerified ? 'SUBMITTED' : 'CONFIRMED',
           txHash: plannedHash,
@@ -666,19 +715,12 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         reason: 'Executor turn lost during metadata reconciliation',
       });
     }
-    // AL-17: an unmeasured fee is not a zero fee. Record one only when the ledger reported it.
-    // Close operations record fees atomically inside `finalizeCloseNode` after proof verification.
-    if (confirmed && !params.deferConfirmUntilVerified && reconciled.confirmedFeeLovelace) {
-      await store.recordFee({
-        orgId: params.orgId,
-        network,
-        txHash: settlement.data.txHash,
-        costType: 'NETWORK_FEE',
-        amount: reconciled.confirmedFeeLovelace,
-        operationId: params.operationId,
-        missionId: params.missionId,
-        sponsorAddress: params.sponsorAddress,
-      });
+    if (confirmed && !params.deferConfirmUntilVerified) {
+      const tx = settlement.data.confirmedTx ?? null;
+      const applied = await finalizeRealMission(store, network, params.operationId, tx, reconciled);
+      if (!applied.ok) return applied;
+      return ok({ operation: applied.data, txHash: plannedHash,
+        confirmed: applied.data.paymentState === 'CONFIRMED', confirmedTx: tx, intent });
     }
     const updated = await store.updateOperationState(params.operationId, {
       paymentState: finalState,
@@ -787,7 +829,10 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
     try {
       await body();
     } finally {
-      store.releaseLocksForOperation(params.operationId);
+      const op = await store.getOperation(params.operationId);
+      if (!op?.txHash || !['UNKNOWN','SIGNED','SUBMITTED'].includes(op.paymentState)) {
+        store.releaseLocksForOperation(params.operationId);
+      }
     }
   };
 
@@ -892,6 +937,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             signers: [treasury.signer, sponsor.signer],
             sponsorAddress: sponsor.address,
             missionId: built.data.missionId,
+            missionNames: payload.name ? { [built.data.missionId]: payload.name } : undefined,
             amount: payload.amount,
             ...(payload.details ? { details: payload.details } : {}),
           });
@@ -899,13 +945,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             send(res, result);
             return;
           }
-          const namesByMissionId = payload.name
-            ? new Map([[built.data.missionId, payload.name]])
-            : undefined;
-          const views = result.data.confirmed
-            ? await syncMissionOutputs(result.data.txHash, namesByMissionId)
-            : [];
-          const mission = views.find((m) => m.id === built.data.missionId) ?? null;
+          const mission = result.data.confirmed ? await store.getMission(built.data.missionId) : null;
           const issued =
             result.data.confirmed && mission
               ? issueMissionCredential({
@@ -1056,7 +1096,6 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             send(res, result);
             return;
           }
-          if (result.data.confirmed) await syncMissionOutputs(result.data.txHash);
           send(res, ok(result.data.operation));
         },
       );
@@ -1191,7 +1230,9 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             signers: [agentSigner(parent.data), keys.data.sponsor.signer],
             sponsorAddress: keys.data.sponsor.address,
             missionId: mission.id,
-            ...(built.data.childIds ? { childIds: built.data.childIds } : {}),
+            childIds: built.data.childIds,
+            missionNames: Object.fromEntries((built.data.childIds ?? []).flatMap(
+              (id, i) => payload.children[i]?.name ? [[id, payload.children[i]!.name!]] : [])),
             // AL-16: the same `details` the policy approved and the builder used, so the
             // record and the reconciliation describe the metadata the transaction carries.
             ...(payload.details ? { details: payload.details } : {}),
@@ -1200,15 +1241,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             send(res, result);
             return;
           }
-          const namesByMissionId = new Map<string, string>();
           const childIds = built.data.childIds ?? [];
-          childIds.forEach((cid, idx) => {
-            const cName = payload.children[idx]?.name;
-            if (cName) namesByMissionId.set(cid, cName);
-          });
-          if (result.data.confirmed) {
-            await syncMissionOutputs(result.data.txHash, namesByMissionId);
-          }
           const childMissions =
             result.data.confirmed && childIds.length > 0
               ? childIds.map((cid, idx) => {
@@ -1614,6 +1647,25 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
     }
   });
 
+  // Only the invocation that durably recorded a fresh hash may submit. A replay is read-only.
+  const transferReceipt = async (hash: string, signed?: string): Promise<ConfirmedTx | null> => {
+    try {
+      let tx: ConfirmedTx | null = null;
+      if (signed) {
+        const result = await settle(signed);
+        if (result.ok && result.data.txHash !== hash) return null;
+        if (result.ok && result.data.status === 'CONFIRMED') tx = result.data.confirmedTx ?? null;
+      }
+      if (!tx && await observeTxStatus(hash) === 'CONFIRMED') {
+        tx = (await readConfirmedTxResilient(chain, hash, { maxRetries: 1, baseDelayMs: 100 })).confirmedTx;
+      }
+      return tx && tx.txHash === hash && tx.network === network && tx.validContract !== false &&
+        tx.outputsComplete !== false && tx.outputs.length > 0 && tx.fee && BigInt(tx.fee) > 0n ? tx : null;
+    } catch {
+      return null;
+    }
+  };
+
   app.post('/api/admin/test-topups', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = TopUpRequestSchema.safeParse(req.body);
@@ -1678,8 +1730,21 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         send(res, idem);
         return;
       }
+      const answer = async (hash: string, signed?: string) => {
+        const receipt = await transferReceipt(hash, signed);
+        const updated = await store.updateTopUpState(payload.topupId, {
+          state: receipt ? 'CONFIRMED' : 'UNKNOWN', txHash: hash, fee: receipt?.fee,
+        });
+        if (!updated.ok) return send(res, updated);
+        send(res, ok({ ...updated.data, ...commercial, status: updated.data.state }));
+      };
       if (!idem.data.created) {
-        send(res, ok({ ...idem.data.topup, ...commercial, status: idem.data.topup.state }));
+        const existing = idem.data.topup;
+        if (existing.txHash && ['SUBMITTED', 'UNKNOWN', 'SIGNED'].includes(existing.state)) {
+          await answer(existing.txHash);
+        } else {
+          send(res, ok({ ...existing, ...commercial, status: existing.state }));
+        }
         return;
       }
 
@@ -1688,50 +1753,23 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         send(res, { ok: false, error });
       };
 
-      const distributorUtxos = await chain.listAddressUtxos(distributor.address);
-      const built = await buildMeshTransferTx({
-        meshProvider,
-        fromAddress: distributor.address,
-        fromUtxos: distributorUtxos,
-        outputs,
-        messageLines: ['Agent-Leash', `topup:${payload.topupId}`, `org:${payload.orgId}`],
-      });
-      if (!built.ok) {
-        await failTopUp(built.error);
-        return;
+      let signed: string;
+      try {
+        const distributorUtxos = await chain.listAddressUtxos(distributor.address);
+        const built = await buildMeshTransferTx({
+          meshProvider, fromAddress: distributor.address, fromUtxos: distributorUtxos, outputs,
+          messageLines: ['Agent-Leash', `topup:${payload.topupId}`, `org:${payload.orgId}`],
+        });
+        if (!built.ok) return await failTopUp(built.error);
+        signed = keyring.signTx(built.data, [{ root: 'distributor', accountIndex: 0 }]);
+      } catch {
+        return await failTopUp({ code: ErrorCodes.TX_SIGN_FAILED, message: 'Top-up preparation failed before submission', retryable: false });
       }
-      const signed = keyring.signTx(built.data, [{ root: 'distributor', accountIndex: 0 }]);
-      const settlement = await settle(signed);
-      if (!settlement.ok) {
-        await failTopUp(settlement.error);
-        return;
-      }
-      const state: PaymentState =
-        settlement.data.status === 'CONFIRMED'
-          ? 'CONFIRMED'
-          : settlement.data.status === 'REJECTED'
-            ? 'REJECTED'
-            : 'UNKNOWN';
-      const confirmedTx = state === 'CONFIRMED' ? await chain.getConfirmedTx(settlement.data.txHash) : null;
-      const updated = await store.updateTopUpState(payload.topupId, {
-        state,
-        txHash: settlement.data.txHash,
-        ...(confirmedTx?.fee ? { fee: confirmedTx.fee } : {}),
-        ...(settlement.data.reason
-          ? {
-              error: {
-                code: ErrorCodes.TX_SUBMIT_FAILED,
-                message: settlement.data.reason,
-                retryable: state === 'UNKNOWN',
-              },
-            }
-          : {}),
-      });
-      if (!updated.ok) {
-        send(res, updated);
-        return;
-      }
-      send(res, ok({ ...updated.data, ...commercial, status: updated.data.state }));
+      const hash = deterministicTxHash(signed);
+      if (!hash) return await failTopUp({ code: ErrorCodes.TX_SIGN_FAILED, message: 'Cannot identify signed top-up', retryable: false });
+      const recorded = await store.updateTopUpState(payload.topupId, { state: 'SUBMITTED', txHash: hash });
+      if (!recorded.ok) return send(res, recorded);
+      await answer(hash, signed);
     } catch (error) {
       next(error);
     }
@@ -1750,6 +1788,31 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         typeof req.body === 'object' && req.body && typeof (req.body as Record<string, unknown>).maxInputs === 'number'
           ? ((req.body as Record<string, unknown>).maxInputs as number)
           : undefined;
+
+      const requestedId = typeof req.body?.operationId === 'string' ? req.body.operationId.trim() : '';
+      type Entry = { operation_id: string; tx_hash: string; input_count: number; total: string; state: string; fee?: string };
+      const lookup = (id: string) => store.db.prepare(`
+        SELECT * FROM treasury_consolidations WHERE network=? AND org_id=?
+        AND (operation_id=? OR state='UNKNOWN') ORDER BY operation_id=? DESC LIMIT 1
+      `).get(network, keys.data.orgId, id, id) as Entry | undefined;
+      const respond = async (entry: Entry, signed?: string) => {
+        const receipt = entry.state === 'CONFIRMED' ? null : await transferReceipt(entry.tx_hash, signed);
+        if (receipt) {
+          await store.recordFee({
+            orgId: keys.data.orgId, network, txHash: entry.tx_hash, costType: 'NETWORK_FEE',
+            amount: receipt.fee, operationId: entry.operation_id, sponsorAddress: sponsor.address,
+          });
+          store.db.prepare("UPDATE treasury_consolidations SET state='CONFIRMED',fee=? WHERE network=? AND org_id=? AND operation_id=?")
+            .run(receipt.fee, network, keys.data.orgId, entry.operation_id);
+        }
+        const confirmed = entry.state === 'CONFIRMED' || Boolean(receipt);
+        send(res, ok({ operationId: entry.operation_id, consolidated: confirmed,
+          status: confirmed ? 'CONFIRMED' : 'UNKNOWN', orgId: keys.data.orgId,
+          treasuryAddress: treasury.address, inputUtxoCount: entry.input_count,
+          totalLovelace: entry.total, txHash: entry.tx_hash, fee: receipt?.fee ?? entry.fee ?? undefined }));
+      };
+      const previous = lookup(requestedId);
+      if (previous) return await respond(previous);
 
       const [treasuryUtxos, sponsorUtxos] = await Promise.all([
         chain.listAddressUtxos(treasury.address),
@@ -1786,40 +1849,16 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
       }
 
       const signed = keyring.signTx(built.data.txHex, [treasury.signer, sponsor.signer]);
-      const settlement = await settle(signed);
-      if (!settlement.ok) {
-        send(res, settlement);
-        return;
-      }
-
-      const confirmedTx =
-        settlement.data.status === 'CONFIRMED' ? await chain.getConfirmedTx(settlement.data.txHash) : null;
-      const fee = confirmedTx?.fee ?? '0';
-      if (settlement.data.status === 'CONFIRMED' && BigInt(fee) > 0n) {
-        await store.recordFee({
-          orgId: keys.data.orgId,
-          network,
-          txHash: settlement.data.txHash,
-          costType: 'NETWORK_FEE',
-          amount: fee,
-          operationId: `consolidate:${settlement.data.txHash}`,
-          sponsorAddress: sponsor.address,
-        });
-      }
-
-      send(
-        res,
-        ok({
-          consolidated: settlement.data.status === 'CONFIRMED',
-          status: settlement.data.status,
-          orgId: keys.data.orgId,
-          treasuryAddress: treasury.address,
-          inputUtxoCount: built.data.inputUtxoCount,
-          totalLovelace: built.data.totalLovelace,
-          txHash: settlement.data.txHash,
-          fee,
-        }),
-      );
+      const hash = deterministicTxHash(signed);
+      if (!hash) return send(res, errCode(ErrorCodes.TX_SIGN_FAILED, 'Cannot identify signed consolidation'));
+      const id = requestedId || 'consolidate:' + hash;
+      const inserted = store.db.prepare(`
+        INSERT OR IGNORE INTO treasury_consolidations
+        (network,org_id,operation_id,tx_hash,input_count,total,state) VALUES (?,?,?,?,?,?,'UNKNOWN')
+      `).run(network, keys.data.orgId, id, hash, built.data.inputUtxoCount, built.data.totalLovelace);
+      const entry = lookup(id);
+      if (!entry) return send(res, errCode(ErrorCodes.UTXO_LOCKED, 'Another consolidation is being reconciled'));
+      await respond(entry, inserted.changes ? signed : undefined);
     } catch (error) {
       next(error);
     }

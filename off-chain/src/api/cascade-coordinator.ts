@@ -433,25 +433,18 @@ export class CascadeCoordinator {
       if (!this.opts.store.assertCascadeTurn(cascadeId, this.executorId, turnVersion)) {
         return ok(this.opts.store.getCloseCascade(cascadeId)!.progress);
       }
-      const stepped = this.opts.store.updateCascadeNodeStep(cascadeId, node.missionId, {
-        phase: 'FAILED',
-        lastReason: error.message,
-        nextCheckAt: null,
-        cascadeLastReason: error.message,
-        cascadeNextCheckAt: null,
-        expectedExecutor,
-      });
-      const parked =
-        stepped &&
-        this.opts.store.parkCascadeTurn(cascadeId, this.executorId, turnVersion, {
-          phase: 'FAILED',
-          nextCheckAt: null,
-          lastReason: error.message,
-        });
-      if (!parked) {
-        return ok(this.opts.store.getCloseCascade(cascadeId)!.progress);
-      }
-      this.opts.store.releaseLocksForOperation(cascadeId);
+      // Mark the failure and retire untouched reservations in one fenced SQLite commit.
+      const parked = this.opts.store.db.transaction(() => {
+        if (!this.opts.store.updateCascadeNodeStep(cascadeId, node.missionId, {
+          phase: 'FAILED', lastReason: error.message, nextCheckAt: null, expectedExecutor,
+        })) return false;
+        if (!this.opts.store.parkCascadeTurn(cascadeId, this.executorId, turnVersion, {
+          phase: 'FAILED', nextCheckAt: null, lastReason: error.message,
+        })) throw new Error('Cascade turn changed while recording failure');
+        this.opts.store.releaseLocksForOperation(cascadeId);
+        return true;
+      })();
+      if (!parked) return ok(this.opts.store.getCloseCascade(cascadeId)!.progress);
       return { ok: false, error };
     };
 

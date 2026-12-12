@@ -708,6 +708,29 @@ export class SqliteMissionStore implements MissionStorePort {
     }
     this.keyRootCipher = options.keyRootCipher ?? null;
     this.now = options.now ?? (() => Date.now());
+    // Repair old terminal plans whose untouched ancestors still hold the unique node index.
+    this.database.transaction(() => {
+      const now = new Date(this.now()).toISOString();
+      const rows = this.database.prepare(`
+        SELECT DISTINCT c.cascade_id FROM close_cascades c
+        JOIN close_cascade_nodes n USING(cascade_id)
+        WHERE c.phase='FAILED' AND n.phase='PENDING' AND n.tx_hash IS NULL
+      `).all() as { cascade_id: string }[];
+      for (const row of rows) this.finishUnstartedNodes(row.cascade_id, now);
+    })();
+  }
+
+  private finishUnstartedNodes(cascadeId: string, now: string): void {
+    // A signed or ambiguous child retains its reservation for explicit reconciliation.
+    const result = this.database.prepare(`
+      UPDATE close_cascade_nodes SET phase='FAILED', next_check_at=NULL,
+        last_reason='Cancelled before preparation after a definitive branch failure', updated_at=?
+      WHERE cascade_id=? AND phase='PENDING' AND tx_hash IS NULL
+        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.operation_id=node_operation_id
+          AND (o.tx_hash IS NOT NULL OR o.prepared_tx_cbor IS NOT NULL
+            OR o.payment_state IN ('SIGNED','SUBMITTED','CONFIRMED')))
+    `).run(now, cascadeId);
+    if (result.changes) this.syncLinkedOperationsSync(cascadeId, now);
   }
 
   /** True when the custody roots are protected by a key outside the database (AL-03). */
@@ -725,7 +748,41 @@ export class SqliteMissionStore implements MissionStorePort {
     }
   }
 
+  /** Ledger projection, receipt and release must commit together, even after recovery. */
+  finalizeMissionEffects(
+    operationId: string,
+    views: MissionView[],
+    inputs: ReadonlyArray<{txHash: string; outputIndex: number}>,
+    patch: OperationStatePatch,
+    fee?: RecordFeeInput,
+  ): Result<StoredOperation> {
+    return this.database.transaction((): Result<StoredOperation> => {
+      const op = this.database.prepare('SELECT * FROM operations WHERE operation_id=?')
+        .get(operationId) as OperationRow | undefined;
+      if (!op || !op.tx_hash || op.tx_hash !== patch.txHash || op.payment_state === 'REJECTED') {
+        return errCode(ErrorCodes.POLICY_VIOLATION, 'Operation changed during confirmation');
+      }
+      const updated = this.patchOperation(operationId, patch);
+      if (!updated.ok) return updated;
+      for (const view of views) {
+        const current = this.database.prepare('SELECT * FROM missions WHERE id=?').get(view.id) as MissionRow | undefined;
+        // A late receipt must never resurrect a closed mission or replace a newer continuation.
+        if (current && (current.status === 'CLOSED' ||
+          (current.utxo_tx_hash && current.utxo_tx_hash !== op.tx_hash &&
+            !inputs.some(i => i.txHash === current.utxo_tx_hash && i.outputIndex === current.utxo_output_index)))) continue;
+        this.writeMission(view);
+      }
+      if (fee) this.insertFee(fee);
+      this.releaseLocksForOperation(operationId);
+      return updated;
+    })();
+  }
+
   async upsertMission(mission: MissionView): Promise<void> {
+    this.writeMission(mission);
+  }
+
+  private writeMission(mission: MissionView): void {
     this.database
       .prepare(
         `INSERT INTO missions (
@@ -1095,6 +1152,10 @@ export class SqliteMissionStore implements MissionStorePort {
     operationId: string,
     patch: OperationStatePatch,
   ): Promise<Result<StoredOperation>> {
+    return this.patchOperation(operationId, patch);
+  }
+
+  private patchOperation(operationId: string, patch: OperationStatePatch): Result<StoredOperation> {
     const txn = this.database.transaction((): Result<StoredOperation> => {
       const existing = this.database
         .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
@@ -1540,10 +1601,13 @@ export class SqliteMissionStore implements MissionStorePort {
         );
       }
 
-      if (existing.state === 'CONFIRMED' && patch.state === 'CREATED') {
+      if (existing.state === 'CONFIRMED' && patch.state && patch.state !== 'CONFIRMED') {
+        return ok(rowToTopUp(existing));
+      }
+      if (existing.tx_hash && patch.txHash && existing.tx_hash !== patch.txHash) {
         return errCode(
           ErrorCodes.POLICY_VIOLATION,
-          `TopUp "${topupId}" cannot transition from CONFIRMED to CREATED.`,
+          `TopUp "${topupId}" cannot change the recorded transaction hash.`,
         );
       }
 
@@ -1556,7 +1620,7 @@ export class SqliteMissionStore implements MissionStorePort {
             tx_hash = COALESCE(@tx_hash, tx_hash),
             fee = COALESCE(@fee, fee),
             prepared_tx_cbor = COALESCE(@prepared_tx_cbor, prepared_tx_cbor),
-            error_json = COALESCE(@error_json, error_json),
+            error_json = CASE WHEN @state='CONFIRMED' THEN NULL ELSE COALESCE(@error_json, error_json) END,
             updated_at = @updated_at
           WHERE topup_id = @topup_id`,
         )
@@ -1596,6 +1660,10 @@ export class SqliteMissionStore implements MissionStorePort {
   async recordFee(
     input: RecordFeeInput,
   ): Promise<{ fee: FeeRecord; created: boolean }> {
+    return this.insertFee(input);
+  }
+
+  private insertFee(input: RecordFeeInput): { fee: FeeRecord; created: boolean } {
     const txn = this.database.transaction(
       (): { fee: FeeRecord; created: boolean } => {
         const existing = this.database
@@ -3158,6 +3226,7 @@ export class SqliteMissionStore implements MissionStorePort {
           expectedVersion,
         );
       if (info.changes === 0) return false;
+      if (params.phase === 'FAILED') this.finishUnstartedNodes(cascadeId, nowIso);
       this.syncLinkedOperationsSync(cascadeId, nowIso);
       return true;
     });

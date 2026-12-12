@@ -41,6 +41,7 @@ REF="HEAD"; OUT=""; TARGET="${AGENT_LEASH_DEPLOY_TARGET:-}"; APP_DIR="/home/agen
 ASSUME_YES=0; REMOTE_NODE_BIN="${AGENT_LEASH_REMOTE_NODE_BIN:-/opt/node-v22.22.0/bin}"
 HEALTH_URL="${AGENT_LEASH_HEALTH_URL:-http://127.0.0.1:3101/api/health}"
 EXPECTED_NETWORK="${AGENT_LEASH_EXPECTED_NETWORK:-preprod}"
+MCP_HEALTH_URL="${AGENT_LEASH_MCP_HEALTH_URL:-http://127.0.0.1:3102/health}"
 SERVICES="${AGENT_LEASH_SERVICES:-agent-leash-api agent-leash-mcp}"
 
 while [ $# -gt 0 ]; do
@@ -242,44 +243,60 @@ info "Transfiriendo la release (no se borra nada fuera de ella)"
 rsync -az --delete "$PKG/" "$TARGET:$RELEASE/" || fail "Falló la transferencia."
 
 info "Instalando dependencias, compilando la web y activando la release"
-ssh "$TARGET" "set -e
-  cd '$RELEASE'
-  ln -sfn '$APP_DIR/shared/.env' .env
-  ln -sfn '$APP_DIR/shared/data' data
-  ln -sfn '$APP_DIR/shared/off-chain-data' off-chain/data
-  export PATH='$REMOTE_NODE_BIN':/usr/bin:/bin
-  cd off-chain && npm ci --omit=dev --no-audit --no-fund --loglevel=error
-  cd frontend && npm ci --no-audit --no-fund --loglevel=error && npm run build --silent >/dev/null
-  ln -sfn '$RELEASE' '$APP_DIR/current.new' && mv -Tf '$APP_DIR/current.new' '$APP_DIR/current'
-  systemctl restart $SERVICES" || fail "Falló la activación en el destino. 'current' no se movió si el error fue anterior."
-
-# Comprobación de disponibilidad REAL: que la API responda, que diga ok y que la
-# red anunciada sea la esperada. Si falla, el despliegue se cancela (rollback de
-# 'current' a la release anterior cuando existe).
-info "Verificando disponibilidad real"
-if ! ssh "$TARGET" "set -e
-  for i in \$(seq 1 30); do
-    body=\$(curl -sf -m 3 '$HEALTH_URL' || true)
-    case \"\$body\" in
-      *'\"ok\":true'*'\"network\":\"$EXPECTED_NETWORK\"'*) echo \"\$body\"; exit 0 ;;
-    esac
+ssh "$TARGET" "bash -se -- '$APP_DIR' '$RELEASE' '$REMOTE_NODE_BIN' '$SERVICES' '$HEALTH_URL' '$MCP_HEALTH_URL' '$EXPECTED_NETWORK'" <<'REMOTE' || fail "Falló la instalación o la validación de la release. Revisá el estado informado por el servidor."
+set -euo pipefail
+app=$1
+release=$2
+export PATH="$3:/usr/bin:/bin"
+read -ra units <<< "$4"
+api_url=$5
+mcp_url=$6
+network=$7
+cd "$release"
+ln -sfn "$app/shared/.env" .env
+ln -sfn "$app/shared/data" data
+ln -sfn "$app/shared/off-chain-data" off-chain/data
+(cd off-chain && npm ci --omit=dev --no-audit --no-fund --loglevel=error)
+(cd off-chain/frontend && npm ci --no-audit --no-fund --loglevel=error && npm run build --silent >/dev/null)
+for unit in "${units[@]}"; do
+  user=$(systemctl show "$unit" --property=User --value)
+  runuser -u "${user:-root}" -- "$release/off-chain/node_modules/.bin/tsx" --version >/dev/null
+done
+previous=$(readlink -f "$app/current" || true)
+activate() {
+  ln -sfn "$1" "$app/current.new" && mv -Tf "$app/current.new" "$app/current"
+}
+healthy() {
+  local n unit
+  for n in {1..30}; do
+    if (for unit in "${units[@]}"; do systemctl is-active --quiet "$unit" || exit 1; done) &&
+       curl -fs --max-time 3 "$api_url" | node -e '
+         const result = JSON.parse(require("fs").readFileSync(0,"utf8"));
+         const api = result.data ?? result;
+         process.exit(result.ok && api.ok && api.network === process.argv[1] ? 0 : 1)' "$network" 2>/dev/null &&
+       curl -fs --max-time 3 "$mcp_url" | node -e '
+         const mcp = JSON.parse(require("fs").readFileSync(0,"utf8"));
+         process.exit(mcp.ok && mcp.service === "agent-leash-mcp" ? 0 : 1)' 2>/dev/null; then
+      return 0
+    fi
     sleep 2
   done
-  echo \"Último cuerpo: \${body:-sin respuesta}\" >&2
-  exit 1"; then
-  warn "La comprobación de salud falló. Intentando volver a la release anterior…"
-  ssh "$TARGET" "set -e
-    prev=\$(ls -1dt '$APP_DIR'/releases/*/ 2>/dev/null | grep -v '$RELEASE' | head -1 || true)
-    if [ -n \"\$prev\" ]; then
-      ln -sfn \"\${prev%/}\" '$APP_DIR/current.new' && mv -Tf '$APP_DIR/current.new' '$APP_DIR/current'
-      systemctl restart $SERVICES
-      echo \"Revertido a \$prev\"
-    else
-      echo 'No hay release anterior para revertir.' >&2
-    fi" || true
-  fail "Despliegue cancelado: el servicio no quedó disponible con la red esperada ($EXPECTED_NETWORK)."
+  return 1
+}
+activate "$release"
+if systemctl restart "${units[@]}" && healthy; then exit 0; fi
+if [ -n "$previous" ] && [ "$previous" != "$app/current" ] && [ -d "$previous" ]; then
+  if activate "$previous" && systemctl restart "${units[@]}" && healthy; then
+    echo "Release anterior restaurada y verificada en $previous" >&2
+  else
+    echo "Falló la recuperación de la release anterior" >&2
+  fi
+else
+  echo "No existe una release anterior para restaurar" >&2
 fi
+exit 1
+REMOTE
 
 good "Release $SHORT activa y respondiendo en $EXPECTED_NETWORK."
 echo "  Versión desplegada: $SHA (también en $RELEASE/RELEASE_SHA)"
-echo "  Acceso de la consola: autenticado, ver docs/deploy-vps.md"
+echo "  Verificá el acceso efectivo de la consola según docs/deploy-vps.md"

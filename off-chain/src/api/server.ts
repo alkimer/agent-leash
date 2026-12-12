@@ -252,6 +252,9 @@ export function resolveStartupStorage(
   const mode = resolveStartupChainMode(env.CHAIN_MODE);
   if (!mode.ok) return mode;
   const network = resolveNetwork(mode.data, env.NETWORK);
+  if (env.NETWORK?.trim() && env.NETWORK !== (mode.data === 'preprod' ? 'preprod' : 'devnet')) {
+    return errCode(ErrorCodes.VALIDATION_ERROR, 'NETWORK must agree with CHAIN_MODE');
+  }
 
   const storage = resolveCustodyStorage({
     mode: mode.data,

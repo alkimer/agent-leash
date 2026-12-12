@@ -98,7 +98,7 @@ import {
 } from './close-cascade.js';
 import { buildMcpConfig, deriveSimulatedAgentKey, registerOrgRoutes } from './orgs.js';
 import { registerProviderRoutes } from './providers.js';
-import { registerRealChainRoutes } from './real-engine.js';
+import { registerRealChainRoutes, finalizeRealMission } from './real-engine.js';
 
 export interface ApiDependencies {
   network: Network;
@@ -2783,7 +2783,13 @@ export function createApp(deps: ApiDependencies): Express {
           sendResult(res, ok(op));
           return;
         }
-        if (op.paymentState === 'CONFIRMED') {
+        const realMission = deps.mode === 'preprod' && ['CREATE_ROOT', 'PAY', 'DELEGATE'].includes(op.kind);
+        const needsRepair = realMission && op.paymentState === 'CONFIRMED' && op.missionId && op.txHash &&
+          (!deps.store.db.prepare('SELECT 1 FROM fee_records WHERE network=? AND tx_hash=? AND cost_type=?')
+            .get(deps.network, op.txHash, 'NETWORK_FEE') ||
+            (await Promise.all([op.missionId, ...(op.childIds ?? [])].map(id => deps.store.getMission(id))))
+              .some(m => !m));
+        if (op.paymentState === 'CONFIRMED' && !needsRepair) {
           if (op.kind === 'CLOSE' && op.missionId && op.txHash) {
             const existingMission = await deps.store.getMission(op.missionId);
             if (!existingMission || existingMission.status !== 'CLOSED') {
@@ -2940,6 +2946,11 @@ export function createApp(deps: ApiDependencies): Express {
               return;
             }
             sendResult(res, ok(fin.data.operation!));
+            return;
+          }
+
+          if (realMission) {
+            sendResult(res, await finalizeRealMission(deps.store, deps.network, operationId, confirmedTx, reconciled));
             return;
           }
 

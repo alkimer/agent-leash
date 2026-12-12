@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiClientError } from './api';
+import { api, ApiClientError, hasSessionToken, setSessionToken, recoverMissionCommands } from './api';
 import { ClientPortalView } from './ClientPortalView';
 import { DebugWalletsView, OwnersView, RealWalletsInventory } from './OwnersDebug';
 import { ProvidersView } from './ProvidersView';
@@ -207,6 +207,37 @@ function makeChildDraft(parent: MissionView, index: number): ChildDraft {
 }
 
 export function App() {
+  const [orgId, setOrgId] = useState<OrgId>('');
+  const orgPickedRef = useRef(false);
+  const [orgs, setOrgs] = useState<OrgSummary[]>([]);
+
+  const [view, setView] = useState<View>(() => {
+    if (typeof window !== 'undefined') {
+      const hash = window.location.hash.toLowerCase();
+      const params = new URLSearchParams(window.location.search);
+      if (hash === '#client' || params.get('view') === 'client') return 'client';
+    }
+    return 'ops';
+  });
+
+  // A different organization gets a fresh tree, including forms, consent and modal state.
+  return <Workspace key={orgId} {...{ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView }} />;
+}
+
+function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView }: {
+  orgId: string;
+  setOrgId: React.Dispatch<React.SetStateAction<string>>;
+  orgPickedRef: React.MutableRefObject<boolean>;
+  orgs: OrgSummary[];
+  setOrgs: React.Dispatch<React.SetStateAction<OrgSummary[]>>;
+  view: View;
+  setView: React.Dispatch<React.SetStateAction<View>>;
+}) {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   // System & connection state
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -290,19 +321,7 @@ export function App() {
   const [delegateError, setDelegateError] = useState<string | null>(null);
 
   // Organization & Wallets / Top-Ups / Fees state
-  const [orgId, setOrgId] = useState<OrgId>('');
-  const orgPickedRef = useRef(false);
-  const [orgs, setOrgs] = useState<OrgSummary[]>([]);
   const [vendors, setVendors] = useState<ProviderRecord[]>([]);
-  const [view, setView] = useState<View>(() => {
-    if (typeof window !== 'undefined') {
-      const hash = window.location.hash.toLowerCase();
-      const params = new URLSearchParams(window.location.search);
-      if (hash === '#client' || params.get('view') === 'client') return 'client';
-    }
-    return 'ops';
-  });
-
   useEffect(() => {
     if (typeof document === 'undefined') return;
     document.body.classList.toggle('body--apple', view === 'client');
@@ -355,6 +374,7 @@ export function App() {
   const refreshOrgs = useCallback(async () => {
     try {
       const list = await api.listOrgs();
+      if (!mounted.current) return;
       setOrgs(list);
       setOrgId((current) => {
         if (list.length === 0) return current;
@@ -396,7 +416,7 @@ export function App() {
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
     const loadOrgId = orgId;
-    const isCurrent = () => loadSeqRef.current === seq;
+    const isCurrent = () => mounted.current && loadSeqRef.current === seq;
 
     setLoading(true);
     void refreshOrgs();
@@ -461,6 +481,15 @@ export function App() {
     }
     if (opsRes.status === 'fulfilled') {
       setOperations(opsRes.value);
+      setPendingLocalCloses(prev => {
+        const acknowledged = Object.entries(prev).filter(([,local]) =>
+          opsRes.value.some(op => op.operationId === local.operationId &&
+            (op.result?.cascade || ['CONFIRMED','REJECTED','FAILED'].includes(op.paymentState))));
+        if (!acknowledged.length) return prev;
+        const next = { ...prev };
+        for (const [id] of acknowledged) delete next[id];
+        return next;
+      });
     }
     if (cascadesRes.status === 'fulfilled') {
       setCloseCascades(cascadesRes.value);
@@ -495,14 +524,6 @@ export function App() {
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
-
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const timer = window.setInterval(() => {
-      void refreshAll();
-    }, 6000);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, refreshAll]);
 
   const activeCascades = useMemo<CascadeProgress[]>(() => {
     const isNonTerminalPhase = (phase?: CascadeProgress['phase']) =>
@@ -680,17 +701,38 @@ export function App() {
     [activeCascades],
   );
 
+  // One timer, scheduled after a completed read. A slow provider cannot starve progress.
   useEffect(() => {
-    if (!hasPollingCascade) return;
-    const timer = window.setInterval(() => {
-      void refreshAll();
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [hasPollingCascade, refreshAll]);
+    if (loading || (!autoRefresh && !hasPollingCascade)) return;
+    let cancelled = false;
+    let timer: number;
+    const poll = async () => {
+      if (!hasPollingCascade) return refreshAll();
+      try {
+        const next = await api.getCloseCascades(orgId);
+        if (cancelled) return;
+        setCloseCascades(next);
+        setCascadesFetchStatus('ok');
+        if (Object.keys(pendingLocalCloses).length || activeCascades.some(c =>
+            !next.some(n => n.targetMissionId === c.targetMissionId))) {
+          await refreshAll();
+          return;
+        }
+      } catch {
+        if (!cancelled) setCascadesFetchStatus('error');
+      }
+      if (!cancelled) timer = window.setTimeout(poll, 2500);
+    };
+    timer = window.setTimeout(poll, hasPollingCascade ? 2500 : 6000);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [loading, autoRefresh, hasPollingCascade, activeCascades, orgId, pendingLocalCloses, refreshAll]);
 
+  const blockedIds = useMemo(() => new Set([
+    ...activeCascadeByMissionId.keys(), ...uncertainMissionIds,
+  ]), [activeCascadeByMissionId, uncertainMissionIds]);
   const activeMissions = useMemo(
-    () => missions.filter((m) => m.status === 'ACTIVE'),
-    [missions],
+    () => missions.filter(m => m.status === 'ACTIVE' && !blockedIds.has(m.id)),
+    [missions, blockedIds],
   );
 
   /** The mission list on screen together with the load it came from (AL-29). */
@@ -702,9 +744,21 @@ export function App() {
     [missionsMeta, missions],
   );
 
+  const clearPayFields = useCallback(() => {
+    setPayOptionalExpanded(false);
+    setPayDescription('');
+    setPayCategory('');
+    setPayReference('');
+    setPayProvider('');
+    setPayInvoiceId('');
+    setPayPublishOnChain(false);
+    setPayValidationError(null);
+  }, []);
+
   const openPayFormFor = useCallback(
     (mission: MissionView, opts?: { modal?: boolean }) => {
-      setPayValidationError(null);
+      if (blockedIds.has(mission.id)) return;
+      clearPayFields();
       setPaySettlement(null);
       setPayIntent(
         openPayIntent({
@@ -716,15 +770,16 @@ export function App() {
       );
       if (opts?.modal) setPayModalOpen(true);
     },
-    [orgId, missionsMeta],
+    [orgId, missionsMeta, blockedIds, clearPayFields],
   );
 
   const closePayForm = useCallback(() => {
+    clearPayFields();
     setPayModalOpen(false);
     setPayIntent(null);
     setPaySettlement(null);
     setPayValidationError(null);
-  }, []);
+  }, [clearPayFields]);
 
   // AL-29: while an intent is open nothing substitutes it. The only automatic
   // action left is picking a first default when the user has chosen nothing yet
@@ -759,7 +814,8 @@ export function App() {
     [payIntent, orgId, missionsLoad],
   );
   const payTargetMission = payTarget.ok ? payTarget.mission : null;
-  const payBlockReason = payTarget.ok ? null : payTarget.message;
+  const payBlockReason = !payTarget.ok ? payTarget.message : blockedIds.has(payTarget.mission.id)
+    ? 'Misión en cierre o con una operación pendiente de conciliación.' : null;
   // Shown identity always comes from the intent, never from the live list.
   const payDisplay = payIntent?.snapshot ?? null;
   const payRecipient = payIntent?.recipient ?? '';
@@ -811,6 +867,17 @@ export function App() {
   );
 
   const networkName = manifest?.network ?? health?.network ?? 'devnet';
+  useEffect(() => {
+    if (!orgId || !manifest?.network || needsToken) return;
+    let current = true;
+    void recoverMissionCommands(manifest.network, orgId).then(labels => {
+      if (current && labels.length) setBanner({ kind: 'info', text: labels.join(' · ') });
+    }).catch(() => {
+      if (current) setBanner({ kind: 'error', text: 'No se pudo leer el registro de la sesión.' });
+    });
+    return () => { current = false; };
+  }, [manifest?.network, orgId, needsToken]);
+
   const apiOnline = Boolean(health?.ok) && !healthError;
 
   const copyTokenText = async (key: string, text: string) => {
@@ -885,7 +952,7 @@ export function App() {
           mayDelegate: rootMayDelegate,
           maxDepth: maxDepthNum,
         },
-      });
+      }, networkName);
       const op = res.operation;
       // AL-30: HTTP 200 is not a confirmed mission. Only CONFIRMED is success.
       const outcome = classifyPaymentState(op.paymentState);
@@ -939,16 +1006,6 @@ export function App() {
     return 'Error desconocido';
   };
 
-  const clearPayFields = () => {
-    setPayDescription('');
-    setPayCategory('');
-    setPayReference('');
-    setPayProvider('');
-    setPayInvoiceId('');
-    setPayPublishOnChain(false);
-    setPayValidationError(null);
-  };
-
   const handlePay = async (e: React.FormEvent) => {
     e.preventDefault();
     setPayValidationError(null);
@@ -960,8 +1017,8 @@ export function App() {
     }
     // AL-29: the identity fixed when the form opened must still be valid. If it
     // is not, nothing is sent and the reason is shown.
-    if (!payTarget.ok) {
-      failPayValidation(payTarget.message);
+    if (!payTarget.ok || payBlockReason) {
+      failPayValidation(payBlockReason ?? payBlockMessage('NO_INTENT'));
       return;
     }
     // AL-30: one write per intention — a double click cannot produce a second
@@ -1261,12 +1318,16 @@ export function App() {
       return;
     }
 
+    if (blockedIds.has(delegateTarget.id)) {
+      setDelegateError('La misión está en cierre o pendiente de conciliación.');
+      return;
+    }
     setDelegateSubmitting(true);
     try {
       const op = await api.delegateMission(delegateTarget.id, {
         operationId: newOperationId(),
         children,
-      });
+      }, orgId, networkName);
       // AL-30: the delegation is only done when the operation is CONFIRMED.
       const outcome = classifyPaymentState(op.paymentState);
       setBanner({
@@ -1357,7 +1418,7 @@ export function App() {
         topupId: newOperationId(),
         orgId,
         ...targetPayload,
-      });
+      }, networkName);
       // AL-30: the top-up `status` carries the same PaymentState union.
       const outcome = classifyTopUpStatus(rec.state ?? rec.status);
       const facts = `Treasury ${formatLovelaceAsAda(rec.treasuryLovelace)}, Sponsor ${formatLovelaceAsAda(rec.sponsorLovelace)}${rec.txHash ? ` · tx ${truncateMiddle(rec.txHash, 8, 6)}` : ''} · topupId ${rec.topupId}`;
@@ -1531,8 +1592,14 @@ export function App() {
     setCascadeCheckingId(operationId);
     try {
       const op = await api.getOperation(operationId);
-      if ((op.paymentState === 'CONFIRMED' || op.paymentState === 'FAILED') && targetMissionId) {
+      if ((op.paymentState === 'CONFIRMED' || op.paymentState === 'FAILED' || op.paymentState === 'REJECTED') && targetMissionId) {
         clearPendingCloseIntentId(networkName, orgId, targetMissionId);
+        setPendingLocalCloses(prev => {
+          if (prev[targetMissionId]?.operationId !== operationId) return prev;
+          const next = { ...prev };
+          delete next[targetMissionId];
+          return next;
+        });
       }
       setBanner({
         kind: bannerKindFor(classifyPaymentState(op.paymentState)),
@@ -2089,6 +2156,10 @@ export function App() {
             {loading ? 'Syncing…' : 'Refresh'}
           </button>
         </div>
+        {hasSessionToken() && <button type="button" onClick={() => {
+          setSessionToken('');
+          window.location.reload();
+        }}>Salir</button>}
       </header>
 
       {banner && (
@@ -2123,16 +2194,24 @@ export function App() {
 
       {needsToken && (
         <section className="panel access-gate" aria-label="Acceso">
-          <h2>La API rechazó el pedido (sin token admin)</h2>
-          <p>
-            La web no pide token: el servidor local de la web lo agrega solo. Si ves esto, reiniciá todo con{' '}
-            <code>./dev.sh</code> desde la raíz del repo.
-          </p>
+          <h2>Acceso a la API</h2>
+          <p>Ingresá la credencial de operador de esta instalación. Solo se conserva en memoria hasta recargar o salir.</p>
+          <form onSubmit={event => {
+            event.preventDefault();
+            const field = event.currentTarget.elements.namedItem('credential') as HTMLInputElement;
+            setSessionToken(field.value);
+            field.value = '';
+            void refreshAll();
+          }}>
+            <label>Credencial de operador <input name="credential" type="password" required autoComplete="off" /></label>
+            <button type="submit" disabled={loading}>Ingresar</button>
+          </form>
         </section>
       )}
 
       {!needsToken && view === 'client' && (
         <ClientPortalView
+          blockedIds={blockedIds}
           orgId={orgId}
           orgName={orgs.find((o) => o.orgId === orgId)?.name}
           network={manifest?.network ?? health?.network}
@@ -2728,7 +2807,7 @@ export function App() {
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={paySubmitting || !payTarget.ok}
+                disabled={paySubmitting || !!payBlockReason}
               >
                 {paySubmitting ? 'Sending Payment…' : 'Send Direct Payment'}
               </button>
@@ -3434,7 +3513,7 @@ export function App() {
                   <button
                     type="submit"
                     className="btn btn-primary"
-                    disabled={paySubmitting || !payTarget.ok}
+                    disabled={paySubmitting || !!payBlockReason}
                     data-testid="pay-modal-submit"
                   >
                     {paySubmitting ? 'Sending Payment…' : 'Send Direct Payment'}

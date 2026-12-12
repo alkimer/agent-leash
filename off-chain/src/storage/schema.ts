@@ -71,6 +71,20 @@ CREATE INDEX IF NOT EXISTS idx_operations_created_at ON operations(created_at);
 
 -- AL-08: leases (expires_at) so a crash/restart cannot leave an eternal lock, and 'kind' so the
 -- reclaim pass knows the real scope of each lock ('utxo' | 'sponsor' | 'org').
+CREATE TABLE IF NOT EXISTS treasury_consolidations (
+  network TEXT NOT NULL,
+  org_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  tx_hash TEXT NOT NULL,
+  input_count INTEGER NOT NULL,
+  total TEXT NOT NULL,
+  state TEXT NOT NULL,
+  fee TEXT,
+  PRIMARY KEY(network,org_id,operation_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pending_consolidation
+  ON treasury_consolidations(network,org_id) WHERE state='UNKNOWN';
+
 CREATE TABLE IF NOT EXISTS utxo_locks (
   lock_key TEXT PRIMARY KEY,
   operation_id TEXT NOT NULL,
