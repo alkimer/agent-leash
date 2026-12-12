@@ -72,6 +72,7 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
       'revoke_mission_token',
       'rotate_mission_token',
       'get_balance',
+      'consolidate_treasury',
       'sign_arbitrary_tx',
     ]) {
       expect(tools).not.toContain(forbidden);
@@ -97,6 +98,7 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
     expect(tools).toContain('revoke_mission_token');
     expect(tools).toContain('rotate_mission_token');
     expect(tools).toContain('get_balance');
+    expect(tools).toContain('consolidate_treasury');
     expect(tools).toContain('list_operations');
     expect(tools).toContain('list_providers');
     expect(tools).not.toContain('sign_arbitrary_tx');

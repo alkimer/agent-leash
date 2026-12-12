@@ -263,4 +263,23 @@ export class AgentLeashApiClient {
   > {
     return this.request('/providers');
   }
+
+  async consolidateTreasury(maxInputs?: number): Promise<
+    Result<{
+      consolidated: boolean;
+      orgId: string;
+      treasuryAddress: Address;
+      inputUtxoCount: number;
+      totalLovelace: Lovelace;
+      txHash?: string;
+      fee?: Lovelace;
+      status?: string;
+      message?: string;
+    }>
+  > {
+    return this.request('/client/wallets/consolidate', {
+      method: 'POST',
+      body: JSON.stringify(maxInputs !== undefined ? { maxInputs } : {}),
+    });
+  }
 }

@@ -17,6 +17,7 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import {
   CUSTODY_ROOT_REFS,
   buildMeshCloseTx,
+  buildMeshConsolidateTreasuryTx,
   buildMeshCreateRootTx,
   buildMeshDelegateTx,
   buildMeshPayTx,
@@ -1241,6 +1242,94 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         return;
       }
       send(res, ok({ ...updated.data, ...commercial, status: updated.data.state }));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/client/wallets/consolidate', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const orgId = queryValue(req.query.orgId) ?? (req.header('x-org-id')?.trim() || undefined);
+      const keys = await orgKeys(orgId);
+      if (!keys.ok) {
+        send(res, keys);
+        return;
+      }
+      const { treasury, sponsor } = keys.data;
+      const bodyMaxInputs =
+        typeof req.body === 'object' && req.body && typeof (req.body as Record<string, unknown>).maxInputs === 'number'
+          ? ((req.body as Record<string, unknown>).maxInputs as number)
+          : undefined;
+
+      const [treasuryUtxos, sponsorUtxos] = await Promise.all([
+        chain.listAddressUtxos(treasury.address),
+        chain.listAddressUtxos(sponsor.address),
+      ]);
+      const adaOnly = treasuryUtxos.filter((u) => Object.keys(u.assets).length === 0);
+      if (adaOnly.length <= 1) {
+        const totalLovelace = adaOnly.reduce((acc, u) => acc + BigInt(u.lovelace), 0n).toString();
+        send(
+          res,
+          ok({
+            consolidated: false,
+            orgId: keys.data.orgId,
+            treasuryAddress: treasury.address,
+            inputUtxoCount: adaOnly.length,
+            totalLovelace,
+            message: 'Treasury already has at most 1 ADA-only UTxO; no consolidation needed',
+          }),
+        );
+        return;
+      }
+
+      const built = await buildMeshConsolidateTreasuryTx({
+        meshProvider,
+        treasuryAddress: treasury.address,
+        treasuryUtxos: adaOnly,
+        sponsorAddress: sponsor.address,
+        sponsorUtxos,
+        ...(bodyMaxInputs !== undefined ? { maxInputs: bodyMaxInputs } : {}),
+      });
+      if (!built.ok) {
+        send(res, built);
+        return;
+      }
+
+      const signed = keyring.signTx(built.data.txHex, [treasury.signer, sponsor.signer]);
+      const settlement = await settle(signed);
+      if (!settlement.ok) {
+        send(res, settlement);
+        return;
+      }
+
+      const confirmedTx =
+        settlement.data.status === 'CONFIRMED' ? await chain.getConfirmedTx(settlement.data.txHash) : null;
+      const fee = confirmedTx?.fee ?? '0';
+      if (settlement.data.status === 'CONFIRMED' && BigInt(fee) > 0n) {
+        await store.recordFee({
+          orgId: keys.data.orgId,
+          network,
+          txHash: settlement.data.txHash,
+          costType: 'NETWORK_FEE',
+          amount: fee,
+          operationId: `consolidate:${settlement.data.txHash}`,
+          sponsorAddress: sponsor.address,
+        });
+      }
+
+      send(
+        res,
+        ok({
+          consolidated: settlement.data.status === 'CONFIRMED',
+          status: settlement.data.status,
+          orgId: keys.data.orgId,
+          treasuryAddress: treasury.address,
+          inputUtxoCount: built.data.inputUtxoCount,
+          totalLovelace: built.data.totalLovelace,
+          txHash: settlement.data.txHash,
+          fee,
+        }),
+      );
     } catch (error) {
       next(error);
     }

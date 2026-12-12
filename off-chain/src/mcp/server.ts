@@ -8,7 +8,7 @@
  * Role-specific tools:
  *  - TOKEN_CLIENTE (`al_cli_…`, tokenKind='client'):
  *      create_mission, list_missions, revoke_mission_token,
- *      rotate_mission_token, get_balance.
+ *      rotate_mission_token, get_balance, consolidate_treasury.
  *  - TOKEN_MISSION (`al_msn_…`, tokenKind='mission', or open local dev):
  *      get_missions, purchase_service (scoped to that mission and its descendants).
  */
@@ -343,6 +343,18 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
             exposure: exposure.data,
           },
         });
+      },
+    );
+
+    server.tool(
+      'consolidate_treasury',
+      'Merge fragmented ADA-only UTxOs in the client Treasury into a single UTxO (Sponsor pays the tx fee; Treasury ADA is preserved 100%). No-op if <= 1 UTxO.',
+      {
+        maxInputs: z.number().int().min(2).max(80).optional(),
+      },
+      async ({ maxInputs }) => {
+        const result = await api.consolidateTreasury(maxInputs);
+        return formatToolResult(result);
       },
     );
 

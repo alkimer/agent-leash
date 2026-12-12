@@ -786,3 +786,63 @@ export async function buildMeshTransferTx(params: MeshTransferParams): Promise<R
   const txHex = await tx.complete();
   return ok(txHex);
 }
+
+export interface MeshConsolidateTreasuryParams {
+  meshProvider: DemeterMeshProvider;
+  treasuryAddress: Address;
+  treasuryUtxos: ChainUtxo[];
+  sponsorAddress: Address;
+  sponsorUtxos: ChainUtxo[];
+  /** Maximum number of Treasury UTxOs to merge in a single transaction (default 40). */
+  maxInputs?: number;
+}
+
+/**
+ * Consolidate multiple ADA-only UTxOs at `treasuryAddress` into a single UTxO at the same
+ * `treasuryAddress`. The Sponsor pays the transaction fee so the Treasury balance is preserved 100%.
+ * Requires signatures from both `treasuryAddress` and `sponsorAddress`.
+ */
+export async function buildMeshConsolidateTreasuryTx(
+  params: MeshConsolidateTreasuryParams,
+): Promise<Result<{ txHex: string; inputUtxoCount: number; totalLovelace: Lovelace }>> {
+  const maxInputs = Math.min(Math.max(params.maxInputs ?? 40, 2), 80);
+  const adaOnly = params.treasuryUtxos
+    .filter((u) => Object.keys(u.assets).length === 0)
+    .slice(0, maxInputs);
+
+  if (adaOnly.length < 2) {
+    return errCode(
+      ErrorCodes.VALIDATION_ERROR,
+      'Treasury needs at least 2 ADA-only UTxOs to consolidate',
+    );
+  }
+
+  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, null, 2_000_000n);
+  if (!sponsorFunding) {
+    return errCode(
+      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
+      'Sponsor needs a funded ADA UTxO (>= 2 ADA) to pay consolidation fee',
+    );
+  }
+
+  const totalTreasury = adaOnly.reduce((acc, u) => acc + BigInt(u.lovelace), 0n);
+  const tx = createBuilder(params.meshProvider);
+  for (const u of adaOnly) {
+    tx.txIn(u.ref.txHash, u.ref.outputIndex, toMeshAssets(u.lovelace, u.assets), u.address);
+  }
+  tx.txIn(
+    sponsorFunding.ref.txHash,
+    sponsorFunding.ref.outputIndex,
+    toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
+    sponsorFunding.address,
+  )
+    .txOut(params.treasuryAddress, [{ unit: 'lovelace', quantity: totalTreasury.toString() }])
+    .changeAddress(params.sponsorAddress);
+
+  const txHex = await tx.complete();
+  return ok({
+    txHex,
+    inputUtxoCount: adaOnly.length,
+    totalLovelace: totalTreasury.toString(),
+  });
+}
