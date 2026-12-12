@@ -662,6 +662,60 @@
   background: rgba(56, 189, 248, 0.1);
 }
 
+/* TOKEN_MISSION bar inside Mission Cards */
+.cp-token-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+.cp-token-row__info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.cp-token-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.cp-token-code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-token-code--masked {
+  color: var(--text-muted);
+}
+
+.cp-token-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.cp-token-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 /* Technical / Advanced Mode Drawer */
 .cp-tech-drawer {
   margin-top: 2px;
@@ -1205,4 +1259,117 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+/* Debug Icon Toggle in Topbar */
+.debug-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.debug-icon-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.debug-icon-btn--active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Client Selector & Password Landing Screen */
+.cp-gate {
+  max-width: 820px;
+  margin: 42px auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.cp-gate__head {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.cp-gate__title {
+  font-size: clamp(26px, 3.6vw, 36px);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--text);
+  margin: 0;
+}
+
+.cp-gate__sub {
+  font-size: 14px;
+  color: var(--text-muted);
+}
+
+.cp-gate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 16px;
+}
+
+.cp-gate-card {
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 24px 22px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 18px;
+  color: var(--text);
+  font-family: inherit;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  transition: transform 0.14s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.cp-gate-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.34);
+}
+
+.cp-gate-card__name {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.cp-gate-card__id {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.cp-gate-card__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.cp-gate-auth {
+  max-width: 420px;
+  width: 100%;
+  margin: 0 auto;
 }

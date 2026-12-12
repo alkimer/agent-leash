@@ -11,7 +11,7 @@ import {
   org,
   policy,
 } from './test/apiMock';
-import type { FeeRecord, ProviderRecord, TopUpRecord } from './types';
+import type { CustodyWalletsView, FeeRecord, OrgDebugView, ProviderRecord, TopUpRecord } from './types';
 
 function makeVendor(
   over: Partial<ProviderRecord> & { providerId: string; name: string; walletAddress: string },
@@ -29,8 +29,10 @@ function withPortalEndpoints(
   extra: {
     topups?: TopUpRecord[];
     fees?: FeeRecord[];
+    custodyWallets?: CustodyWalletsView;
+    orgDebugByOrg?: Record<string, OrgDebugView>;
     onCreateRoot?: (body: Record<string, unknown>) => unknown | Promise<unknown>;
-    onDelegate?: (missionId: string, body: Record<string, unknown>) => unknown;
+    onRotateToken?: (missionId: string) => unknown | Promise<unknown>;
     onTopUp?: (body: Record<string, unknown>) => unknown;
   } = {},
 ): typeof fetch {
@@ -75,20 +77,41 @@ function withPortalEndpoints(
     if (method === 'POST' && path === '/api/missions/root' && extra.onCreateRoot) {
       return ok(await extra.onCreateRoot(body));
     }
-    const delMatch = /^\/api\/missions\/([^/]+)\/delegate$/.exec(path);
-    if (method === 'POST' && delMatch && extra.onDelegate) {
-      return ok(extra.onDelegate(decodeURIComponent(delMatch[1]!), body));
+    const tokMatch = /^\/api\/missions\/([^/]+)\/token$/.exec(path);
+    if (method === 'POST' && tokMatch && extra.onRotateToken) {
+      return ok(await extra.onRotateToken(decodeURIComponent(tokMatch[1]!)));
     }
     if (method === 'POST' && path === '/api/admin/test-topups' && extra.onTopUp) {
       return ok(extra.onTopUp(body));
+    }
+    if (method === 'GET' && path === '/api/admin/wallets' && extra.custodyWallets) {
+      return ok(extra.custodyWallets);
+    }
+    const debugMatch = /^\/api\/orgs\/([^/]+)\/debug$/.exec(path);
+    if (method === 'GET' && debugMatch && extra.orgDebugByOrg) {
+      const targetOrg = decodeURIComponent(debugMatch[1]!);
+      const view = extra.orgDebugByOrg[targetOrg];
+      if (view) return ok(view);
     }
 
     return baseFetch(input as RequestInfo, init);
   }) as unknown as typeof fetch;
 }
 
+async function signInAsClient(
+  user: ReturnType<typeof userEvent.setup>,
+  orgId: string,
+): Promise<HTMLElement> {
+  const card = await screen.findByTestId(`client-gate-card-${orgId}`);
+  await user.click(card);
+  const form = await screen.findByTestId('client-gate-password-form');
+  await user.type(within(form).getByLabelText('Password'), '1234');
+  await user.click(within(form).getByRole('button', { name: 'Sign In' }));
+  return screen.findByTestId('client-portal');
+}
+
 describe('Client Portal (Apple-style minimalist view)', () => {
-  it('displays exact preprod balances without double-counting and reveals Cardano links in Advanced Mode', async () => {
+  it('shows big client selector, requires password 1234, hides operator tabs until debug icon is clicked, and reveals Cardano links in Advanced Mode', async () => {
     const rootMission = mission({
       id: 'root-1',
       name: 'Cloud Operations Q4',
@@ -187,18 +210,51 @@ describe('Client Portal (Apple-style minimalist view)', () => {
           recordedAt: '2026-12-12T11:10:00.000Z',
         },
       ],
+      onRotateToken: (missionId) => ({
+        missionId,
+        missionToken: `al_msn_rotated_${missionId}_secret`,
+        missionCredential: {
+          credentialId: 'cred-1',
+          orgId: 'org-a',
+          kind: 'mission',
+          missionId,
+          tokenPrefix: 'al_msn_rot',
+          createdAt: '2026-12-12T11:10:00.000Z',
+          token: `al_msn_rotated_${missionId}_secret`,
+        },
+        mcpConfig: { mcpServers: {} },
+      }),
     });
 
     vi.stubGlobal('fetch', mockFetch);
     const user = userEvent.setup();
     render(<App />);
 
-    await screen.findAllByText('Cloud Operations Q4');
-    await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));
-    await user.click(screen.getByRole('button', { name: 'Client Portal' }));
+    // Starts on big Client Picker landing screen
+    const gateCard = await screen.findByTestId('client-gate-card-org-a');
+    expect(within(gateCard).getByText('Acme Corp')).toBeTruthy();
+    expect(within(gateCard).queryByText(/active mission/i)).toBeNull();
+    expect(within(gateCard).getByText('Sign in')).toBeTruthy();
+    await user.click(gateCard);
+
+    // Rejects wrong password, accepts 1234
+    const pwForm = await screen.findByTestId('client-gate-password-form');
+    await user.type(within(pwForm).getByLabelText('Password'), '9999');
+    await user.click(within(pwForm).getByRole('button', { name: 'Sign In' }));
+    expect(screen.getByTestId('client-gate-error').textContent).toBe('Incorrect password.');
+
+    await user.clear(within(pwForm).getByLabelText('Password'));
+    await user.type(within(pwForm).getByLabelText('Password'), '1234');
+    await user.click(within(pwForm).getByRole('button', { name: 'Sign In' }));
 
     const portal = await screen.findByTestId('client-portal');
     expect(within(portal).getByText('Acme Corp')).toBeTruthy();
+
+    // Operator tabs are hidden by default in demo mode
+    expect(screen.queryByRole('button', { name: 'Operación' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Clients' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Vendors' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Debug · Wallets' })).toBeNull();
 
     // Balance summary: 500 treasury + (60 + 20 + 10) reserved in missions + 25 sponsor = 615 tADA
     expect(within(portal).getByTestId('cp-total-balance').textContent).toBe('615 tADA');
@@ -212,10 +268,20 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     expect(within(rootBranch).getByText('Server Sub-Mission')).toBeTruthy();
     expect(rootBranch.querySelector('.cp-tree-children')).not.toBeNull();
 
-    // Expired mission shows Expired badge and disables Pay
+    // Pay and Delegate buttons are NOT present in Client Portal (AI agents perform them via TOKEN_MISSION)
+    const rootCard = within(portal).getByTestId('cp-mission-card-root-1');
+    expect(within(rootCard).queryByRole('button', { name: 'Pay' })).toBeNull();
+    expect(within(rootCard).queryByRole('button', { name: 'Delegate' })).toBeNull();
+
+    // Live cards expose TOKEN_MISSION and can issue/copy it
+    await user.click(within(rootCard).getByTestId('cp-issue-token-root-1'));
+    expect(await within(rootCard).findByText('al_msn_rotated_root-1_secret')).toBeTruthy();
+    expect(within(rootCard).getByTestId('cp-copy-token-root-1')).toBeTruthy();
+
+    // Expired mission shows Expired badge and has no TOKEN_MISSION issue bar
     const expiredCard = within(portal).getByTestId('cp-mission-card-expired-1');
     expect(within(expiredCard).getAllByText('Expired').length).toBeGreaterThanOrEqual(1);
-    expect(within(expiredCard).queryByRole('button', { name: 'Pay' })).toBeNull();
+    expect(within(expiredCard).queryByTestId('cp-mission-token-box-expired-1')).toBeNull();
 
     // Simple View hides technical Cardano metadata & fee rows
     expect(within(portal).queryByTestId('cp-hero-tech')).toBeNull();
@@ -255,9 +321,16 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     expect(within(portal).getByTestId('cp-mission-tech-root-1')).toBeTruthy();
     expect(within(portal).getByRole('tab', { name: 'Sponsor Fees' })).toBeTruthy();
     expect(within(portal).getAllByRole('link', { name: /Cardanoscan/i }).length).toBeGreaterThan(0);
+
+    // Clicking the Debug icon button enables all operator tabs & controls
+    await user.click(screen.getByTestId('debug-mode-toggle'));
+    expect(screen.getByRole('button', { name: 'Operación' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Clients' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Vendors' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Debug · Wallets' })).toBeTruthy();
   });
 
-  it('creates a mission with Max Depth, delegates a sub-mission, and tops up funds from Client Portal', async () => {
+  it('creates a mission with Max Depth, displays TOKEN_MISSION with Copy button, and tops up funds', async () => {
     const topupBodies: Array<Record<string, unknown>> = [];
     const createdPayloads: Array<Record<string, unknown>> = [];
     const server = createMockServer({
@@ -288,28 +361,8 @@ describe('Client Portal (Apple-style minimalist view)', () => {
             txHash: 'a'.repeat(64),
           }),
           mission: createdMission,
+          missionToken: 'al_msn_created_new_root_token_999',
         };
-      },
-      onDelegate: (missionId, body) => {
-        const child = mission({
-          id: 'child-new',
-          rootId: missionId,
-          parentId: missionId,
-          name: 'Sub-Mission #1',
-          depth: 1,
-          spendable: '18000000',
-          reserved: '20000000',
-          policy: policy({ maxPayment: '10000000', recipients: [VENDOR_A] }),
-        });
-        server.state.missionsByOrg['org-a'] = [createdMission, child];
-        return operation({
-          operationId: String(body.operationId),
-          kind: 'DELEGATE',
-          missionId,
-          childIds: ['child-new'],
-          paymentState: 'CONFIRMED',
-          txHash: 'b'.repeat(64),
-        });
       },
       onTopUp: (body) => {
         topupBodies.push(body);
@@ -333,9 +386,7 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await screen.findByText('Client Portal');
-    await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));
-    await user.click(screen.getByRole('button', { name: 'Client Portal' }));
+    await signInAsClient(user, 'org-a');
 
     // Empty state uses "+ New Mission" (never "Create first mission")
     expect(screen.getAllByRole('button', { name: '+ New Mission' }).length).toBeGreaterThanOrEqual(2);
@@ -367,16 +418,14 @@ describe('Client Portal (Apple-style minimalist view)', () => {
 
     const card = await screen.findByTestId('cp-mission-card-new-root');
     expect(within(card).getByText('Demo Campaign')).toBeTruthy();
-
-    // Delegate sub-mission modal
-    await user.click(within(card).getByRole('button', { name: 'Delegate' }));
-    const delDialog = await screen.findByRole('dialog', { name: 'Delegate Sub-Missions' });
-    await user.click(within(delDialog).getByRole('button', { name: 'Confirm Delegation' }));
-
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog', { name: 'Delegate Sub-Missions' })).toBeNull();
-    });
-    expect(await screen.findByTestId('cp-mission-card-child-new')).toBeTruthy();
+    expect(within(card).getByTestId('cp-mission-token-new-root').textContent).toBe(
+      'al_msn_created_new_root_token_999',
+    );
+    const copyBtn = within(card).getByTestId('cp-copy-token-new-root');
+    await user.click(copyBtn);
+    expect(copyBtn.textContent).toBe('Copied');
+    expect(within(card).queryByRole('button', { name: 'Pay' })).toBeNull();
+    expect(within(card).queryByRole('button', { name: 'Delegate' })).toBeNull();
   });
 
   it('shows the closing-style busy overlay while a slow Create Root Mission is in flight', async () => {
@@ -418,9 +467,9 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await screen.findByText('Client Portal');
+    await signInAsClient(user, 'org-a');
+    await user.click(screen.getByTestId('debug-mode-toggle'));
     await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));
-    await user.click(screen.getByRole('button', { name: 'Client Portal' }));
     await user.click(screen.getAllByRole('button', { name: '+ New Mission' })[0]!);
     const createDialog = await screen.findByRole('dialog', { name: 'New Mission' });
     await user.type(within(createDialog).getByLabelText('Mission Name'), 'Slow Campaign');
@@ -456,6 +505,132 @@ describe('Client Portal (Apple-style minimalist view)', () => {
       expect((screen.getByRole('button', { name: 'Top-Up' }) as HTMLButtonElement).disabled).toBe(false);
     });
     const card = await screen.findByTestId('cp-mission-card-slow-root');
-    expect((within(card).getByRole('button', { name: 'Pay' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((within(card).getByRole('button', { name: 'Close' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((within(card).getByTestId('cp-issue-token-slow-root') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('Debug · Wallets omits handoff section and shows only the selected client wallets', async () => {
+    const server = createMockServer({
+      orgs: [org('org-a', 'Acme Corp'), org('org-b', 'Beta Labs')],
+      missionsByOrg: { 'org-a': [], 'org-b': [] },
+    });
+
+    const custodyWallets: CustodyWalletsView = {
+      network: 'preprod',
+      observedAt: '2026-12-12T12:00:00.000Z',
+      wallets: [
+        {
+          network: 'preprod',
+          holder: 'agent-leash',
+          orgId: null,
+          role: 'distributor',
+          walletRef: 'house-dist',
+          rootRef: 'root-house',
+          accountIndex: 0,
+          derivationPath: "m/1852'/1815'/0'/0/0",
+          addressKind: 'enterprise',
+          address: 'addr_test1house_distributor_000000000000000000000000000000',
+          keyHash: 'kh-house',
+          createdAt: '2026-12-12T10:00:00.000Z',
+          confirmedLovelace: '999000000',
+          utxoCount: 5,
+        },
+        {
+          network: 'preprod',
+          holder: 'client',
+          orgId: 'org-a',
+          role: 'treasury',
+          walletRef: 'org-a-treasury',
+          rootRef: 'root-a',
+          accountIndex: 1,
+          derivationPath: "m/1852'/1815'/1'/0/0",
+          addressKind: 'enterprise',
+          address: 'addr_test1org_a_treasury_11111111111111111111111111111111',
+          keyHash: 'kh-org-a',
+          createdAt: '2026-12-12T10:00:00.000Z',
+          confirmedLovelace: '500000000',
+          utxoCount: 2,
+        },
+        {
+          network: 'preprod',
+          holder: 'client',
+          orgId: 'org-b',
+          role: 'treasury',
+          walletRef: 'org-b-treasury',
+          rootRef: 'root-b',
+          accountIndex: 2,
+          derivationPath: "m/1852'/1815'/2'/0/0",
+          addressKind: 'enterprise',
+          address: 'addr_test1org_b_treasury_22222222222222222222222222222222',
+          keyHash: 'kh-org-b',
+          createdAt: '2026-12-12T10:00:00.000Z',
+          confirmedLovelace: '300000000',
+          utxoCount: 1,
+        },
+      ],
+    };
+
+    const orgDebugA: OrgDebugView = {
+      org: org('org-a', 'Acme Corp'),
+      network: 'preprod',
+      mode: 'preprod',
+      simulatedKeys: false,
+      observedAt: '2026-12-12T12:00:00.000Z',
+      wallets: [
+        {
+          role: 'treasury',
+          label: 'Treasury',
+          purpose: 'Client funds',
+          address: 'addr_test1org_a_treasury_11111111111111111111111111111111',
+          paymentKeyHash: 'kh-org-a',
+          source: 'custodial-hd',
+          rootRef: 'root-a',
+          accountIndex: 1,
+          derivationPath: "m/1852'/1815'/1'/0/0",
+          balance: {
+            address: 'addr_test1org_a_treasury_11111111111111111111111111111111',
+            confirmedLovelace: '500000000',
+            freeLovelace: '500000000',
+            reservedLovelace: '0',
+            utxoCount: 2,
+            freshness: 'LIVE',
+          },
+        },
+      ],
+      agents: [],
+      missionTokens: [],
+      credentials: [],
+      missions: { active: 0, total: 0, reservedLovelace: '0' },
+      handoff: {
+        apiBaseUrl: 'http://localhost:3000',
+        client: { credential: null, usage: 'Bearer <token>' },
+        missions: [],
+        agents: [],
+        neverShared: [],
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      withPortalEndpoints(server.fetch, {
+        custodyWallets,
+        orgDebugByOrg: { 'org-a': orgDebugA },
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await signInAsClient(user, 'org-a');
+    await user.click(screen.getByTestId('debug-mode-toggle'));
+    await user.click(screen.getByRole('button', { name: 'Debug · Wallets' }));
+
+    await screen.findByText('Wallets del cliente org-a');
+    expect(screen.queryByText('Qué entregar al cliente')).toBeNull();
+    expect(screen.getByText('Cliente org-a')).toBeTruthy();
+    expect(screen.queryByText('Agent-Leash (nuestras)')).toBeNull();
+    expect(screen.queryByText('Cliente org-b')).toBeNull();
+    expect(screen.queryByText('addr_test1house_distributor_000000000000000000000000000000')).toBeNull();
+    expect(screen.queryByText(/addr_test1org_b_treasury/)).toBeNull();
   });
 });

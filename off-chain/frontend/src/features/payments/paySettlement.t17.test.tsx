@@ -34,7 +34,7 @@ function banner(): HTMLElement | null {
 async function boot(server: ReturnType<typeof createMockServer>) {
   vi.stubGlobal('fetch', server.fetch);
   const user = userEvent.setup();
-  render(<App />);
+  render(<App initialView="ops" initialDebugMode skipClientGate />);
   await waitFor(() => {
     expect(findTreeCard('Mission A')).not.toBeNull();
   });
@@ -93,7 +93,7 @@ describe('T17 · AL-30 uncertain payment', () => {
 
     // --- screen refresh -----------------------------------------------------
     cleanup();
-    render(<App />);
+    render(<App initialView="ops" initialDebugMode skipClientGate />);
     await waitFor(() => {
       expect(screen.getByTestId('pending-settlements')).toBeTruthy();
     });

@@ -19,11 +19,9 @@ import {
 } from './features/payments/payIntent';
 import { MAX_MISSION_DEPTH } from './protocolLimits';
 import type {
-  ChildRequest,
   ClientWalletsView,
   DistributorView,
   FeeRecord,
-  McpConfig,
   MissionId,
   MissionView,
   Network,
@@ -43,16 +41,6 @@ import {
 import './clientPortal.css';
 import { BUSY_HINT, BusyOverlay, busyHostClass } from './BusyOverlay';
 
-type IssuedTokenModalPayload = {
-  title: string;
-  tokens: Array<{
-    missionId: string;
-    name?: string;
-    token: string;
-    mcpConfig?: McpConfig;
-  }>;
-};
-
 export interface ClientPortalViewProps {
   blockedIds?: ReadonlySet<string>;
   orgId: string;
@@ -71,47 +59,19 @@ export interface ClientPortalViewProps {
   onRefresh: () => Promise<void>;
   onError: (err: unknown, fallback: string) => void;
   onBanner: (banner: { kind: 'success' | 'error' | 'info'; text: string }) => void;
-  onOpenPay: (mission: MissionView) => void;
   onCloseMission: (mission: MissionView) => void;
   closingId: MissionId | null;
   onEnsureSponsor: () => Promise<void>;
   ensuringSponsor: boolean;
-  onRotateMissionToken: (mission: MissionView) => Promise<void>;
-  tokenBusyId: MissionId | null;
-  onIssuedTokens: (modal: IssuedTokenModalPayload) => void;
+  issuedTokensByMission: Record<string, string>;
+  onStoreMissionToken: (missionId: string, token: string) => void;
   /** An operation started outside this view (pay, close, token, sponsor…) is in flight. */
   operationBusy?: boolean;
-  /** Reports this view's own in-flight operations (create, delegate, top-up) to the App. */
+  /** Reports this view's own in-flight operations (create, top-up, token) to the App. */
   onBusyChange?: (busy: boolean) => void;
 }
 
 type MovementFilter = 'all' | 'payment' | 'topup' | 'mission' | 'fee';
-
-type ClientChildDraft = {
-  key: string;
-  name: string;
-  amount: string;
-  maxPayment: string;
-  recipients: string[];
-  expiryHours: string;
-  mayDelegate: boolean;
-};
-
-function makeClientChildDraft(parent: MissionView, index: number): ClientChildDraft {
-  const remainingHours = Math.max(
-    1,
-    Math.floor((parent.policy.expiryMs - Date.now()) / 3_600_000),
-  );
-  return {
-    key: `cp-child-${Date.now()}-${index}-${Math.random().toString(16).slice(2, 6)}`,
-    name: `Sub-Mission #${index + 1}`,
-    amount: '20',
-    maxPayment: '10',
-    recipients: [...parent.policy.recipients],
-    expiryHours: String(Math.min(remainingHours, 12)),
-    mayDelegate: parent.depth + 1 < parent.policy.maxDepth,
-  };
-}
 
 function missionStatusEn(
   mission: MissionView,
@@ -147,14 +107,12 @@ export function ClientPortalView({
   onRefresh,
   onError,
   onBanner,
-  onOpenPay,
   onCloseMission,
   closingId,
   onEnsureSponsor,
   ensuringSponsor,
-  onRotateMissionToken,
-  tokenBusyId,
-  onIssuedTokens,
+  issuedTokensByMission,
+  onStoreMissionToken,
   operationBusy = false,
   onBusyChange,
 }: ClientPortalViewProps) {
@@ -162,6 +120,8 @@ export function ClientPortalView({
   const [missionScope, setMissionScope] = useState<'active' | 'all'>('active');
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [tokenPrefixes, setTokenPrefixes] = useState<Record<string, string>>({});
+  const [issuingTokenId, setIssuingTokenId] = useState<MissionId | null>(null);
 
   // Movements state
   const [movementFilter, setMovementFilter] = useState<MovementFilter>('all');
@@ -183,12 +143,6 @@ export function ClientPortalView({
   const [createSubmitting, setCreateSubmitting] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // Delegate Modal
-  const [delegateTarget, setDelegateTarget] = useState<MissionView | null>(null);
-  const [childDrafts, setChildDrafts] = useState<ClientChildDraft[]>([]);
-  const [delegateSubmitting, setDelegateSubmitting] = useState(false);
-  const [delegateError, setDelegateError] = useState<string | null>(null);
-
   // Top-up Modal
   const [topupOpen, setTopupOpen] = useState(false);
   const [topupAmount, setTopupAmount] = useState('100');
@@ -196,13 +150,39 @@ export function ClientPortalView({
   const [topupSubmitting, setTopupSubmitting] = useState(false);
 
   // While any slow operation is in flight, every other write action is disabled.
-  const localBusy = createSubmitting || delegateSubmitting || topupSubmitting;
+  const localBusy = createSubmitting || topupSubmitting || issuingTokenId !== null;
   const busy = operationBusy || localBusy;
   const busyTitle = busy ? BUSY_HINT : undefined;
   useEffect(() => {
     onBusyChange?.(localBusy);
   }, [localBusy, onBusyChange]);
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
+
+  useEffect(() => {
+    if (!orgId) {
+      setTokenPrefixes({});
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getOrgDebug(orgId)
+      .then((debug) => {
+        if (cancelled) return;
+        const next: Record<string, string> = {};
+        for (const mt of debug.missionTokens ?? []) {
+          if (mt.credential?.tokenPrefix) {
+            next[mt.missionId] = mt.credential.tokenPrefix;
+          }
+        }
+        setTokenPrefixes(next);
+      })
+      .catch(() => {
+        // Best-effort prefix lookup; never block portal rendering.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [orgId, missions.length]);
   const [topupError, setTopupError] = useState<string | null>(null);
 
   const nowMs = Date.now();
@@ -392,17 +372,7 @@ export function ClientPortalView({
               : `Mission "${trimmedName}" is pending (${op.paymentState}). Check Movements for status.`,
       });
       if (res.missionToken && res.mission) {
-        onIssuedTokens({
-          title: `TOKEN_MISSION ready for "${res.mission.name ?? trimmedName}"`,
-          tokens: [
-            {
-              missionId: res.mission.id,
-              name: res.mission.name ?? trimmedName,
-              token: res.missionToken,
-              mcpConfig: res.mcpConfig,
-            },
-          ],
-        });
+        onStoreMissionToken(res.mission.id, res.missionToken);
       }
       if (outcome === 'CONFIRMED') {
         setCreateOpen(false);
@@ -424,121 +394,22 @@ export function ClientPortalView({
     }
   };
 
-  // --- Delegate Sub-Missions ---
-  const openDelegate = (mission: MissionView) => {
-    setDelegateError(null);
-    setDelegateTarget(mission);
-    setChildDrafts([makeClientChildDraft(mission, 0)]);
-  };
-
-  const handleDelegate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!delegateTarget || busy) return;
-    setDelegateError(null);
-
-    const children: ChildRequest[] = [];
-    let totalAllocated = 0n;
-
-    for (let i = 0; i < childDrafts.length; i += 1) {
-      const draft = childDrafts[i]!;
-      if (!draft.name.trim()) {
-        setDelegateError(`Sub-Mission #${i + 1}: name is required.`);
-        return;
-      }
-      const amt = parseAmountToLovelace(draft.amount, 'ada');
-      const cap = parseAmountToLovelace(draft.maxPayment, 'ada');
-      if (!amt || !cap) {
-        setDelegateError(`Sub-Mission #${i + 1}: enter valid positive amounts.`);
-        return;
-      }
-      if (BigInt(cap) > BigInt(delegateTarget.policy.maxPayment)) {
-        setDelegateError(
-          `Sub-Mission #${i + 1}: Max Payment cannot exceed parent cap (${formatAdaClean(delegateTarget.policy.maxPayment)}).`,
-        );
-        return;
-      }
-      if (draft.recipients.length === 0) {
-        setDelegateError(`Sub-Mission #${i + 1}: select at least one allowed vendor.`);
-        return;
-      }
-      const hours = Number(draft.expiryHours);
-      if (!Number.isFinite(hours) || hours <= 0) {
-        setDelegateError(`Sub-Mission #${i + 1}: expiry hours must be greater than 0.`);
-        return;
-      }
-      const childExpiryMs = Math.min(
-        delegateTarget.policy.expiryMs,
-        Date.now() + Math.round(hours * 3_600_000),
-      );
-      totalAllocated += BigInt(amt);
-      children.push({
-        name: draft.name.trim(),
-        amount: amt,
-        policy: {
-          maxPayment: cap,
-          recipients: [...draft.recipients],
-          expiryMs: childExpiryMs,
-          mayDelegate:
-            draft.mayDelegate && delegateTarget.depth + 1 < delegateTarget.policy.maxDepth,
-        },
-      });
-    }
-
-    if (totalAllocated > BigInt(delegateTarget.spendable)) {
-      setDelegateError(
-        `Total delegated (${formatAdaClean(totalAllocated.toString())}) exceeds parent spendable (${formatAdaClean(delegateTarget.spendable)}).`,
-      );
-      return;
-    }
-
-    if (blockedIds?.has(delegateTarget.id)) {
-      setDelegateError('This mission is closing or pending reconciliation.');
-      return;
-    }
-    setDelegateSubmitting(true);
+  // --- Issue / Rotate TOKEN_MISSION ---
+  const handleIssueMissionToken = async (mission: MissionView) => {
+    if (busy) return;
+    setIssuingTokenId(mission.id);
     try {
-      const op = await api.delegateMission(delegateTarget.id, {
-        operationId: newOperationId(),
-        children,
-      }, orgId, effectiveNetwork);
-      const outcome = classifyPaymentState(op.paymentState);
+      const res = await api.rotateMissionToken(mission.id);
+      onStoreMissionToken(res.missionId, res.missionToken);
+      await handleCopy(`tok-${mission.id}`, res.missionToken);
       onBanner({
-        kind: bannerKindFor(outcome),
-        text:
-          outcome === 'CONFIRMED'
-            ? `${children.length} sub-mission(s) confirmed under "${missionDisplayName(delegateTarget)}".`
-            : outcome === 'FAILED'
-              ? `Delegation failed: ${op.error?.message || op.paymentState}`
-              : 'Delegation pending. Check Movements for confirmation.',
+        kind: 'success',
+        text: `TOKEN_MISSION ready and copied for "${missionDisplayName(mission)}".`,
       });
-      if (op.childMissions && op.childMissions.length > 0) {
-        onIssuedTokens({
-          title: `TOKEN_MISSION issued (${op.childMissions.length} sub-missions)`,
-          tokens: op.childMissions.map((cm) => ({
-            missionId: cm.missionId,
-            name: cm.name,
-            token: cm.missionToken,
-            mcpConfig: cm.mcpConfig,
-          })),
-        });
-      }
-      if (outcome === 'CONFIRMED') {
-        setDelegateTarget(null);
-      } else if (outcome === 'FAILED') {
-        setDelegateError(op.error?.message || `Operation ended with ${op.paymentState}.`);
-      }
-      await onRefresh();
     } catch (err) {
-      const msg =
-        err instanceof ApiClientError
-          ? err.message
-          : err instanceof Error
-            ? err.message
-            : 'Delegation failed';
-      setDelegateError(msg);
-      onError(err, 'Delegation failed');
+      onError(err, 'Failed to issue TOKEN_MISSION');
     } finally {
-      setDelegateSubmitting(false);
+      setIssuingTokenId(null);
     }
   };
 
@@ -604,22 +475,23 @@ export function ClientPortalView({
     const statusInfo = missionStatusEn(m, nowMs);
     const isBlocked = Boolean(blockedIds?.has(m.id));
     const isLive = m.status === 'ACTIVE' && !statusInfo.expired && !isBlocked;
-    const canDelegate = isLive && m.policy.mayDelegate && m.depth < m.policy.maxDepth;
     const canClose = m.status !== 'CLOSED' && !isBlocked;
     const hasChildren = node.children.length > 0;
     const isCollapsed = collapsedIds.has(m.id);
     const subStats = countSubMissions(m.id, visibleMissions);
     const utxoTxUrl = m.utxo ? getCardanoExplorerUrl(effectiveNetwork, 'tx', m.utxo.txHash) : null;
     const cardSpendable = m.status === 'CLOSED' || statusInfo.expired ? '0' : m.spendable;
+    const plainToken = issuedTokensByMission[m.id];
+    const tokenPrefix = tokenPrefixes[m.id];
 
     return (
       <div key={m.id} className="cp-tree-branch" data-testid={`cp-mission-branch-${m.id}`}>
         <article
-          className={`cp-mission-card ${isChild ? 'cp-mission-card--child' : ''} ${m.status === 'CLOSED' ? 'cp-mission-card--closed' : ''} ${busyHostClass(closingId === m.id || tokenBusyId === m.id)}`}
+          className={`cp-mission-card ${isChild ? 'cp-mission-card--child' : ''} ${m.status === 'CLOSED' ? 'cp-mission-card--closed' : ''} ${busyHostClass(closingId === m.id || issuingTokenId === m.id)}`}
           data-testid={`cp-mission-card-${m.id}`}
         >
           {closingId === m.id && <BusyOverlay label="Closing mission…" testId={`cp-mission-closing-overlay-${m.id}`} />}
-          {closingId !== m.id && tokenBusyId === m.id && (
+          {closingId !== m.id && issuingTokenId === m.id && (
             <BusyOverlay label="Generating token…" testId={`cp-mission-token-overlay-${m.id}`} />
           )}
           <div className="cp-mission-card__top">
@@ -739,30 +611,72 @@ export function ClientPortalView({
             </div>
           )}
 
+          {isLive && (
+            <div className="cp-token-row" data-testid={`cp-mission-token-box-${m.id}`}>
+              <div className="cp-token-row__info">
+                <span className="cp-token-label">TOKEN_MISSION (AI Agent Key)</span>
+                {plainToken ? (
+                  <code
+                    className="cp-token-code"
+                    title={plainToken}
+                    data-testid={`cp-mission-token-${m.id}`}
+                  >
+                    {plainToken}
+                  </code>
+                ) : tokenPrefix ? (
+                  <code
+                    className="cp-token-code cp-token-code--masked"
+                    data-testid={`cp-mission-token-${m.id}`}
+                  >
+                    {tokenPrefix}••••••••
+                  </code>
+                ) : (
+                  <span className="cp-token-hint" data-testid={`cp-mission-token-${m.id}`}>
+                    Issue a token for an AI agent to pay or delegate from this mission
+                  </span>
+                )}
+              </div>
+
+              <div className="cp-token-row__actions">
+                {plainToken ? (
+                  <>
+                    <button
+                      type="button"
+                      className="cp-btn cp-btn--primary cp-btn--sm"
+                      data-testid={`cp-copy-token-${m.id}`}
+                      onClick={() => void handleCopy(`tok-${m.id}`, plainToken)}
+                    >
+                      {copiedKey === `tok-${m.id}` ? 'Copied' : 'Copy'}
+                    </button>
+                    <button
+                      type="button"
+                      className="cp-btn cp-btn--subtle cp-btn--sm"
+                      disabled={busy}
+                      title={busyTitle ?? 'Rotate TOKEN_MISSION (revokes previous token)'}
+                      data-testid={`cp-rotate-token-${m.id}`}
+                      onClick={() => void handleIssueMissionToken(m)}
+                    >
+                      {issuingTokenId === m.id ? 'Generating…' : 'Rotate'}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="cp-btn cp-btn--primary cp-btn--sm"
+                    disabled={busy}
+                    title={busyTitle ?? 'Generate a fresh TOKEN_MISSION and copy it'}
+                    data-testid={`cp-issue-token-${m.id}`}
+                    onClick={() => void handleIssueMissionToken(m)}
+                  >
+                    {issuingTokenId === m.id ? 'Generating…' : 'Issue & Copy Token'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="cp-mission-card__actions">
             <div className="cp-mission-card__actions-left">
-              {isLive && (
-                <button
-                  type="button"
-                  className="cp-btn cp-btn--primary cp-btn--sm"
-                  disabled={busy}
-                  title={busyTitle}
-                  onClick={() => onOpenPay(m)}
-                >
-                  Pay
-                </button>
-              )}
-              {canDelegate && (
-                <button
-                  type="button"
-                  className="cp-btn cp-btn--secondary cp-btn--sm"
-                  disabled={busy}
-                  title={busyTitle}
-                  onClick={() => openDelegate(m)}
-                >
-                  Delegate
-                </button>
-              )}
               <button
                 type="button"
                 className="cp-btn cp-btn--subtle cp-btn--sm"
@@ -770,17 +684,6 @@ export function ClientPortalView({
               >
                 Movements
               </button>
-              {advancedMode && isLive && (
-                <button
-                  type="button"
-                  className="cp-btn cp-btn--secondary cp-btn--sm"
-                  disabled={busy}
-                  title={busyTitle}
-                  onClick={() => void onRotateMissionToken(m)}
-                >
-                  {tokenBusyId === m.id ? 'Generating…' : 'Rotate Token'}
-                </button>
-              )}
               {canClose && (
                 <button
                   type="button"
@@ -1699,201 +1602,6 @@ export function ClientPortalView({
                 >
                   {createSubmitting ? 'Creating…' : 'Create Root Mission'}
                 </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Delegate Sub-Missions */}
-      {delegateTarget && (
-        <div
-          className={`cp-modal-backdrop ${busyHostClass(delegateSubmitting)}`}
-          role="dialog"
-          aria-modal="true"
-          aria-label="Delegate Sub-Missions"
-          aria-busy={delegateSubmitting}
-          onClick={() => {
-            if (!delegateSubmitting) setDelegateTarget(null);
-          }}
-        >
-          {delegateSubmitting && <BusyOverlay label="Delegating sub-missions — confirming on-chain…" testId="cp-delegate-busy" />}
-          <div className="cp-modal cp-modal--wide" onClick={(e) => e.stopPropagation()}>
-            <div className="cp-modal__header">
-              <div>
-                <h3 className="cp-modal__title">Delegate Sub-Missions (1–4)</h3>
-                <p className="cp-modal__sub">
-                  Parent: <strong>{missionDisplayName(delegateTarget)}</strong> · Spendable:{' '}
-                  <strong className="cp-num">{formatAdaClean(delegateTarget.spendable)}</strong>
-                </p>
-              </div>
-              <button
-                type="button"
-                className="cp-modal__close"
-                aria-label="Close"
-                onClick={() => setDelegateTarget(null)}
-              >
-                ×
-              </button>
-            </div>
-
-            <form className="cp-form" onSubmit={(e) => void handleDelegate(e)}>
-              {childDrafts.map((draft, idx) => (
-                <div key={draft.key} className="cp-child-box">
-                  <div className="cp-child-box__head">
-                    <strong>Sub-Mission #{idx + 1}</strong>
-                    {childDrafts.length > 1 && (
-                      <button
-                        type="button"
-                        className="cp-btn cp-btn--danger-soft cp-btn--sm"
-                        onClick={() =>
-                          setChildDrafts((prev) => prev.filter((c) => c.key !== draft.key))
-                        }
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="cp-field-row">
-                    <label className="cp-field">
-                      <span className="cp-field__label">Name</span>
-                      <input
-                        className="cp-input"
-                        type="text"
-                        value={draft.name}
-                        onChange={(e) =>
-                          setChildDrafts((prev) =>
-                            prev.map((c) =>
-                              c.key === draft.key ? { ...c, name: e.target.value } : c,
-                            ),
-                          )
-                        }
-                        required
-                      />
-                    </label>
-                    <label className="cp-field">
-                      <span className="cp-field__label">Budget (tADA)</span>
-                      <input
-                        className="cp-input cp-num"
-                        type="text"
-                        value={draft.amount}
-                        onChange={(e) =>
-                          setChildDrafts((prev) =>
-                            prev.map((c) =>
-                              c.key === draft.key ? { ...c, amount: e.target.value } : c,
-                            ),
-                          )
-                        }
-                        required
-                      />
-                    </label>
-                    <label className="cp-field">
-                      <span className="cp-field__label">Max Payment (tADA)</span>
-                      <input
-                        className="cp-input cp-num"
-                        type="text"
-                        value={draft.maxPayment}
-                        onChange={(e) =>
-                          setChildDrafts((prev) =>
-                            prev.map((c) =>
-                              c.key === draft.key ? { ...c, maxPayment: e.target.value } : c,
-                            ),
-                          )
-                        }
-                        required
-                      />
-                    </label>
-                    <label className="cp-field">
-                      <span className="cp-field__label">Expiry (hours)</span>
-                      <input
-                        className="cp-input cp-num"
-                        type="number"
-                        min="1"
-                        value={draft.expiryHours}
-                        onChange={(e) =>
-                          setChildDrafts((prev) =>
-                            prev.map((c) =>
-                              c.key === draft.key ? { ...c, expiryHours: e.target.value } : c,
-                            ),
-                          )
-                        }
-                        required
-                      />
-                    </label>
-                  </div>
-
-                  <div className="cp-field">
-                    <span className="cp-field__label">Allowed Vendors</span>
-                    <div className="cp-chip-grid">
-                      {delegateTarget.policy.recipients.map((addr) => {
-                        const selected = draft.recipients.includes(addr);
-                        return (
-                          <button
-                            key={addr}
-                            type="button"
-                            className={`cp-select-chip ${selected ? 'cp-select-chip--selected' : ''}`}
-                            onClick={() =>
-                              setChildDrafts((prev) =>
-                                prev.map((c) => {
-                                  if (c.key !== draft.key) return c;
-                                  return {
-                                    ...c,
-                                    recipients: selected
-                                      ? c.recipients.filter((a) => a !== addr)
-                                      : [...c.recipients, addr],
-                                  };
-                                }),
-                              )
-                            }
-                          >
-                            {selected ? '✓ ' : '+ '}
-                            {renderVendorLabel(addr)}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-              ))}
-
-              {delegateError && (
-                <div className="cp-error-box" role="alert">
-                  {delegateError}
-                </div>
-              )}
-
-              <div className="cp-modal__footer" style={{ justifyContent: 'space-between' }}>
-                <button
-                  type="button"
-                  className="cp-btn cp-btn--secondary cp-btn--sm"
-                  disabled={childDrafts.length >= 4}
-                  onClick={() =>
-                    setChildDrafts((prev) => [
-                      ...prev,
-                      makeClientChildDraft(delegateTarget, prev.length),
-                    ])
-                  }
-                >
-                  + Add Sub-Mission ({childDrafts.length}/4)
-                </button>
-
-                <div style={{ display: 'flex', gap: 10 }}>
-                  <button
-                    type="button"
-                    className="cp-btn cp-btn--subtle"
-                    onClick={() => setDelegateTarget(null)}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="cp-btn cp-btn--primary"
-                    disabled={busy}
-                  >
-                    {delegateSubmitting ? 'Delegating…' : 'Confirm Delegation'}
-                  </button>
-                </div>
               </div>
             </form>
           </div>

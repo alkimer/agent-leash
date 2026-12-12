@@ -69,7 +69,7 @@ function refreshButton(): HTMLElement {
 async function boot(server: ReturnType<typeof createMockServer>) {
   vi.stubGlobal('fetch', server.fetch);
   const user = userEvent.setup();
-  render(<App />);
+  render(<App initialView="ops" initialDebugMode skipClientGate />);
   await waitForTreeCard('Mission A');
   // Switch off the 6 s poller: the test drives the refresh explicitly.
   await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));
@@ -86,7 +86,7 @@ describe('T16 · AL-29 payment identity', () => {
       return new Response(JSON.stringify({ok:false,error:{code:'UNAUTHORIZED',message:'Sign in',retryable:false}}),{status:401});
     });
     try {
-      render(<App />);
+      render(<App initialView="ops" initialDebugMode skipClientGate />);
       const user = userEvent.setup();
       await user.type(await screen.findByLabelText('Credencial de operador'), 'test-only');
       await user.click(screen.getByRole('button',{name:'Ingresar'}));
