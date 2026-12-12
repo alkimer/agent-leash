@@ -2,7 +2,7 @@
  * Owners management + Debug · Wallets views (ADR-001 phase 1, custodial model).
  *
  * - OwnersView: create an owner (Treasury + Sponsor + owner API key) and archive owners.
- * - DebugWalletsView: per-owner wallets, agents, credentials and "what to hand over".
+ * - DebugWalletsView: per-owner wallets, agents and credentials.
  *
  * Secrets (owner API key, agent tokens) are returned by the API only once, at issuance; they
  * live in component state until dismissed and are never persisted by the dashboard.
@@ -340,25 +340,6 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
 
   const active = view?.org.status === 'ACTIVE';
 
-  const rotateClient = async () => {
-    setBusy(true);
-    try {
-      const cred = await api.rotateClientCredential(orgId);
-      setSecret({
-        title: `Nuevo TOKEN_CLIENTE de ${orgId}`,
-        credential: cred,
-        ...(cred.mcpConfig ? { mcpConfig: cred.mcpConfig } : {}),
-        apiBaseUrl: view?.handoff.apiBaseUrl,
-      });
-      onSuccess('TOKEN_CLIENTE emitido. El anterior quedó revocado.');
-      await load();
-    } catch (err) {
-      onError(err, 'No se pudo emitir el TOKEN_CLIENTE');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const rotateMissionToken = async (missionId: string, label?: string) => {
     setBusy(true);
     try {
@@ -544,67 +525,6 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
         );
       })()}
 
-      {/* Handoff */}
-      <div className="panel handoff">
-        <div className="panel-header">
-          <h2>Qué entregar al cliente</h2>
-        </div>
-        <ol className="handoff-list">
-          <li>
-            <strong>URL de la API</strong>
-            <div className="wallet-address-row">
-              <code>{view.handoff.apiBaseUrl}</code>
-              <CopyButton id="api-url" text={view.handoff.apiBaseUrl} {...c} />
-            </div>
-          </li>
-          <li>
-            <strong>TOKEN_CLIENTE</strong> — para el dashboard, la API o el MCP del cliente (
-            <code>{view.handoff.client.usage}</code>). Permite crear misiones, cerrarlas y revocar tokens.
-            <div className="debug-kv">
-              <span>Activo</span>
-              <code>
-                {view.handoff.client.credential
-                  ? `${view.handoff.client.credential.tokenPrefix} (emitido ${new Date(
-                      view.handoff.client.credential.createdAt,
-                    ).toLocaleString()})`
-                  : 'ninguno'}
-              </code>
-              {active && (
-                <button type="button" className="btn btn-sm btn-secondary" disabled={busy} onClick={() => void rotateClient()}>
-                  {view.handoff.client.credential ? 'Rotar TOKEN_CLIENTE' : 'Emitir TOKEN_CLIENTE'}
-                </button>
-              )}
-            </div>
-            {view.handoff.client.mcpConfig && (
-              <pre className="code-block">{JSON.stringify(view.handoff.client.mcpConfig, null, 2)}</pre>
-            )}
-          </li>
-          <li>
-            <strong>Por cada misión: su TOKEN_MISSION + configuración MCP</strong> — credencial destinada al agente
-            que ejecutará esa misión. Solo puede pagar o delegar dentro de los límites de <em>esa</em> misión.
-            {(view.handoff.missions?.length ?? 0) === 0 && (
-              <p className="muted-note">Todavía no hay misiones.</p>
-            )}
-            {(view.handoff.missions ?? []).map((m) => {
-              const json = JSON.stringify(m.mcpConfig, null, 2);
-              return (
-                <div key={m.missionId} className="handoff-agent">
-                  <div className="debug-kv">
-                    <span>{m.name || truncateMiddle(m.missionId, 8, 6)}</span>
-                    <code>{m.credential ? m.credential.tokenPrefix : 'sin token'}</code>
-                    <CopyButton id={`mcp-msn-${m.missionId}`} text={json} {...c} />
-                  </div>
-                  <pre className="code-block">{json}</pre>
-                </div>
-              );
-            })}
-            <p className="muted-note">
-              El token completo solo se muestra al crear la misión o al rotarlo; aquí figura como marcador.
-            </p>
-          </li>
-        </ol>
-      </div>
-
       {/* Credentials */}
       <div className="panel">
         <div className="panel-header">
@@ -671,15 +591,14 @@ function sumLovelace(ws: CustodyWallet[]): string {
 }
 
 /**
- * Inventory of every REAL wallet on the network (seed kept in the DB), grouped by holder:
- * Agent-Leash first, then each client. Balances are read live from the chain.
+ * Inventory of REAL wallets on the network (seed kept in the DB) for the currently selected client.
+ * Balances are read live from the chain.
  */
 export function RealWalletsInventory({
-  onSelectOrg,
   selectedOrgId,
   onError,
 }: {
-  onSelectOrg: (orgId: string) => void;
+  onSelectOrg?: (orgId: string) => void;
   selectedOrgId: string;
   onError: Notify['onError'];
 }) {
@@ -717,17 +636,20 @@ export function RealWalletsInventory({
   }
 
   const allWallets = data?.wallets ?? [];
-  const wallets = allWallets.filter(
-    (w) => !(w.holder === 'client' && w.role === 'agent' && w.missionStatus !== 'ACTIVE'),
-  );
+  const wallets = selectedOrgId
+    ? allWallets.filter(
+        (w) =>
+          w.holder === 'client' &&
+          w.orgId === selectedOrgId &&
+          !(w.role === 'agent' && w.missionStatus !== 'ACTIVE'),
+      )
+    : [];
   const groups = new Map<string, CustodyWallet[]>();
   for (const w of wallets) {
-    const key = w.holder === 'agent-leash' ? '__agent-leash' : (w.orgId ?? '?');
+    const key = w.orgId ?? selectedOrgId;
     groups.set(key, [...(groups.get(key) ?? []), w]);
   }
-  const ordered = [...groups.entries()].sort(([a], [b]) =>
-    a === '__agent-leash' ? -1 : b === '__agent-leash' ? 1 : a.localeCompare(b),
-  );
+  const ordered = [...groups.entries()];
   const explorer = (addr: string) =>
     `https://${data?.network === 'preprod' ? 'preprod.' : ''}cardanoscan.io/address/${addr}`;
 
@@ -740,9 +662,16 @@ export function RealWalletsInventory({
             <span className="count-pill">{wallets.length}</span>
           </h2>
           <p className="muted-note">
-            Todas las billeteras con clave real guardada en la base (<code>key_roots</code>), por titular. Saldos leídos
-            de la cadena{data ? ` a las ${new Date(data.observedAt).toLocaleTimeString()}` : ''}. Total:{' '}
-            <strong>{formatLovelaceAsAda(sumLovelace(wallets))}</strong>.
+            {selectedOrgId ? (
+              <>
+                Billeteras con clave real guardada en la base (<code>key_roots</code>) del cliente{' '}
+                <strong>{selectedOrgId}</strong>. Saldos leídos de la cadena
+                {data ? ` a las ${new Date(data.observedAt).toLocaleTimeString()}` : ''}. Total:{' '}
+                <strong>{formatLovelaceAsAda(sumLovelace(wallets))}</strong>.
+              </>
+            ) : (
+              'Seleccioná un cliente para ver sus billeteras reales.'
+            )}
           </p>
         </div>
         <button type="button" className="btn btn-sm btn-secondary" onClick={() => void load()} disabled={loading}>
@@ -750,27 +679,20 @@ export function RealWalletsInventory({
         </button>
       </div>
 
-      {ordered.map(([key, ws]) => {
-        const isHouse = key === '__agent-leash';
-        return (
-          <div key={key} className={`inventory-group ${!isHouse && key === selectedOrgId ? 'inventory-group--selected' : ''}`}>
+      {ordered.map(([key, ws]) => (
+          <div key={key} className="inventory-group inventory-group--selected">
             <div className="inventory-group__header">
               <h3>
-                {isHouse ? 'Agent-Leash (nuestras)' : `Cliente ${key}`}{' '}
+                Cliente {key}{' '}
                 <span className="muted-note">{formatLovelaceAsAda(sumLovelace(ws))}</span>
               </h3>
-              {!isHouse && (
-                <button type="button" className="btn btn-sm btn-secondary" onClick={() => onSelectOrg(key)}>
-                  Ver detalle del cliente
-                </button>
-              )}
             </div>
             <div className="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th>Rol</th>
-                    {!isHouse && <th>Misión</th>}
+                    <th>Misión</th>
                     <th>Dirección</th>
                     <th>Clave (raíz · ruta)</th>
                     <th>Saldo</th>
@@ -784,9 +706,7 @@ export function RealWalletsInventory({
                         {ROLE_LABELS[w.role] ?? w.role}
                         {w.role === 'agent' && <div className="muted-note">{w.walletRef}</div>}
                       </td>
-                      {!isHouse && (
-                        <td>{w.role === 'agent' ? (w.missionName || w.missionId || '—') : '—'}</td>
-                      )}
+                      <td>{w.role === 'agent' ? (w.missionName || w.missionId || '—') : '—'}</td>
                       <td>
                         <a href={explorer(w.address)} target="_blank" rel="noreferrer" title={w.address}>
                           <code>{truncateMiddle(w.address, 14, 8)}</code>
@@ -806,9 +726,14 @@ export function RealWalletsInventory({
               </table>
             </div>
           </div>
-        );
-      })}
-      {data && wallets.length === 0 && <p className="muted-note">Todavía no hay wallets reales.</p>}
+        ))}
+      {data && wallets.length === 0 && (
+        <p className="muted-note">
+          {selectedOrgId
+            ? 'Este cliente todavía no tiene wallets reales.'
+            : 'Seleccioná un cliente para ver sus wallets reales.'}
+        </p>
+      )}
     </div>
   );
 }

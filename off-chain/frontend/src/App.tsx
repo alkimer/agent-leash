@@ -2448,10 +2448,7 @@ function Workspace({
                       <div className="cp-gate-card__id">{o.orgId}</div>
                     </div>
                     <div className="cp-gate-card__foot">
-                      <span>
-                        {o.activeMissionCount} active{' '}
-                        {o.activeMissionCount === 1 ? 'mission' : 'missions'}
-                      </span>
+                      <span>Sign in</span>
                       <span aria-hidden="true">→</span>
                     </div>
                   </button>

@@ -11,7 +11,7 @@ import {
   org,
   policy,
 } from './test/apiMock';
-import type { FeeRecord, ProviderRecord, TopUpRecord } from './types';
+import type { CustodyWalletsView, FeeRecord, OrgDebugView, ProviderRecord, TopUpRecord } from './types';
 
 function makeVendor(
   over: Partial<ProviderRecord> & { providerId: string; name: string; walletAddress: string },
@@ -29,6 +29,8 @@ function withPortalEndpoints(
   extra: {
     topups?: TopUpRecord[];
     fees?: FeeRecord[];
+    custodyWallets?: CustodyWalletsView;
+    orgDebugByOrg?: Record<string, OrgDebugView>;
     onCreateRoot?: (body: Record<string, unknown>) => unknown | Promise<unknown>;
     onRotateToken?: (missionId: string) => unknown | Promise<unknown>;
     onTopUp?: (body: Record<string, unknown>) => unknown;
@@ -81,6 +83,15 @@ function withPortalEndpoints(
     }
     if (method === 'POST' && path === '/api/admin/test-topups' && extra.onTopUp) {
       return ok(extra.onTopUp(body));
+    }
+    if (method === 'GET' && path === '/api/admin/wallets' && extra.custodyWallets) {
+      return ok(extra.custodyWallets);
+    }
+    const debugMatch = /^\/api\/orgs\/([^/]+)\/debug$/.exec(path);
+    if (method === 'GET' && debugMatch && extra.orgDebugByOrg) {
+      const targetOrg = decodeURIComponent(debugMatch[1]!);
+      const view = extra.orgDebugByOrg[targetOrg];
+      if (view) return ok(view);
     }
 
     return baseFetch(input as RequestInfo, init);
@@ -222,6 +233,8 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     // Starts on big Client Picker landing screen
     const gateCard = await screen.findByTestId('client-gate-card-org-a');
     expect(within(gateCard).getByText('Acme Corp')).toBeTruthy();
+    expect(within(gateCard).queryByText(/active mission/i)).toBeNull();
+    expect(within(gateCard).getByText('Sign in')).toBeTruthy();
     await user.click(gateCard);
 
     // Rejects wrong password, accepts 1234
@@ -494,5 +507,130 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     const card = await screen.findByTestId('cp-mission-card-slow-root');
     expect((within(card).getByRole('button', { name: 'Close' }) as HTMLButtonElement).disabled).toBe(false);
     expect((within(card).getByTestId('cp-issue-token-slow-root') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('Debug · Wallets omits handoff section and shows only the selected client wallets', async () => {
+    const server = createMockServer({
+      orgs: [org('org-a', 'Acme Corp'), org('org-b', 'Beta Labs')],
+      missionsByOrg: { 'org-a': [], 'org-b': [] },
+    });
+
+    const custodyWallets: CustodyWalletsView = {
+      network: 'preprod',
+      observedAt: '2026-12-12T12:00:00.000Z',
+      wallets: [
+        {
+          network: 'preprod',
+          holder: 'agent-leash',
+          orgId: null,
+          role: 'distributor',
+          walletRef: 'house-dist',
+          rootRef: 'root-house',
+          accountIndex: 0,
+          derivationPath: "m/1852'/1815'/0'/0/0",
+          addressKind: 'enterprise',
+          address: 'addr_test1house_distributor_000000000000000000000000000000',
+          keyHash: 'kh-house',
+          createdAt: '2026-12-12T10:00:00.000Z',
+          confirmedLovelace: '999000000',
+          utxoCount: 5,
+        },
+        {
+          network: 'preprod',
+          holder: 'client',
+          orgId: 'org-a',
+          role: 'treasury',
+          walletRef: 'org-a-treasury',
+          rootRef: 'root-a',
+          accountIndex: 1,
+          derivationPath: "m/1852'/1815'/1'/0/0",
+          addressKind: 'enterprise',
+          address: 'addr_test1org_a_treasury_11111111111111111111111111111111',
+          keyHash: 'kh-org-a',
+          createdAt: '2026-12-12T10:00:00.000Z',
+          confirmedLovelace: '500000000',
+          utxoCount: 2,
+        },
+        {
+          network: 'preprod',
+          holder: 'client',
+          orgId: 'org-b',
+          role: 'treasury',
+          walletRef: 'org-b-treasury',
+          rootRef: 'root-b',
+          accountIndex: 2,
+          derivationPath: "m/1852'/1815'/2'/0/0",
+          addressKind: 'enterprise',
+          address: 'addr_test1org_b_treasury_22222222222222222222222222222222',
+          keyHash: 'kh-org-b',
+          createdAt: '2026-12-12T10:00:00.000Z',
+          confirmedLovelace: '300000000',
+          utxoCount: 1,
+        },
+      ],
+    };
+
+    const orgDebugA: OrgDebugView = {
+      org: org('org-a', 'Acme Corp'),
+      network: 'preprod',
+      mode: 'preprod',
+      simulatedKeys: false,
+      observedAt: '2026-12-12T12:00:00.000Z',
+      wallets: [
+        {
+          role: 'treasury',
+          label: 'Treasury',
+          purpose: 'Client funds',
+          address: 'addr_test1org_a_treasury_11111111111111111111111111111111',
+          paymentKeyHash: 'kh-org-a',
+          source: 'custodial-hd',
+          rootRef: 'root-a',
+          accountIndex: 1,
+          derivationPath: "m/1852'/1815'/1'/0/0",
+          balance: {
+            address: 'addr_test1org_a_treasury_11111111111111111111111111111111',
+            confirmedLovelace: '500000000',
+            freeLovelace: '500000000',
+            reservedLovelace: '0',
+            utxoCount: 2,
+            freshness: 'LIVE',
+          },
+        },
+      ],
+      agents: [],
+      missionTokens: [],
+      credentials: [],
+      missions: { active: 0, total: 0, reservedLovelace: '0' },
+      handoff: {
+        apiBaseUrl: 'http://localhost:3000',
+        client: { credential: null, usage: 'Bearer <token>' },
+        missions: [],
+        agents: [],
+        neverShared: [],
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      withPortalEndpoints(server.fetch, {
+        custodyWallets,
+        orgDebugByOrg: { 'org-a': orgDebugA },
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await signInAsClient(user, 'org-a');
+    await user.click(screen.getByTestId('debug-mode-toggle'));
+    await user.click(screen.getByRole('button', { name: 'Debug · Wallets' }));
+
+    await screen.findByText('Wallets del cliente org-a');
+    expect(screen.queryByText('Qué entregar al cliente')).toBeNull();
+    expect(screen.getByText('Cliente org-a')).toBeTruthy();
+    expect(screen.queryByText('Agent-Leash (nuestras)')).toBeNull();
+    expect(screen.queryByText('Cliente org-b')).toBeNull();
+    expect(screen.queryByText('addr_test1house_distributor_000000000000000000000000000000')).toBeNull();
+    expect(screen.queryByText(/addr_test1org_b_treasury/)).toBeNull();
   });
 });
