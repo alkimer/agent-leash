@@ -256,6 +256,19 @@ CREATE VIEW custody_wallets AS
          a.created_at
     FROM agents a
     JOIN key_roots k ON k.root_ref = a.root_ref;
+
+CREATE TABLE IF NOT EXISTS providers (
+  provider_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  wallet_address TEXT NOT NULL,
+  service_url TEXT,
+  category TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_providers_name ON providers(name);
 `;
 
 const INITIAL_MIGRATION_VERSION = '001_initial_schema';
@@ -267,6 +280,8 @@ const OWNERS_CREDENTIALS_MIGRATION_VERSION = '006_owners_credentials';
 const KEY_ROOTS_MIGRATION_VERSION = '007_custodial_key_roots';
 const HOUSE_WALLETS_MIGRATION_VERSION = '008_house_wallets';
 const CLIENT_MISSION_TOKENS_MIGRATION_VERSION = '009_client_and_mission_tokens';
+const PROVIDERS_MIGRATION_VERSION = '010_providers';
+const PROVIDERS_X402_MIGRATION_VERSION = '011_providers_x402_fields';
 
 function addMissingColumns(
   db: SqliteDatabase,
@@ -441,6 +456,11 @@ export function applySchema(db: SqliteDatabase): void {
   }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_api_credentials_mission ON api_credentials(mission_id)`);
 
+  addMissingColumns(db, 'providers', [
+    { name: 'service_url', ddl: 'service_url TEXT' },
+    { name: 'category', ddl: 'category TEXT' },
+  ]);
+
   const insertMigration = db.prepare(
     `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
   );
@@ -453,6 +473,8 @@ export function applySchema(db: SqliteDatabase): void {
   insertMigration.run(KEY_ROOTS_MIGRATION_VERSION, now);
   insertMigration.run(HOUSE_WALLETS_MIGRATION_VERSION, now);
   insertMigration.run(CLIENT_MISSION_TOKENS_MIGRATION_VERSION, now);
+  insertMigration.run(PROVIDERS_MIGRATION_VERSION, now);
+  insertMigration.run(PROVIDERS_X402_MIGRATION_VERSION, now);
 
   const insertConfig = db.prepare(
     `INSERT OR IGNORE INTO runtime_config (key, value, description, updated_at) VALUES (?, ?, ?, ?)`,

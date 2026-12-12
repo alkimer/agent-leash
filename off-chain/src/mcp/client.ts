@@ -252,4 +252,15 @@ export class AgentLeashApiClient {
   async getOperation(operationId: string): Promise<Result<Operation>> {
     return this.request(`/operations/${encodeURIComponent(operationId)}`);
   }
+
+  async getOperations(missionId?: MissionId): Promise<Result<Operation[]>> {
+    const qs = missionId ? `?missionId=${encodeURIComponent(missionId)}` : '';
+    return this.request(`/operations${qs}`);
+  }
+
+  async getProviders(): Promise<
+    Result<Array<{ providerId: string; name: string; address: Address; description?: string }>>
+  > {
+    return this.request('/providers');
+  }
 }

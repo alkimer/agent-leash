@@ -203,15 +203,65 @@ export interface MeshBuiltTx {
 
 function selectAdaUtxo(utxos: ChainUtxo[], minLovelace: bigint): ChainUtxo | null {
   const adaOnly = utxos.filter((u) => Object.keys(u.assets).length === 0);
-  const candidates = adaOnly.length > 0 ? adaOnly : utxos;
-  return candidates.find((u) => BigInt(u.lovelace) >= minLovelace) ?? null;
+  const candidates = (adaOnly.length > 0 ? adaOnly : utxos)
+    .filter((u) => BigInt(u.lovelace) >= minLovelace)
+    .sort((a, b) =>
+      BigInt(b.lovelace) > BigInt(a.lovelace) ? 1 : BigInt(b.lovelace) < BigInt(a.lovelace) ? -1 : 0,
+    );
+  return candidates[0] ?? null;
+}
+
+function selectAdaUtxos(
+  utxos: ChainUtxo[],
+  requiredLovelace: bigint,
+  minChangeLovelace = 1_200_000n,
+): { selected: ChainUtxo[]; total: bigint } | null {
+  const adaOnly = utxos
+    .filter((u) => Object.keys(u.assets).length === 0)
+    .sort((a, b) =>
+      BigInt(b.lovelace) > BigInt(a.lovelace) ? 1 : BigInt(b.lovelace) < BigInt(a.lovelace) ? -1 : 0,
+    );
+  const selected: ChainUtxo[] = [];
+  let total = 0n;
+  for (const u of adaOnly) {
+    selected.push(u);
+    total += BigInt(u.lovelace);
+    const change = total - requiredLovelace;
+    if (total >= requiredLovelace && (change === 0n || change >= minChangeLovelace)) {
+      return { selected, total };
+    }
+  }
+  return null;
 }
 
 function selectCollateralUtxo(utxos: ChainUtxo[]): ChainUtxo | null {
-  const adaOnly = utxos.filter(
-    (u) => Object.keys(u.assets).length === 0 && BigInt(u.lovelace) >= 5_000_000n,
-  );
+  // Pick the smallest ADA-only UTxO >= 5 tADA so larger UTxOs remain available for fee funding.
+  const adaOnly = utxos
+    .filter((u) => Object.keys(u.assets).length === 0 && BigInt(u.lovelace) >= 5_000_000n)
+    .sort((a, b) =>
+      BigInt(a.lovelace) > BigInt(b.lovelace) ? 1 : BigInt(a.lovelace) < BigInt(b.lovelace) ? -1 : 0,
+    );
   return adaOnly[0] ?? selectAdaUtxo(utxos, 3_000_000n);
+}
+
+function selectSponsorFundingUtxo(
+  utxos: ChainUtxo[],
+  collateral: ChainUtxo | null,
+  minLovelace: bigint,
+): ChainUtxo | null {
+  // Pick the largest non-collateral ADA-only UTxO to avoid failing on small leftover change UTxOs.
+  const nonCollateral = utxos
+    .filter(
+      (u) =>
+        Object.keys(u.assets).length === 0 &&
+        BigInt(u.lovelace) >= minLovelace &&
+        (u.ref.txHash !== collateral?.ref.txHash ||
+          u.ref.outputIndex !== collateral?.ref.outputIndex),
+    )
+    .sort((a, b) =>
+      BigInt(b.lovelace) > BigInt(a.lovelace) ? 1 : BigInt(b.lovelace) < BigInt(a.lovelace) ? -1 : 0,
+    );
+  return nonCollateral[0] ?? selectAdaUtxo(utxos, minLovelace);
 }
 
 function computeValidityWindow(
@@ -264,23 +314,17 @@ export async function buildMeshCreateRootTx(
   const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
 
   const amount = BigInt(params.request.amount);
-  const seedUtxo = selectAdaUtxo(params.ownerUtxos, amount);
-  if (!seedUtxo) {
+  const ownerSelection = selectAdaUtxos(params.ownerUtxos, amount);
+  if (!ownerSelection) {
     return errCode(
       ErrorCodes.INSUFFICIENT_FUNDS,
-      `Owner has no UTxO covering ${amount.toString()} lovelace`,
+      `Owner has no UTxOs covering ${amount.toString()} lovelace`,
     );
   }
+  const seedUtxo = ownerSelection.selected[0]!;
 
   const collateral = selectCollateralUtxo(params.sponsorUtxos);
-  const sponsorFunding =
-    params.sponsorUtxos.find(
-      (u) =>
-        Object.keys(u.assets).length === 0 &&
-        BigInt(u.lovelace) >= 2_500_000n &&
-        (u.ref.txHash !== collateral?.ref.txHash ||
-          u.ref.outputIndex !== collateral?.ref.outputIndex),
-    ) ?? selectAdaUtxo(params.sponsorUtxos, 2_500_000n);
+  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, collateral, 3_500_000n);
 
   if (!collateral || !sponsorFunding) {
     return errCode(
@@ -316,14 +360,16 @@ export async function buildMeshCreateRootTx(
     asset: 'lovelace',
   };
 
-  const tx = createBuilder(params.meshProvider)
-    .txIn(
-      seedUtxo.ref.txHash,
-      seedUtxo.ref.outputIndex,
-      toMeshAssets(seedUtxo.lovelace, seedUtxo.assets),
-      seedUtxo.address,
-    )
-    .txIn(
+  const tx = createBuilder(params.meshProvider);
+  for (const ownerUtxo of ownerSelection.selected) {
+    tx.txIn(
+      ownerUtxo.ref.txHash,
+      ownerUtxo.ref.outputIndex,
+      toMeshAssets(ownerUtxo.lovelace, ownerUtxo.assets),
+      ownerUtxo.address,
+    );
+  }
+  tx.txIn(
       sponsorFunding.ref.txHash,
       sponsorFunding.ref.outputIndex,
       toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
@@ -345,7 +391,7 @@ export async function buildMeshCreateRootTx(
     ])
     .txOutInlineDatumValue(plutusMissionDatum(datum), 'Mesh');
 
-  const ownerChange = BigInt(seedUtxo.lovelace) - amount;
+  const ownerChange = ownerSelection.total - amount;
   if (ownerChange > 0n) {
     tx.txOut(params.ownerAddress, [{ unit: 'lovelace', quantity: ownerChange.toString() }]);
   }
@@ -392,14 +438,7 @@ export async function buildMeshPayTx(params: MeshPayParams): Promise<Result<Mesh
   const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
 
   const collateral = selectCollateralUtxo(params.sponsorUtxos);
-  const sponsorFunding =
-    params.sponsorUtxos.find(
-      (u) =>
-        Object.keys(u.assets).length === 0 &&
-        BigInt(u.lovelace) >= 2_500_000n &&
-        (u.ref.txHash !== collateral?.ref.txHash ||
-          u.ref.outputIndex !== collateral?.ref.outputIndex),
-    ) ?? selectAdaUtxo(params.sponsorUtxos, 2_500_000n);
+  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, collateral, 3_500_000n);
 
   if (!collateral || !sponsorFunding) {
     return errCode(
@@ -499,14 +538,7 @@ export async function buildMeshDelegateTx(
   const childCount = params.request.children.length;
 
   const collateral = selectCollateralUtxo(params.sponsorUtxos);
-  const sponsorFunding =
-    params.sponsorUtxos.find(
-      (u) =>
-        Object.keys(u.assets).length === 0 &&
-        BigInt(u.lovelace) >= 3_000_000n &&
-        (u.ref.txHash !== collateral?.ref.txHash ||
-          u.ref.outputIndex !== collateral?.ref.outputIndex),
-    ) ?? selectAdaUtxo(params.sponsorUtxos, 3_000_000n);
+  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, collateral, 3_500_000n);
 
   if (!collateral || !sponsorFunding) {
     return errCode(
@@ -654,14 +686,7 @@ export async function buildMeshCloseTx(params: MeshCloseParams): Promise<Result<
   const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
 
   const collateral = selectCollateralUtxo(params.sponsorUtxos);
-  const sponsorFunding =
-    params.sponsorUtxos.find(
-      (u) =>
-        Object.keys(u.assets).length === 0 &&
-        BigInt(u.lovelace) >= 2_500_000n &&
-        (u.ref.txHash !== collateral?.ref.txHash ||
-          u.ref.outputIndex !== collateral?.ref.outputIndex),
-    ) ?? selectAdaUtxo(params.sponsorUtxos, 2_500_000n);
+  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, collateral, 3_500_000n);
 
   if (!collateral || !sponsorFunding) {
     return errCode(

@@ -8,7 +8,7 @@
  *              scoped to its org; can create/close missions, rotate/revoke mission tokens, and
  *              connect to the Client MCP.
  *  - mission → one mission UTxO (`al_msn_…`, `TOKEN_MISSION`). May read itself and its
- *              descendants, and execute `pay`/`delegate`/`purchase` ONLY on its own mission.
+ *              descendants, and execute `pay`/`delegate`/`purchase`/`close` ONLY on its own mission.
  *              Expires with `expiry_ms` and is revoked on `Close`.
  *  - agent   → legacy per-agent token (`al_agt_…`, ADR-001 Phase 1 compatibility).
  *
@@ -71,7 +71,8 @@ const MISSION_OR_AGENT_ALLOWED: ReadonlyArray<{ method: string; pattern: RegExp 
   { method: 'GET', pattern: /^\/missions\/[^/]+\/?$/ },
   { method: 'GET', pattern: /^\/exposure\/?$/ },
   { method: 'GET', pattern: /^\/operations(\/[^/]+)?\/?$/ },
-  { method: 'POST', pattern: /^\/missions\/[^/]+\/(pay|delegate|purchase)\/?$/ },
+  { method: 'GET', pattern: /^\/providers\/?$/ },
+  { method: 'POST', pattern: /^\/missions\/[^/]+\/(pay|delegate|purchase|close)\/?$/ },
 ];
 
 /** Routes reserved to Agent-Leash operators (admin), even for a client token. */
@@ -81,6 +82,10 @@ const CLIENT_DENIED: ReadonlyArray<{ method: string; pattern: RegExp }> = [
   { method: 'PATCH', pattern: /^\/config\/?$/ },
   { method: 'POST', pattern: /^\/orgs\/?$/ },
   { method: 'POST', pattern: /^\/orgs\/[^/]+\/archive\/?$/ },
+  { method: 'POST', pattern: /^\/providers\/?$/ },
+  { method: 'POST', pattern: /^\/providers\/generate-wallet\/?$/ },
+  { method: 'PATCH', pattern: /^\/providers\/[^/]+\/?$/ },
+  { method: 'DELETE', pattern: /^\/providers\/[^/]+\/?$/ },
   { method: 'POST', pattern: /^\/client\/wallets\/link\/?$/ },
   { method: 'POST', pattern: /^\/agents\/?$/ },
 ];

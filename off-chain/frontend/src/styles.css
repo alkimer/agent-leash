@@ -1559,3 +1559,25 @@ tr:last-child td {
 .recipient-add .btn {
   white-space: nowrap;
 }
+
+.tree-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.tree-filter-date {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.tree-filter-date input[type='date'] {
+  width: auto;
+  padding: 5px 8px;
+  font-size: 12px;
+}

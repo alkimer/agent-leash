@@ -54,14 +54,37 @@ import {
   type PublicationState,
   type Result,
 } from '../shared/index.js';
+import { getUtxoMinLovelace } from '@meshsdk/core';
 import type { AgentRecord, SqliteMissionStore } from '../storage/index.js';
 import { generateToken, getPrincipal } from './access.js';
 import { buildMcpConfig } from './orgs.js';
 
-/** Minimum ADA kept in a mission continuation output (matches the validator's accounting). */
+/** Fallback minimum ADA kept in a mission continuation output when inline datum CBOR is unavailable. */
 const MIN_CONTINUATION = 1_500_000n;
 /** Sponsor UTxO reserved as collateral when a top-up funds the Sponsor (mesh-builder needs >= 5 ADA). */
 const SPONSOR_COLLATERAL_OUTPUT = 5_000_000n;
+
+/**
+ * Compute the exact Cardano protocol min-UTxO (in lovelace) required to keep
+ * this mission's continuation output (address + giftcard token + inline datum) valid on-chain.
+ */
+function computeMissionMinContinuation(out: ChainUtxo): bigint {
+  if (!out.inlineDatumCbor) return MIN_CONTINUATION;
+  try {
+    const amount = [
+      { unit: 'lovelace', quantity: out.lovelace },
+      ...Object.entries(out.assets).map(([unit, quantity]) => ({ unit, quantity })),
+    ];
+    const min = getUtxoMinLovelace({
+      address: out.address,
+      amount,
+      plutusData: out.inlineDatumCbor,
+    });
+    return min > MIN_CONTINUATION ? min : MIN_CONTINUATION;
+  } catch {
+    return MIN_CONTINUATION;
+  }
+}
 
 export interface RealEngineContext {
   network: Network;
@@ -282,6 +305,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
       const reserved = BigInt(out.lovelace);
       const agent = agentByPkh(datum.agentPkh);
       const name = namesByMissionId?.get(datum.missionId);
+      const minContinuation = computeMissionMinContinuation(out);
       const view: MissionView = {
         id: datum.missionId,
         rootId: datum.rootId,
@@ -296,8 +320,8 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         policy: datum.policy,
         asset: 'lovelace',
         reserved: reserved.toString(),
-        minContinuation: MIN_CONTINUATION.toString(),
-        spendable: (reserved > MIN_CONTINUATION ? reserved - MIN_CONTINUATION : 0n).toString(),
+        minContinuation: minContinuation.toString(),
+        spendable: (reserved > minContinuation ? reserved - minContinuation : 0n).toString(),
         utxo: out.ref,
         status: 'ACTIVE',
         observedAt,
@@ -616,8 +640,15 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         send(res, errCode(ErrorCodes.MAX_PAYMENT_EXCEEDED, `Amount exceeds the per-payment cap ${datum.policy.maxPayment}`));
         return;
       }
-      if (BigInt(utxo.lovelace) - amount < MIN_CONTINUATION) {
-        send(res, errCode(ErrorCodes.INSUFFICIENT_FUNDS, 'Not enough spendable ADA left in the mission'));
+      const minContinuation = computeMissionMinContinuation(utxo);
+      if (BigInt(utxo.lovelace) - amount < minContinuation) {
+        send(
+          res,
+          errCode(
+            ErrorCodes.INSUFFICIENT_FUNDS,
+            `Not enough spendable ADA left in the mission (remaining ${(BigInt(utxo.lovelace) - amount).toString()} lovelace < min-UTxO ${minContinuation.toString()} lovelace)`,
+          ),
+        );
         return;
       }
       if (Date.now() >= datum.policy.expiryMs) {
@@ -897,6 +928,100 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
           onReplay: async (op) => send(res, ok(op)),
         },
         async () => {
+          const descendants = await store.listActiveDescendants(mission.id);
+          for (const desc of descendants) {
+            const descLive = await liveMission(desc.id);
+            if (!descLive.ok) {
+              if (
+                descLive.error.code === ErrorCodes.MISSION_NOT_ACTIVE ||
+                descLive.error.code === ErrorCodes.MISSION_NOT_FOUND
+              ) {
+                await store.upsertMission({
+                  ...desc,
+                  status: 'CLOSED',
+                  reserved: '0',
+                  spendable: '0',
+                  observedAt: new Date().toISOString(),
+                });
+                store.revokeMissionCredentials(orgId, desc.id);
+                continue;
+              }
+              await failOp(payload.operationId, descLive.error);
+              send(res, descLive);
+              return;
+            }
+
+            const descOpId = `${payload.operationId}:cascade:${desc.id.slice(0, 8)}`;
+            await store.createOperationIdempotent(
+              `client:${orgId}`,
+              ctx.makeInitialOperation(
+                descOpId,
+                'CLOSE',
+                desc.id,
+                orgId,
+                undefined,
+                agentLabel,
+              ),
+              requestHash({ missionId: desc.id, parentOperationId: payload.operationId }),
+            );
+
+            const descSponsorUtxos = await chain.listAddressUtxos(keys.data.sponsor.address);
+            const descBuilt = await buildMeshCloseTx({
+              meshProvider,
+              mission: {
+                ...descLive.data.mission,
+                utxo: descLive.data.utxo.ref,
+                reserved: descLive.data.utxo.lovelace,
+              },
+              missionDatum: descLive.data.datum,
+              missionUtxo: descLive.data.utxo,
+              sponsorAddress: keys.data.sponsor.address,
+              sponsorUtxos: descSponsorUtxos,
+              operationId: descOpId,
+            });
+            if (!descBuilt.ok) {
+              await failOp(descOpId, descBuilt.error);
+              await failOp(payload.operationId, descBuilt.error);
+              send(res, descBuilt);
+              return;
+            }
+
+            const descResult = await signSubmitRecord({
+              operationId: descOpId,
+              kind: 'CLOSE',
+              orgId,
+              txHex: descBuilt.data.txHex,
+              signers: [keys.data.treasury.signer, keys.data.sponsor.signer],
+              sponsorAddress: keys.data.sponsor.address,
+              missionId: desc.id,
+              amount: descLive.data.utxo.lovelace,
+            });
+            if (!descResult.ok) {
+              await failOp(payload.operationId, descResult.error);
+              send(res, descResult);
+              return;
+            }
+            if (!descResult.data.confirmed) {
+              const failure = errCode(
+                ErrorCodes.TX_STATUS_UNKNOWN,
+                `Cascade close of descendant '${desc.id}' was not confirmed (${descResult.data.operation.paymentState})`,
+              );
+              if (!failure.ok) {
+                await failOp(payload.operationId, failure.error);
+              }
+              send(res, failure);
+              return;
+            }
+            await store.upsertMission({
+              ...descLive.data.mission,
+              status: 'CLOSED',
+              reserved: '0',
+              spendable: '0',
+              observedAt: new Date().toISOString(),
+            });
+            store.revokeMissionCredentials(orgId, desc.id);
+          }
+
           const sponsorUtxos = await chain.listAddressUtxos(keys.data.sponsor.address);
           const built = await buildMeshCloseTx({
             meshProvider,

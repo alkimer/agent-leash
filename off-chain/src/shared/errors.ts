@@ -63,6 +63,9 @@ export const ErrorCodes = {
   ORG_ARCHIVE_BLOCKED: 'ORG_ARCHIVE_BLOCKED',
   ORG_KEYS_SIMULATED: 'ORG_KEYS_SIMULATED',
 
+  // Providers
+  PROVIDER_NOT_FOUND: 'PROVIDER_NOT_FOUND',
+
   // Internal
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;

@@ -62,12 +62,15 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
     expect(tools).toContain('get_mission');
     expect(tools).toContain('pay');
     expect(tools).toContain('delegate_budget');
+    expect(tools).toContain('close_mission');
     expect(tools).toContain('get_operation');
+    expect(tools).toContain('list_operations');
+    expect(tools).toContain('list_providers');
     // Never exposed to mission tokens
     for (const forbidden of [
       'create_mission',
-      'close_mission',
       'revoke_mission_token',
+      'rotate_mission_token',
       'get_balance',
       'sign_arbitrary_tx',
     ]) {
@@ -76,7 +79,7 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
     await client.close();
   });
 
-  it('serves client orchestrator tools to a TOKEN_CLIENTE client and excludes pay/delegate_budget', async () => {
+  it('serves client orchestrator tools (including delegate_budget and pay) to a TOKEN_CLIENTE client', async () => {
     const client = new Client({ name: 'test-client-orchestrator', version: '0.0.1' });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
@@ -87,14 +90,16 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
     expect(tools).toContain('create_mission');
     expect(tools).toContain('list_missions');
     expect(tools).toContain('get_mission');
+    expect(tools).toContain('get_exposure');
+    expect(tools).toContain('delegate_budget');
+    expect(tools).toContain('pay');
     expect(tools).toContain('close_mission');
     expect(tools).toContain('revoke_mission_token');
     expect(tools).toContain('rotate_mission_token');
     expect(tools).toContain('get_balance');
-    // Never exposed to client tokens
-    for (const forbidden of ['pay', 'delegate_budget', 'sign_arbitrary_tx']) {
-      expect(tools).not.toContain(forbidden);
-    }
+    expect(tools).toContain('list_operations');
+    expect(tools).toContain('list_providers');
+    expect(tools).not.toContain('sign_arbitrary_tx');
     await client.close();
   });
 });

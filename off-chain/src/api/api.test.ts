@@ -469,4 +469,85 @@ describe('C04 Express REST API', () => {
     );
     expect(filteredOpsJson.data.map((o) => o.operationId)).not.toContain(blockedOpId);
   });
+
+  it('cascade-closes all active descendants when closing a parent mission', async () => {
+    const ownerAddress =
+      'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq000009';
+    const recipient1 =
+      'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0000f3';
+
+    const rootRes = await fetch(`${baseUrl}/api/missions/root`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: randomUUID(),
+        ownerAddress,
+        agentId: 'A',
+        amount: '40000000',
+        policy: {
+          maxPayment: '10000000',
+          recipients: [recipient1],
+          expiryMs: 1_800_000_000_000,
+          mayDelegate: true,
+          maxDepth: 2,
+        },
+      }),
+    });
+    expect(rootRes.status).toBe(201);
+    const rootId = ((await rootRes.json()) as { data: { mission: { id: string } } }).data.mission.id;
+
+    const delRes = await fetch(`${baseUrl}/api/missions/${rootId}/delegate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operationId: randomUUID(),
+        children: [
+          {
+            agentId: 'B',
+            amount: '15000000',
+            policy: {
+              maxPayment: '5000000',
+              recipients: [recipient1],
+              expiryMs: 1_750_000_000_000,
+              mayDelegate: true,
+            },
+          },
+          {
+            agentId: 'C',
+            amount: '10000000',
+            policy: {
+              maxPayment: '5000000',
+              recipients: [recipient1],
+              expiryMs: 1_750_000_000_000,
+              mayDelegate: false,
+            },
+          },
+        ],
+      }),
+    });
+    expect(delRes.status).toBe(200);
+    const childIds = ((await delRes.json()) as { data: { childIds: string[] } }).data.childIds;
+    expect(childIds).toHaveLength(2);
+
+    const closeRes = await fetch(`${baseUrl}/api/missions/${rootId}/close`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operationId: randomUUID() }),
+    });
+    expect(closeRes.status).toBe(200);
+    const closeJson = (await closeRes.json()) as { ok: boolean; data: { paymentState: string } };
+    expect(closeJson.ok).toBe(true);
+    expect(closeJson.data.paymentState).toBe('CONFIRMED');
+
+    for (const id of [rootId, ...childIds]) {
+      const mRes = await fetch(`${baseUrl}/api/missions/${id}`);
+      expect(mRes.status).toBe(200);
+      const mJson = (await mRes.json()) as {
+        data: { status: string; reserved: string; spendable: string };
+      };
+      expect(mJson.data.status).toBe('CLOSED');
+      expect(mJson.data.reserved).toBe('0');
+      expect(mJson.data.spendable).toBe('0');
+    }
+  });
 });

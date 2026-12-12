@@ -33,6 +33,7 @@ export {
   type OperationDetails,
   type OperationStatePatch,
   type OrganizationRecord,
+  type ProviderRecord,
   type PublicationState,
   type RecordFeeInput,
   type SponsorWalletRecord,

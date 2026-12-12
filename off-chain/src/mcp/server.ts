@@ -1,15 +1,16 @@
 /**
  * C06 — MCP Server for Agent-Leash (stdio and Streamable HTTP).
  *
- * Exposes two strictly separated toolsets depending on the caller's token:
+ * Shared tools (available to both TOKEN_CLIENTE and TOKEN_MISSION):
+ *   get_mission, get_exposure, delegate_budget, pay, close_mission,
+ *   get_operation, list_operations, list_providers.
+ *
+ * Role-specific tools:
  *  - TOKEN_CLIENTE (`al_cli_…`, tokenKind='client'):
- *      create_mission, list_missions, get_mission, close_mission,
- *      revoke_mission_token, rotate_mission_token, get_balance, get_operation.
- *      (Controls the client's Treasury; never executes pay or delegate_budget.)
+ *      create_mission, list_missions, revoke_mission_token,
+ *      rotate_mission_token, get_balance.
  *  - TOKEN_MISSION (`al_msn_…`, tokenKind='mission', or open local dev):
- *      get_missions, get_mission, get_exposure, delegate_budget, pay,
- *      get_operation, purchase_service.
- *      (Scoped to that mission; never exposes create_mission, close_mission, or admin tools.)
+ *      get_missions, purchase_service (scoped to that mission and its descendants).
  */
 
 import { randomUUID } from 'node:crypto';
@@ -91,6 +92,155 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
     version: '0.2.0',
   });
 
+  const resolveMissionId = (missionId?: string): string | null =>
+    missionId ?? defaultMissionId ?? null;
+
+  const missingMissionIdResult = () =>
+    formatToolResult({
+      ok: false,
+      error: createApiError(
+        ErrorCodes.VALIDATION_ERROR,
+        'missionId is required',
+        false,
+      ),
+    });
+
+  // ---------------------------------------------------------------------------
+  // Shared tools (TOKEN_CLIENTE and TOKEN_MISSION)
+  // ---------------------------------------------------------------------------
+
+  server.tool(
+    'get_mission',
+    'Get full details, balances, and spending policy for a specific mission.',
+    {
+      missionId: MissionIdSchema.optional(),
+    },
+    async ({ missionId }) => {
+      const resolvedId = resolveMissionId(missionId);
+      if (!resolvedId) return missingMissionIdResult();
+      const result = await api.getMission(resolvedId);
+      return formatToolResult(result);
+    },
+  );
+
+  server.tool(
+    'get_exposure',
+    'Get current financial exposure summary across visible active missions (without double-counting).',
+    {
+      agentId: z.string().trim().min(1).max(64).optional(),
+    },
+    async ({ agentId }) => {
+      const result = await api.getExposure(agentId);
+      return formatToolResult(result);
+    },
+  );
+
+  server.tool(
+    'delegate_budget',
+    'Atomically delegate 1-4 child sub-missions with narrowed policies. Returns a new TOKEN_MISSION (al_msn_...) for each child mission to hand to sub-agents.',
+    {
+      missionId: MissionIdSchema,
+      operationId: OperationIdSchema,
+      children: z.array(ChildRequestSchema).min(1).max(4),
+      details: OperationDetailsSchema.optional(),
+    },
+    async ({ missionId, operationId, children, details }) => {
+      const result = await api.delegateBudget({
+        missionId,
+        operationId,
+        children,
+        details,
+      });
+      return formatToolResult(result);
+    },
+  );
+
+  server.tool(
+    'pay',
+    'Execute a policy-constrained payment from an active mission to an allowed recipient. Pass a unique UUID v4 operationId per intent; if status is uncertain, query get_operation instead of retrying with a new operationId.',
+    {
+      missionId: MissionIdSchema,
+      operationId: OperationIdSchema,
+      recipient: AddressSchema,
+      amount: PositiveLovelaceSchema,
+      details: OperationDetailsSchema.optional(),
+    },
+    async ({ missionId, operationId, recipient, amount, details }) => {
+      const normalizedDetails = details
+        ? {
+            ...details,
+            publishOnChain: details.publishOnChain ?? false,
+          }
+        : undefined;
+      const result = await api.pay({
+        missionId,
+        operationId,
+        recipient,
+        amount,
+        details: normalizedDetails,
+      });
+      return formatToolResult(result);
+    },
+  );
+
+  server.tool(
+    'close_mission',
+    'Close a mission on-chain, return remaining ADA to the client Treasury, and revoke its TOKEN_MISSION. A mission token can only close its own mission.',
+    {
+      missionId: MissionIdSchema.optional(),
+      operationId: OperationIdSchema.optional(),
+      details: OperationDetailsSchema.optional(),
+    },
+    async ({ missionId, operationId, details }) => {
+      const resolvedId = resolveMissionId(missionId);
+      if (!resolvedId) return missingMissionIdResult();
+      const result = await api.closeMission({
+        missionId: resolvedId,
+        operationId: operationId ?? randomUUID(),
+        details,
+      });
+      return formatToolResult(result);
+    },
+  );
+
+  server.tool(
+    'get_operation',
+    'Check the current paymentState and publicationState of an operation by operationId before retrying.',
+    {
+      operationId: OperationIdSchema,
+    },
+    async ({ operationId }) => {
+      const result = await api.getOperation(operationId);
+      return formatToolResult(result);
+    },
+  );
+
+  server.tool(
+    'list_operations',
+    'List operations visible to this token, optionally filtered by missionId.',
+    {
+      missionId: MissionIdSchema.optional(),
+    },
+    async ({ missionId }) => {
+      const result = await api.getOperations(missionId);
+      return formatToolResult(result);
+    },
+  );
+
+  server.tool(
+    'list_providers',
+    'List registered service providers and their Cardano recipient addresses.',
+    {},
+    async () => {
+      const result = await api.getProviders();
+      return formatToolResult(result);
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Client orchestrator tools (TOKEN_CLIENTE: al_cli_…)
+  // ---------------------------------------------------------------------------
+
   if (tokenKind === 'client') {
     server.tool(
       'create_mission',
@@ -152,36 +302,6 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
     );
 
     server.tool(
-      'get_mission',
-      'Get full details, balances, and spending policy for a specific mission.',
-      {
-        missionId: MissionIdSchema,
-      },
-      async ({ missionId }) => {
-        const result = await api.getMission(missionId);
-        return formatToolResult(result);
-      },
-    );
-
-    server.tool(
-      'close_mission',
-      'Close a mission on-chain, return remaining ADA to the client Treasury, and revoke its TOKEN_MISSION.',
-      {
-        missionId: MissionIdSchema,
-        operationId: OperationIdSchema.optional(),
-        details: OperationDetailsSchema.optional(),
-      },
-      async ({ missionId, operationId, details }) => {
-        const result = await api.closeMission({
-          missionId,
-          operationId: operationId ?? randomUUID(),
-          details,
-        });
-        return formatToolResult(result);
-      },
-    );
-
-    server.tool(
       'revoke_mission_token',
       'Revoke the active TOKEN_MISSION of a mission immediately without closing the mission on-chain.',
       {
@@ -226,23 +346,11 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
       },
     );
 
-    server.tool(
-      'get_operation',
-      'Check the current paymentState and publicationState of an operation by operationId.',
-      {
-        operationId: OperationIdSchema,
-      },
-      async ({ operationId }) => {
-        const result = await api.getOperation(operationId);
-        return formatToolResult(result);
-      },
-    );
-
     return server;
   }
 
   // ---------------------------------------------------------------------------
-  // Mission token toolset (TOKEN_MISSION: al_msn_…)
+  // Mission token tools (TOKEN_MISSION: al_msn_…)
   // ---------------------------------------------------------------------------
 
   server.tool(
@@ -253,101 +361,6 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
     },
     async ({ rootId }) => {
       const result = await api.getMissions(rootId);
-      return formatToolResult(result);
-    },
-  );
-
-  server.tool(
-    'get_mission',
-    'Get full details, balances, and spending policy for a specific mission.',
-    {
-      missionId: MissionIdSchema.optional(),
-    },
-    async ({ missionId }) => {
-      const resolvedId = missionId ?? defaultMissionId;
-      if (!resolvedId) {
-        return formatToolResult({
-          ok: false,
-          error: createApiError(
-            ErrorCodes.VALIDATION_ERROR,
-            'missionId is required',
-            false,
-          ),
-        });
-      }
-      const result = await api.getMission(resolvedId);
-      return formatToolResult(result);
-    },
-  );
-
-  server.tool(
-    'get_exposure',
-    'Get current financial exposure summary across visible active missions (without double-counting).',
-    {
-      agentId: z.string().trim().min(1).max(64).optional(),
-    },
-    async ({ agentId }) => {
-      const result = await api.getExposure(agentId);
-      return formatToolResult(result);
-    },
-  );
-
-  server.tool(
-    'delegate_budget',
-    'Atomically delegate 1-4 child sub-missions with narrowed policies. Returns a new TOKEN_MISSION (al_msn_...) for each child mission to hand to sub-agents.',
-    {
-      missionId: MissionIdSchema,
-      operationId: OperationIdSchema,
-      children: z.array(ChildRequestSchema).min(1).max(4),
-      details: OperationDetailsSchema.optional(),
-    },
-    async ({ missionId, operationId, children, details }) => {
-      const result = await api.delegateBudget({
-        missionId,
-        operationId,
-        children,
-        details,
-      });
-      return formatToolResult(result);
-    },
-  );
-
-  server.tool(
-    'pay',
-    'Execute a policy-constrained payment from the active mission to an allowed recipient. Pass a unique UUID v4 operationId per intent; if status is uncertain, query get_operation instead of retrying with a new operationId.',
-    {
-      missionId: MissionIdSchema,
-      operationId: OperationIdSchema,
-      recipient: AddressSchema,
-      amount: PositiveLovelaceSchema,
-      details: OperationDetailsSchema.optional(),
-    },
-    async ({ missionId, operationId, recipient, amount, details }) => {
-      const normalizedDetails = details
-        ? {
-            ...details,
-            publishOnChain: details.publishOnChain ?? false,
-          }
-        : undefined;
-      const result = await api.pay({
-        missionId,
-        operationId,
-        recipient,
-        amount,
-        details: normalizedDetails,
-      });
-      return formatToolResult(result);
-    },
-  );
-
-  server.tool(
-    'get_operation',
-    'Check the current paymentState and publicationState of an operation by operationId before retrying.',
-    {
-      operationId: OperationIdSchema,
-    },
-    async ({ operationId }) => {
-      const result = await api.getOperation(operationId);
       return formatToolResult(result);
     },
   );

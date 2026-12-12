@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { ErrorCodes, errCode, ok } from '../shared/errors.js';
 import type { MissionStorePort } from '../shared/ports.js';
 import type {
@@ -211,6 +212,17 @@ export interface OrganizationRecord {
   name?: string;
   status: OrganizationStatus;
   archivedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProviderRecord {
+  providerId: string;
+  name: string;
+  description: string;
+  walletAddress: Address;
+  serviceUrl?: string;
+  category?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -549,6 +561,30 @@ function rowToOrganization(row: OrganizationRow): OrganizationRecord {
   };
 }
 
+interface ProviderRow {
+  provider_id: string;
+  name: string;
+  description: string;
+  wallet_address: string;
+  service_url: string | null;
+  category: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function rowToProvider(row: ProviderRow): ProviderRecord {
+  return {
+    providerId: row.provider_id,
+    name: row.name,
+    description: row.description,
+    walletAddress: row.wallet_address,
+    ...(row.service_url ? { serviceUrl: row.service_url } : {}),
+    ...(row.category ? { category: row.category } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function rowToClientTreasury(row: OwnerWalletRow): ClientTreasuryRecord {
   return {
     orgId: row.org_id,
@@ -747,6 +783,24 @@ export class SqliteMissionStore implements MissionStorePort {
     }
 
     return roots;
+  }
+
+  /** Return all non-CLOSED descendants of `missionId` (children, grandchildren, …), deepest first. */
+  async listActiveDescendants(missionId: MissionId): Promise<MissionView[]> {
+    const rows = this.database
+      .prepare(
+        `WITH RECURSIVE sub(id) AS (
+           SELECT id FROM missions WHERE parent_id = ?
+           UNION ALL
+           SELECT m.id FROM missions m JOIN sub s ON m.parent_id = s.id
+         )
+         SELECT m.* FROM missions m
+         JOIN sub s ON m.id = s.id
+         WHERE m.status != 'CLOSED'
+         ORDER BY m.depth DESC, m.observed_at DESC, m.id ASC`,
+      )
+      .all(missionId) as MissionRow[];
+    return rows.map(rowToMission);
   }
 
   async getOperation(operationId: string): Promise<StoredOperation | null> {
@@ -2019,5 +2073,99 @@ export class SqliteMissionStore implements MissionStorePort {
       .prepare(`SELECT * FROM api_credentials WHERE org_id = ? ORDER BY created_at DESC`)
       .all(orgId) as CredentialRow[];
     return rows.map(rowToCredential);
+  }
+
+  // -------------------------------------------------------------------------
+  // Providers (ABM de proveedores: nombre, descripción, wallet relacionada)
+  // -------------------------------------------------------------------------
+
+  listProviders(): ProviderRecord[] {
+    const rows = this.database
+      .prepare(`SELECT * FROM providers ORDER BY LOWER(name) ASC, created_at ASC`)
+      .all() as ProviderRow[];
+    return rows.map(rowToProvider);
+  }
+
+  getProvider(providerId: string): ProviderRecord | null {
+    const row = this.database
+      .prepare(`SELECT * FROM providers WHERE provider_id = ?`)
+      .get(providerId) as ProviderRow | undefined;
+    return row ? rowToProvider(row) : null;
+  }
+
+  createProvider(input: {
+    providerId?: string;
+    name: string;
+    description: string;
+    walletAddress: Address;
+    serviceUrl?: string | null;
+    category?: string | null;
+  }): ProviderRecord {
+    const providerId = input.providerId ?? randomUUID();
+    const serviceUrl = input.serviceUrl?.trim() || null;
+    const category = input.category?.trim() || null;
+    const now = new Date().toISOString();
+    this.database
+      .prepare(
+        `INSERT INTO providers (provider_id, name, description, wallet_address, service_url, category, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(providerId, input.name, input.description, input.walletAddress, serviceUrl, category, now, now);
+    return {
+      providerId,
+      name: input.name,
+      description: input.description,
+      walletAddress: input.walletAddress,
+      ...(serviceUrl ? { serviceUrl } : {}),
+      ...(category ? { category } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  updateProvider(
+    providerId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      walletAddress?: Address;
+      serviceUrl?: string | null;
+      category?: string | null;
+    },
+  ): ProviderRecord | null {
+    const existing = this.getProvider(providerId);
+    if (!existing) return null;
+    const nextName = patch.name ?? existing.name;
+    const nextDescription = patch.description ?? existing.description;
+    const nextWalletAddress = patch.walletAddress ?? existing.walletAddress;
+    const nextServiceUrl =
+      patch.serviceUrl !== undefined ? patch.serviceUrl?.trim() || null : (existing.serviceUrl ?? null);
+    const nextCategory =
+      patch.category !== undefined ? patch.category?.trim() || null : (existing.category ?? null);
+    const now = new Date().toISOString();
+    this.database
+      .prepare(
+        `UPDATE providers
+         SET name = ?, description = ?, wallet_address = ?, service_url = ?, category = ?, updated_at = ?
+         WHERE provider_id = ?`,
+      )
+      .run(nextName, nextDescription, nextWalletAddress, nextServiceUrl, nextCategory, now, providerId);
+    return {
+      providerId,
+      name: nextName,
+      description: nextDescription,
+      walletAddress: nextWalletAddress,
+      ...(nextServiceUrl ? { serviceUrl: nextServiceUrl } : {}),
+      ...(nextCategory ? { category: nextCategory } : {}),
+      createdAt: existing.createdAt,
+      updatedAt: now,
+    };
+  }
+
+  deleteProvider(providerId: string): boolean {
+    const info = this.database
+      .prepare(`DELETE FROM providers WHERE provider_id = ?`)
+      .run(providerId);
+    return info.changes > 0;
   }
 }

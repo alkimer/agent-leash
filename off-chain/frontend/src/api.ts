@@ -11,6 +11,7 @@ import type {
   DistributorView,
   ExposureResponse,
   FeeRecord,
+  GeneratedProviderWallet,
   HealthResponse,
   IssuedCredential,
   LinkOwnerWalletRequest,
@@ -24,6 +25,7 @@ import type {
   OrgSummary,
   OwnerWalletRecord,
   PayRequest,
+  ProviderRecord,
   Result,
   RootRequest,
   TopUpRecord,
@@ -337,5 +339,53 @@ export const api = {
 
   getOrgDebug(orgId: string): Promise<OrgDebugView> {
     return request<OrgDebugView>(`/api/orgs/${encodeURIComponent(orgId)}/debug`);
+  },
+
+  // --- Providers (ABM de proveedores)
+  listProviders(): Promise<ProviderRecord[]> {
+    return request<ProviderRecord[]>('/api/providers');
+  },
+
+  createProvider(input: {
+    name: string;
+    description: string;
+    walletAddress: string;
+    serviceUrl?: string;
+    category?: string;
+  }): Promise<ProviderRecord> {
+    return request<ProviderRecord>('/api/providers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  updateProvider(
+    providerId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      walletAddress?: string;
+      serviceUrl?: string | null;
+      category?: string | null;
+    },
+  ): Promise<ProviderRecord> {
+    return request<ProviderRecord>(`/api/providers/${encodeURIComponent(providerId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  deleteProvider(providerId: string): Promise<{ providerId: string; deleted: boolean }> {
+    return request<{ providerId: string; deleted: boolean }>(
+      `/api/providers/${encodeURIComponent(providerId)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  generateProviderWallet(): Promise<GeneratedProviderWallet> {
+    return request<GeneratedProviderWallet>('/api/providers/generate-wallet', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   },
 };

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiClientError } from './api';
 import { DebugWalletsView, OwnersView, RealWalletsInventory } from './OwnersDebug';
+import { ProvidersView } from './ProvidersView';
 import type {
   ChildRequest,
   ClientWalletsView,
@@ -17,6 +18,7 @@ import type {
   OperationDetails,
   DistributorView,
   OrgSummary,
+  ProviderRecord,
   PublicationState,
   TopUpRecord,
 } from './types';
@@ -33,7 +35,7 @@ import {
 
 type AmountUnit = 'ada' | 'lovelace';
 type OrgId = string;
-type View = 'ops' | 'owners' | 'debug';
+type View = 'ops' | 'owners' | 'providers' | 'debug';
 type LogTab = 'operations' | 'fees' | 'topups';
 
 const utf8Encoder = new TextEncoder();
@@ -144,27 +146,6 @@ export function App() {
   const [rootRecipients, setRootRecipients] = useState<string[]>([
     'addr_test1qpzqu289qjvq3m7czytcxs4f7n0f96ljzcrr3jj2y36jsa9f443rpz98plz2uhd98w0nh8qe62nhg9s83pun5ydzq06schlpw8',
   ]);
-  const [recipientDraft, setRecipientDraft] = useState('');
-  const [recipientDraftError, setRecipientDraftError] = useState<string | null>(null);
-
-  const addRootRecipient = () => {
-    const addr = recipientDraft.trim();
-    if (!addr) {
-      setRecipientDraftError('Pegá una dirección.');
-      return;
-    }
-    if (!/^addr(_test)?1[02-9ac-hj-np-z]{50,}$/.test(addr)) {
-      setRecipientDraftError('No parece una dirección Cardano válida (addr_test1… en preprod).');
-      return;
-    }
-    if (rootRecipients.includes(addr)) {
-      setRecipientDraftError('Esa wallet ya está en la lista.');
-      return;
-    }
-    setRootRecipients((list) => [...list, addr]);
-    setRecipientDraft('');
-    setRecipientDraftError(null);
-  };
   const [rootExpiryHours, setRootExpiryHours] = useState('24');
   const [rootMayDelegate, setRootMayDelegate] = useState(true);
   const [rootMaxDepth, setRootMaxDepth] = useState('3');
@@ -208,6 +189,7 @@ export function App() {
   const [orgId, setOrgId] = useState<OrgId>('');
   const orgPickedRef = useRef(false);
   const [orgs, setOrgs] = useState<OrgSummary[]>([]);
+  const [vendors, setVendors] = useState<ProviderRecord[]>([]);
   const [view, setView] = useState<View>('ops');
   const [wallets, setWallets] = useState<ClientWalletsView | null>(null);
   const [fees, setFees] = useState<FeeRecord[]>([]);
@@ -219,6 +201,7 @@ export function App() {
   // Test Top-Up Modal state
   const [topupModalOpen, setTopupModalOpen] = useState(false);
   const [topupTotalAda, setTopupTotalAda] = useState('100');
+  const [topupTarget, setTopupTarget] = useState<'split' | 'treasury' | 'sponsor'>('split');
   const [topupSubmitting, setTopupSubmitting] = useState(false);
 
   // Close mission loading state
@@ -262,9 +245,26 @@ export function App() {
     }
   }, []);
 
+  const refreshVendors = useCallback(async () => {
+    try {
+      setVendors(await api.listProviders());
+    } catch {
+      // Keep last known vendors list.
+    }
+  }, []);
+
+  const vendorByAddress = useMemo(() => {
+    const map = new Map<string, ProviderRecord>();
+    for (const v of vendors) {
+      if (!map.has(v.walletAddress)) map.set(v.walletAddress, v);
+    }
+    return map;
+  }, [vendors]);
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     void refreshOrgs();
+    void refreshVendors();
     try {
       const healthRes = await api.getHealth();
       setHealth(healthRes);
@@ -358,7 +358,26 @@ export function App() {
     [missions, payMissionId],
   );
 
-  const missionTree = useMemo(() => buildMissionTree(missions), [missions]);
+  const [showAllMissions, setShowAllMissions] = useState(false);
+  const [missionDateFrom, setMissionDateFrom] = useState('');
+  const [missionDateTo, setMissionDateTo] = useState('');
+
+  const filteredMissions = useMemo(() => {
+    const fromMs = missionDateFrom ? new Date(`${missionDateFrom}T00:00:00`).getTime() : null;
+    const toMs = missionDateTo ? new Date(`${missionDateTo}T23:59:59.999`).getTime() : null;
+    return missions.filter((m) => {
+      if (!showAllMissions && m.status !== 'ACTIVE') return false;
+      if (fromMs !== null || toMs !== null) {
+        const ts = Date.parse(m.observedAt);
+        if (Number.isNaN(ts)) return false;
+        if (fromMs !== null && ts < fromMs) return false;
+        if (toMs !== null && ts > toMs) return false;
+      }
+      return true;
+    });
+  }, [missions, showAllMissions, missionDateFrom, missionDateTo]);
+
+  const missionTree = useMemo(() => buildMissionTree(filteredMissions), [filteredMissions]);
 
   // Fallback exposure calculation if /api/exposure is unavailable
   const computedExposure = useMemo<ExposureResponse>(() => {
@@ -798,10 +817,16 @@ export function App() {
 
     setTopupSubmitting(true);
     try {
+      const targetPayload =
+        topupTarget === 'treasury'
+          ? { treasuryLovelace: totalLov, sponsorLovelace: '0' }
+          : topupTarget === 'sponsor'
+            ? { treasuryLovelace: '0', sponsorLovelace: totalLov }
+            : { totalLovelace: totalLov };
       const rec = await api.createTestTopUp({
         topupId: newOperationId(),
         orgId,
-        totalLovelace: totalLov,
+        ...targetPayload,
       });
       setTopupModalOpen(false);
       setBanner({
@@ -959,12 +984,6 @@ export function App() {
           <span>Publish details on-chain (CIP-20)</span>
         </label>
 
-        {payPublishOnChain && (
-          <div className="cip20-warning" role="alert">
-            Público y permanente en Cardano — envía descripción y campos completados
-          </div>
-        )}
-
         {payValidationError && (
           <div className="pay-error-box" role="alert">
             {payValidationError}
@@ -1018,6 +1037,12 @@ export function App() {
               <span className="metric-label">Reserved</span>
               <span className="metric-value" title={formatLovelaceExact(m.reserved)}>
                 {formatLovelaceAsAda(m.reserved)}
+              </span>
+            </div>
+            <div>
+              <span className="metric-label">Min-UTxO</span>
+              <span className="metric-value" title={formatLovelaceExact(m.minContinuation)}>
+                {formatLovelaceAsAda(m.minContinuation)}
               </span>
             </div>
             <div>
@@ -1166,6 +1191,7 @@ export function App() {
           [
             ['ops', 'Operación'],
             ['owners', 'Clients'],
+            ['providers', 'Vendors'],
             ['debug', 'Debug · Wallets'],
           ] as Array<[View, string]>
         ).map(([key, label]) => (
@@ -1199,6 +1225,14 @@ export function App() {
           onOrgsChanged={() => void refreshOrgs()}
           onError={showError}
           onSuccess={showSuccess}
+        />
+      )}
+
+      {!needsToken && view === 'providers' && (
+        <ProvidersView
+          onError={showError}
+          onSuccess={showSuccess}
+          onVendorsChanged={() => void refreshVendors()}
         />
       )}
 
@@ -1528,47 +1562,55 @@ export function App() {
               </div>
 
               <div className="field">
-                <span>Allowed Recipients ({rootRecipients.length})</span>
+                <span>Allowed Vendors ({rootRecipients.length})</span>
                 {rootRecipients.length === 0 ? (
-                  <p className="muted-note">Ninguna todavía: agregá al menos una wallet destino.</p>
+                  <p className="muted-note">Ninguno todavía: agregá al menos un vendor destino.</p>
                 ) : (
                   <ul className="recipient-list">
-                    {rootRecipients.map((addr) => (
-                      <li key={addr}>
-                        <code title={addr}>{truncateMiddle(addr, 18, 10)}</code>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-secondary"
-                          onClick={() => setRootRecipients((list) => list.filter((a) => a !== addr))}
-                          aria-label={`Quitar ${addr}`}
-                        >
-                          Quitar
-                        </button>
-                      </li>
-                    ))}
+                    {rootRecipients.map((addr) => {
+                      const v = vendorByAddress.get(addr);
+                      return (
+                        <li key={addr}>
+                          <span>
+                            {v && <strong>{v.name} · </strong>}
+                            <code title={addr}>{truncateMiddle(addr, 18, 10)}</code>
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-secondary"
+                            onClick={() => setRootRecipients((list) => list.filter((a) => a !== addr))}
+                            aria-label={`Quitar ${addr}`}
+                          >
+                            Quitar
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
-                <div className="recipient-add">
-                  <input
-                    type="text"
-                    value={recipientDraft}
+                {vendors.length > 0 ? (
+                  <select
+                    value=""
                     onChange={(e) => {
-                      setRecipientDraft(e.target.value);
-                      setRecipientDraftError(null);
+                      const addr = e.target.value;
+                      if (!addr) return;
+                      setRootRecipients((list) => (list.includes(addr) ? list : [...list, addr]));
                     }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        addRootRecipient();
-                      }
-                    }}
-                    placeholder="addr_test1…"
-                  />
-                  <button type="button" className="btn btn-secondary" onClick={addRootRecipient}>
-                    Add Allowed Recipient Wallet
-                  </button>
-                </div>
-                {recipientDraftError && <div className="form-error">{recipientDraftError}</div>}
+                  >
+                    <option value="">+ Agregar desde Vendors registrados…</option>
+                    {vendors.map((v) => (
+                      <option
+                        key={v.providerId}
+                        value={v.walletAddress}
+                        disabled={rootRecipients.includes(v.walletAddress)}
+                      >
+                        {v.name} ({truncateMiddle(v.walletAddress, 12, 8)})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <p className="muted-note">No hay vendors registrados. Crealos en la pestaña Vendors.</p>
+                )}
               </div>
 
               <div className="field-row">
@@ -1664,17 +1706,20 @@ export function App() {
               </label>
 
               <label className="field">
-                <span>Allowed Recipient</span>
+                <span>Allowed Vendor</span>
                 {selectedPayMission && selectedPayMission.policy.recipients.length > 0 ? (
                   <select
                     value={payRecipient}
                     onChange={(e) => setPayRecipient(e.target.value)}
                   >
-                    {selectedPayMission.policy.recipients.map((addr) => (
-                      <option key={addr} value={addr}>
-                        {truncateMiddle(addr, 18, 12)}
-                      </option>
-                    ))}
+                    {selectedPayMission.policy.recipients.map((addr) => {
+                      const v = vendorByAddress.get(addr);
+                      return (
+                        <option key={addr} value={addr}>
+                          {v ? `${v.name} (${truncateMiddle(addr, 12, 8)})` : truncateMiddle(addr, 18, 12)}
+                        </option>
+                      );
+                    })}
                   </select>
                 ) : (
                   <input
@@ -1723,13 +1768,56 @@ export function App() {
           <div className="panel">
             <div className="panel-header">
               <h2>Mission Hierarchy Tree</h2>
-              <span className="count-pill">{missions.length} total</span>
+              <div className="owners-actions">
+                <button
+                  type="button"
+                  className={`btn btn-sm ${showAllMissions ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setShowAllMissions((v) => !v)}
+                >
+                  {showAllMissions ? 'Solo activas' : 'Ver todas'}
+                </button>
+                <span className="count-pill">
+                  {filteredMissions.length} / {missions.length}
+                </span>
+              </div>
+            </div>
+
+            <div className="tree-filters">
+              <label className="tree-filter-date">
+                <span>Desde</span>
+                <input
+                  type="date"
+                  value={missionDateFrom}
+                  onChange={(e) => setMissionDateFrom(e.target.value)}
+                />
+              </label>
+              <label className="tree-filter-date">
+                <span>Hasta</span>
+                <input
+                  type="date"
+                  value={missionDateTo}
+                  onChange={(e) => setMissionDateTo(e.target.value)}
+                />
+              </label>
+              {(missionDateFrom || missionDateTo) && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  onClick={() => {
+                    setMissionDateFrom('');
+                    setMissionDateTo('');
+                  }}
+                >
+                  Limpiar fechas
+                </button>
+              )}
             </div>
 
             {missionTree.length === 0 ? (
               <div className="empty-state">
-                No missions found yet. Create a Root Mission on the left to initialize an on-chain
-                spending leash.
+                {missions.length === 0
+                  ? 'No missions found yet. Create a Root Mission on the left to initialize an on-chain spending leash.'
+                  : 'No hay misiones que coincidan con el filtro actual. Probá con "Ver todas" o ajustá las fechas.'}
               </div>
             ) : (
               <div className="tree-container">
@@ -2238,17 +2326,20 @@ export function App() {
 
             <form onSubmit={(e) => void handlePay(e)} className="form-grid">
               <label className="field">
-                <span>Allowed Recipient</span>
+                <span>Allowed Vendor</span>
                 {payModalTarget.policy.recipients.length > 0 ? (
                   <select
                     value={payRecipient}
                     onChange={(e) => setPayRecipient(e.target.value)}
                   >
-                    {payModalTarget.policy.recipients.map((addr) => (
-                      <option key={addr} value={addr}>
-                        {truncateMiddle(addr, 18, 12)}
-                      </option>
-                    ))}
+                    {payModalTarget.policy.recipients.map((addr) => {
+                      const v = vendorByAddress.get(addr);
+                      return (
+                        <option key={addr} value={addr}>
+                          {v ? `${v.name} (${truncateMiddle(addr, 12, 8)})` : truncateMiddle(addr, 18, 12)}
+                        </option>
+                      );
+                    })}
                   </select>
                 ) : (
                   <input
@@ -2303,8 +2394,17 @@ export function App() {
       {topupModalOpen && (() => {
         const totalLov = BigInt(parseNonNegativeAdaToLovelace(topupTotalAda) ?? '0');
         const sponsorBps = BigInt(distributor?.sponsorShareBps ?? 1000);
-        const sLov = (totalLov * sponsorBps) / 10_000n;
+        const sLov =
+          topupTarget === 'treasury'
+            ? 0n
+            : topupTarget === 'sponsor'
+              ? totalLov
+              : (totalLov * sponsorBps) / 10_000n;
         const tLov = totalLov - sLov;
+        const treasuryPct =
+          topupTarget === 'treasury' ? 100 : topupTarget === 'sponsor' ? 0 : (10_000 - Number(sponsorBps)) / 100;
+        const sponsorPct =
+          topupTarget === 'treasury' ? 0 : topupTarget === 'sponsor' ? 100 : Number(sponsorBps) / 100;
 
         return (
           <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Test Top-Up">
@@ -2313,12 +2413,26 @@ export function App() {
                 <div>
                   <h2>Recargar cliente</h2>
                   <p className="subtitle">
-                    Org: <strong>{orgId}</strong> · transferencia real desde el Distributor (reparto configurable <code>topup_sponsor_share_bps</code>)
+                    Org: <strong>{orgId}</strong> · transferencia real desde el Distributor
                   </p>
                 </div>
               </div>
 
               <form onSubmit={(e) => void handleTopUpSubmit(e)} className="form-grid">
+                <label className="field">
+                  <span>Cuenta destino</span>
+                  <select
+                    value={topupTarget}
+                    onChange={(e) => setTopupTarget(e.target.value as 'split' | 'treasury' | 'sponsor')}
+                  >
+                    <option value="split">
+                      Reparto automático ({(10_000 - Number(sponsorBps)) / 100}% Treasury / {Number(sponsorBps) / 100}% Sponsor)
+                    </option>
+                    <option value="treasury">Solo Treasury (ADA disponibles)</option>
+                    <option value="sponsor">Solo Sponsor (fees + collateral)</option>
+                  </select>
+                </label>
+
                 <label className="field">
                   <span>Monto total a recargar (tADA)</span>
                   <input
@@ -2332,11 +2446,11 @@ export function App() {
 
                 <div className="topup-calc-box">
                   <div className="topup-calc-row">
-                    <span>→ Treasury (ADA disponibles) · {(10_000 - Number(sponsorBps)) / 100}%</span>
+                    <span>→ Treasury (ADA disponibles) · {treasuryPct}%</span>
                     <span>{formatLovelaceAsAda(tLov.toString())}</span>
                   </div>
                   <div className="topup-calc-row">
-                    <span>→ Sponsor (fees + collateral) · {Number(sponsorBps) / 100}%</span>
+                    <span>→ Sponsor (fees + collateral) · {sponsorPct}%</span>
                     <span>{formatLovelaceAsAda(sLov.toString())}</span>
                   </div>
                   <div className="topup-calc-row">
@@ -2378,7 +2492,7 @@ export function App() {
               <div>
                 <h2>{issuedTokensModal.title}</h2>
                 <p className="subtitle">
-                  Se muestra una sola vez. Dáselo al agente que operará la misión (preferiblemente en el header{' '}
+                  Se muestra una sola vez. Asígnelo al agente que operará la misión (preferiblemente mediante el encabezado{' '}
                   <code>Authorization: Bearer …</code>, no en el prompt).
                 </p>
               </div>
@@ -2387,7 +2501,7 @@ export function App() {
                 className="btn btn-secondary"
                 onClick={() => setIssuedTokensModal(null)}
               >
-                Ya lo guardé, cerrar
+                Cerrar
               </button>
             </div>
 

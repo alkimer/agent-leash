@@ -88,7 +88,7 @@ function SecretBox({ secret, onDismiss }: { secret: RevealedSecret; onDismiss: (
         </>
       )}
       <button type="button" className="btn btn-sm btn-secondary" onClick={onDismiss}>
-        Ya lo guardé, ocultar
+        Cerrar
       </button>
     </div>
   );
@@ -328,7 +328,6 @@ export function OwnersView({
 export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId: string }) {
   const [view, setView] = useState<OrgDebugView | null>(null);
   const [loading, setLoading] = useState(false);
-  const [newAgentId, setNewAgentId] = useState('');
   const [secret, setSecret] = useState<RevealedSecret | null>(null);
   const [busy, setBusy] = useState(false);
   const c = useCopy();
@@ -351,26 +350,6 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
   }, [load]);
 
   const active = view?.org.status === 'ACTIVE';
-
-  const createAgent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const res = await api.createOrgAgent(orgId, newAgentId.trim());
-      setSecret({
-        title: `Token del agente ${res.agent.agentId}`,
-        credential: res.agentCredential,
-        mcpConfig: res.mcpConfig,
-      });
-      setNewAgentId('');
-      onSuccess(`Agente ${res.agent.agentId} creado para ${orgId}.`);
-      await load();
-    } catch (err) {
-      onError(err, 'No se pudo crear el agente');
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const rotateClient = async () => {
     setBusy(true);
@@ -422,20 +401,6 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
     }
   };
 
-  const rotateAgent = async (agentId: string) => {
-    setBusy(true);
-    try {
-      const res = await api.rotateAgentCredential(orgId, agentId);
-      setSecret({ title: `Nuevo token del agente ${agentId}`, credential: res.agentCredential, mcpConfig: res.mcpConfig });
-      onSuccess(`Token del agente ${agentId} emitido. El anterior quedó revocado.`);
-      await load();
-    } catch (err) {
-      onError(err, 'No se pudo rotar el token');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   if (!view) {
     return (
       <div className="panel">
@@ -446,37 +411,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
 
   return (
     <div className="debug-view">
-      <div className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>
-              Detalle del cliente — {view.org.name ?? view.org.orgId}{' '}
-              <span className="count-pill">{view.org.orgId}</span>
-            </h2>
-            <p className="muted-note">
-              Red {view.network} · modo {view.mode} · {view.org.status === 'ACTIVE' ? 'activo' : 'ARCHIVADO'} ·
-              observado {new Date(view.observedAt).toLocaleTimeString()}
-            </p>
-          </div>
-          <button type="button" className="btn btn-sm btn-secondary" onClick={() => void load()} disabled={loading}>
-            {loading ? 'Actualizando…' : 'Actualizar'}
-          </button>
-        </div>
-        {view.simulatedKeys ? (
-          <div className="wallet-alert">
-            Las claves de este cliente son <strong>simuladas</strong> (creado antes de las claves reales, o modo memoria).
-            Las direcciones son válidas pero <strong>nadie puede firmar con ellas</strong>: no les envíes tADA. En preprod
-            no puede operar; creá un cliente nuevo.
-          </div>
-        ) : (
-          <div className="wallet-alert wallet-alert--info">
-            Claves <strong>reales</strong> (BIP-39 / CIP-1852), una raíz separada para Treasury, Sponsor, agentes y
-            Distributor. Mejora pendiente <strong>crucial</strong>: hoy las raíces se guardan en la base SQLite; deben
-            pasar a un KMS/HSM antes de manejar valor real.
-          </div>
-        )}
-        {secret && <SecretBox secret={secret} onDismiss={() => setSecret(null)} />}
-      </div>
+      {secret && <SecretBox secret={secret} onDismiss={() => setSecret(null)} />}
 
       {/* Wallets */}
       <div className="panel">
@@ -615,79 +550,6 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
         </div>
       </div>
 
-      {/* Agents (legacy ADR-001) */}
-      {view.agents.length > 0 && (
-      <div className="panel">
-        <div className="panel-header">
-          <h2>Agentes heredados ({view.agents.length})</h2>
-        </div>
-        {active && (
-          <form className="owners-form" onSubmit={(e) => void createAgent(e)}>
-            <label className="field">
-              <span>Nuevo agente (ID)</span>
-              <input
-                value={newAgentId}
-                onChange={(e) => setNewAgentId(e.target.value)}
-                placeholder={`${view.org.orgId}-compras`}
-                required
-              />
-            </label>
-            <button type="submit" className="btn btn-primary" disabled={busy}>
-              Crear agente y token
-            </button>
-          </form>
-        )}
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Agente</th>
-                <th>Dirección (solo firma)</th>
-                <th>Misiones activas</th>
-                <th>Reservado</th>
-                <th>Token</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {view.agents.map((a) => (
-                <tr key={a.agentId}>
-                  <td className="mono-dim">{a.agentId}</td>
-                  <td className="mono-dim" title={a.address}>
-                    {truncateMiddle(a.address, 12, 6)}
-                  </td>
-                  <td>
-                    {a.activeMissionCount} / {a.totalMissionCount}
-                  </td>
-                  <td>{formatLovelaceAsAda(a.reservedLovelace)}</td>
-                  <td className="mono-dim">{a.credential ? a.credential.tokenPrefix : 'sin token'}</td>
-                  <td>
-                    {active && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-secondary"
-                        disabled={busy}
-                        onClick={() => void rotateAgent(a.agentId)}
-                      >
-                        {a.credential ? 'Rotar token' : 'Emitir token'}
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              {view.agents.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="muted-note">
-                    Este cliente todavía no tiene agentes heredados.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-      )}
-
       {/* Handoff */}
       <div className="panel handoff">
         <div className="panel-header">
@@ -704,10 +566,6 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
           <li>
             <strong>TOKEN_CLIENTE</strong> — para el dashboard, la API o el MCP del cliente (
             <code>{view.handoff.client.usage}</code>). Permite crear misiones, cerrarlas y revocar tokens.
-            <div className="wallet-alert" style={{ marginTop: 6 }}>
-              Atención: el <code>TOKEN_CLIENTE</code> controla toda la Treasury del cliente. Usalo solo en un
-              orquestador de confianza; a los agentes trabajadores entregales únicamente un <code>TOKEN_MISSION</code>.
-            </div>
             <div className="debug-kv">
               <span>Activo</span>
               <code>
@@ -728,7 +586,7 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
             )}
           </li>
           <li>
-            <strong>Por cada misión: su TOKEN_MISSION + configuración MCP</strong> — el cliente se lo da al agente
+            <strong>Por cada misión: su TOKEN_MISSION + configuración MCP</strong> — credencial destinada al agente
             que ejecutará esa misión. Solo puede pagar o delegar dentro de los límites de <em>esa</em> misión.
             {(view.handoff.missions?.length ?? 0) === 0 && (
               <p className="muted-note">Todavía no hay misiones.</p>
@@ -747,18 +605,10 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
               );
             })}
             <p className="muted-note">
-              El token real se ve solo al crear la misión o rotar su token; acá aparece como marcador.
+              El token completo solo se muestra al crear la misión o al rotarlo; aquí figura como marcador.
             </p>
           </li>
         </ol>
-        <div className="handoff-never">
-          <strong>Nunca se entrega:</strong>
-          <ul>
-            {view.handoff.neverShared.map((n) => (
-              <li key={n}>{n}</li>
-            ))}
-          </ul>
-        </div>
       </div>
 
       {/* Credentials */}
@@ -958,10 +808,6 @@ export function RealWalletsInventory({
         );
       })}
       {data && wallets.length === 0 && <p className="muted-note">Todavía no hay wallets reales.</p>}
-      <p className="muted-note">
-        ⚠️ Las semillas están en texto plano en SQLite (mejora pendiente crucial: KMS/HSM). Esta vista nunca las
-        muestra.
-      </p>
     </div>
   );
 }

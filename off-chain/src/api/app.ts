@@ -79,6 +79,7 @@ import {
 import type { MissionTreeNode, SqliteMissionStore } from '../storage/index.js';
 import { createAccessMiddleware, generateToken, getPrincipal, type Principal } from './access.js';
 import { buildMcpConfig, deriveSimulatedAgentKey, registerOrgRoutes } from './orgs.js';
+import { registerProviderRoutes } from './providers.js';
 import { registerRealChainRoutes } from './real-engine.js';
 
 export interface ApiDependencies {
@@ -609,6 +610,8 @@ export function createApp(deps: ApiDependencies): Express {
     ...(deps.publicApiUrl ? { publicApiUrl: deps.publicApiUrl } : {}),
     ...(deps.mcpEntryPath ? { mcpEntryPath: deps.mcpEntryPath } : {}),
   });
+
+  registerProviderRoutes(app, { store: deps.store, network: deps.network });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     sendResult(
@@ -2011,6 +2014,112 @@ export function createApp(deps: ApiDependencies): Express {
       }
 
       try {
+        const descendants = await deps.store.listActiveDescendants(missionId);
+        for (const desc of descendants) {
+          const descUtxo = desc.utxo ? await deps.chain.getUtxo(desc.utxo) : null;
+          if (!descUtxo) {
+            await deps.store.upsertMission({
+              ...desc,
+              reserved: '0',
+              spendable: '0',
+              utxo: null,
+              status: 'CLOSED',
+              observedAt: new Date().toISOString(),
+            });
+            deps.store.revokeMissionCredentials(orgId, desc.id);
+            continue;
+          }
+
+          const descOpId = `${payload.operationId}:cascade:${desc.id.slice(0, 8)}`;
+          const [descFeePayerUtxos, descTip] = await Promise.all([
+            closeMode === 'sovereign'
+              ? deps.chain.listAddressUtxos(desc.ownerReturnAddress)
+              : deps.chain.listAddressUtxos(sponsor!.address),
+            deps.chain.chainTip(),
+          ]);
+
+          const descBuilt = buildCloseTx({
+            mission: desc,
+            missionUtxo: descUtxo,
+            mode: closeMode,
+            ...(closeMode === 'sovereign'
+              ? { ownerUtxos: descFeePayerUtxos }
+              : { sponsorPkh: sponsor!.keyHash, sponsorUtxos: descFeePayerUtxos }),
+            currentSlot: descTip.slot,
+            policyId,
+            feeLovelace: getRuntimeSetting('sim_fee_lovelace', '250000'),
+            operationId: descOpId,
+          });
+          if (!descBuilt.ok) {
+            await deps.store.updateOperationState(payload.operationId, {
+              paymentState: 'FAILED',
+              error: descBuilt.error,
+            });
+            sendResult(res, descBuilt);
+            return;
+          }
+
+          const descOwnerSigned = signAsOwnerDemo(descBuilt.data.txCbor, owner.actorId, deps.registry);
+          if (!descOwnerSigned.ok) {
+            await deps.store.updateOperationState(payload.operationId, {
+              paymentState: 'FAILED',
+              error: descOwnerSigned.error,
+            });
+            sendResult(res, descOwnerSigned);
+            return;
+          }
+
+          let descFinalTxCbor = descOwnerSigned.data.txCbor;
+          if (closeMode === 'sponsored' && sponsor) {
+            const descSponsorSigned = signAsSponsor(
+              descOwnerSigned.data.txCbor,
+              sponsor.actorId,
+              deps.registry,
+            );
+            if (!descSponsorSigned.ok) {
+              await deps.store.updateOperationState(payload.operationId, {
+                paymentState: 'FAILED',
+                error: descSponsorSigned.error,
+              });
+              sendResult(res, descSponsorSigned);
+              return;
+            }
+            descFinalTxCbor = descSponsorSigned.data.txCbor;
+          }
+
+          const descSettlement = await submitAndConfirm(deps.chain, descFinalTxCbor);
+          if (!descSettlement.ok) {
+            await deps.store.updateOperationState(payload.operationId, {
+              paymentState: 'FAILED',
+              error: descSettlement.error,
+            });
+            sendResult(res, descSettlement);
+            return;
+          }
+
+          if (descSettlement.data.status === 'CONFIRMED') {
+            await deps.store.upsertMission({
+              ...desc,
+              reserved: '0',
+              spendable: '0',
+              utxo: null,
+              status: 'CLOSED',
+              observedAt: new Date().toISOString(),
+            });
+            deps.store.revokeMissionCredentials(orgId, desc.id);
+            await deps.store.recordFee({
+              orgId,
+              network: deps.network,
+              txHash: descSettlement.data.txHash,
+              costType: closeMode === 'sovereign' ? 'SOVEREIGN_FEE' : 'NETWORK_FEE',
+              amount: descBuilt.data.fee,
+              operationId: descOpId,
+              missionId: desc.id,
+              sponsorAddress: closeMode === 'sovereign' ? desc.ownerReturnAddress : sponsor?.address,
+            });
+          }
+        }
+
         const missionUtxo = mission.utxo ? await deps.chain.getUtxo(mission.utxo) : null;
         if (!missionUtxo) {
           const apiError = createApiError(

@@ -498,3 +498,20 @@ export type CustodyWalletsView = {
   wallets: CustodyWallet[];
   observedAt: string;
 };
+
+export interface ProviderRecord {
+  providerId: string;
+  name: string;
+  description: string;
+  walletAddress: Address;
+  serviceUrl?: string;
+  category?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GeneratedProviderWallet {
+  walletAddress: Address;
+  mnemonic: string;
+  network: Network;
+}

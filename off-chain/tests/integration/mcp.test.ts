@@ -297,8 +297,21 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
     try {
       const clientTools = (await clientMcp.listTools()).tools.map((t) => t.name);
       expect(clientTools).toContain('create_mission');
+      expect(clientTools).toContain('delegate_budget');
+      expect(clientTools).toContain('pay');
+      expect(clientTools).toContain('close_mission');
+      expect(clientTools).toContain('list_providers');
+      expect(clientTools).toContain('list_operations');
       expect(clientTools).toContain('revoke_mission_token');
-      expect(clientTools).not.toContain('pay');
+
+      const providersRes = await clientMcp.callTool({
+        name: 'list_providers',
+        arguments: {},
+      });
+      const providersParsed = parseToolJson<Array<{ providerId: string }>>(
+        providersRes as { content: Array<{ type: string; text?: string }> },
+      );
+      expect(providersParsed.ok).toBe(true);
 
       const createdRes = await clientMcp.callTool({
         name: 'create_mission',
@@ -320,6 +333,59 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
       if (!created.ok) return;
       expect(created.data.missionToken).toMatch(/^al_msn_/);
       expect(created.data.mission.name).toBe('Misión MCP E2E');
+
+      // Client token can also delegate_budget directly in the same MCP session
+      const clientDelegateRes = await clientMcp.callTool({
+        name: 'delegate_budget',
+        arguments: {
+          missionId: created.data.mission.id,
+          operationId: randomUUID(),
+          children: [
+            {
+              amount: '15000000',
+              policy: {
+                maxPayment: '5000000',
+                recipients: [TEST_ACTORS.V.address],
+                expiryMs: DEFAULT_FUTURE_EXPIRY_MS,
+                mayDelegate: false,
+              },
+            },
+          ],
+        },
+      });
+      const clientDelegated = parseToolJson<Operation & { childIds?: string[] }>(
+        clientDelegateRes as { content: Array<{ type: string; text?: string }> },
+      );
+      expect(clientDelegated.ok).toBe(true);
+      if (!clientDelegated.ok) return;
+      const childId = clientDelegated.data.childIds![0]!;
+
+      // Client token can also pay directly from the child mission
+      const clientPayRes = await clientMcp.callTool({
+        name: 'pay',
+        arguments: {
+          missionId: childId,
+          operationId: randomUUID(),
+          recipient: TEST_ACTORS.V.address,
+          amount: '2000000',
+        },
+      });
+      const clientPaid = parseToolJson<Operation>(
+        clientPayRes as { content: Array<{ type: string; text?: string }> },
+      );
+      expect(clientPaid.ok).toBe(true);
+
+      const opsRes = await clientMcp.callTool({
+        name: 'list_operations',
+        arguments: { missionId: childId },
+      });
+      const opsParsed = parseToolJson<Operation[]>(
+        opsRes as { content: Array<{ type: string; text?: string }> },
+      );
+      expect(opsParsed.ok).toBe(true);
+      if (opsParsed.ok) {
+        expect(opsParsed.data.length).toBeGreaterThanOrEqual(1);
+      }
 
       // 2. Connect Mission MCP with TOKEN_MISSION
       const missionTransport = new StdioClientTransport({
@@ -352,6 +418,26 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
         if (!paid.ok) return;
         expect(paid.data.paymentState).toBe('CONFIRMED');
         expect(paid.data.agentLabel).toBe('mcp-worker-1');
+
+        // Mission token cannot close a different mission
+        const forbiddenCloseRes = await missionMcp.callTool({
+          name: 'close_mission',
+          arguments: { missionId: childId },
+        });
+        expect(forbiddenCloseRes.isError).toBe(true);
+
+        // Mission token CAN close its own mission
+        const closeOwnRes = await missionMcp.callTool({
+          name: 'close_mission',
+          arguments: { missionId: created.data.mission.id },
+        });
+        const closedOwn = parseToolJson<Operation>(
+          closeOwnRes as { content: Array<{ type: string; text?: string }> },
+        );
+        expect(closedOwn.ok).toBe(true);
+        if (closedOwn.ok) {
+          expect(closedOwn.data.paymentState).toBe('CONFIRMED');
+        }
       } finally {
         await missionMcp.close();
       }
