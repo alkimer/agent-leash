@@ -1,7 +1,7 @@
 /**
  * Pure presentation & aggregation helpers for the Apple-style Client Portal.
  * Keeps financial arithmetic in BigInt and isolates technical/Cardano details
- * behind explicit helpers so Simple Mode shows zero jargon.
+ * behind explicit helpers so Simple View shows zero jargon.
  */
 
 import type {
@@ -54,7 +54,7 @@ export function bigIntOrZero(value: Lovelace | undefined | null): bigint {
 }
 
 /**
- * Formats lovelace cleanly for end-users (e.g. "100 tADA", "12.5 tADA").
+ * Formats lovelace cleanly in tADA using the same en-US grouping as utils.ts.
  */
 export function formatAdaClean(lovelace: Lovelace | undefined | null): string {
   if (!lovelace || !/^\d+$/.test(lovelace)) return '0 tADA';
@@ -62,30 +62,30 @@ export function formatAdaClean(lovelace: Lovelace | undefined | null): string {
   const whole = val / LOVELACE_PER_ADA;
   const rem = val % LOVELACE_PER_ADA;
   if (rem === 0n) {
-    return `${whole.toLocaleString('es-AR')} tADA`;
+    return `${whole.toLocaleString('en-US')} tADA`;
   }
   const frac = rem.toString().padStart(6, '0').replace(/0+$/, '');
-  return `${whole.toLocaleString('es-AR')}.${frac} tADA`;
+  return `${whole.toLocaleString('en-US')}.${frac} tADA`;
 }
 
-export function formatExpirySpanish(expiryMs: number, nowMs = Date.now()): string {
+export function formatExpiryEn(expiryMs: number, nowMs = Date.now()): string {
   const diff = expiryMs - nowMs;
-  if (diff <= 0) return 'Vencida';
+  if (diff <= 0) return 'Expired';
   const totalMinutes = Math.floor(diff / 60_000);
   const hours = Math.floor(totalMinutes / 60);
   const mins = totalMinutes % 60;
   if (hours >= 24) {
     const days = Math.floor(hours / 24);
     const remHours = hours % 24;
-    return remHours > 0 ? `Vence en ${days}d ${remHours}h` : `Vence en ${days}d`;
+    return remHours > 0 ? `${days}d ${remHours}h left` : `${days}d left`;
   }
   if (hours > 0) {
-    return mins > 0 ? `Vence en ${hours}h ${mins}m` : `Vence en ${hours}h`;
+    return mins > 0 ? `${hours}h ${mins}m left` : `${hours}h left`;
   }
-  return `Vence en ${Math.max(1, mins)}m`;
+  return `${Math.max(1, mins)}m left`;
 }
 
-export function formatDateShortSpanish(iso: string): string {
+export function formatDateShortEn(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
   const now = new Date();
@@ -93,9 +93,9 @@ export function formatDateShortSpanish(iso: string): string {
     d.getFullYear() === now.getFullYear() &&
     d.getMonth() === now.getMonth() &&
     d.getDate() === now.getDate();
-  const time = d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
-  if (sameDay) return `Hoy, ${time}`;
-  const datePart = d.toLocaleDateString('es-AR', { day: 'numeric', month: 'short' });
+  const time = d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+  if (sameDay) return `Today, ${time}`;
+  const datePart = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   return `${datePart}, ${time}`;
 }
 
@@ -110,19 +110,19 @@ export function getCardanoExplorerUrl(
   return `https://preprod.cardanoscan.io/tokenPolicy/${value}`;
 }
 
-export function classifyStatusSpanish(state?: string): {
+export function classifyStatusEn(state?: string): {
   label: string;
   kind: MovementStatusKind;
 } {
   switch (state) {
     case 'CONFIRMED':
-      return { label: 'Confirmado', kind: 'confirmed' };
+      return { label: 'Confirmed', kind: 'confirmed' };
     case 'REJECTED':
     case 'FAILED':
     case 'EXPIRED':
-      return { label: 'No completado', kind: 'failed' };
+      return { label: 'Failed', kind: 'failed' };
     default:
-      return { label: 'En proceso', kind: 'pending' };
+      return { label: 'Pending', kind: 'pending' };
   }
 }
 
@@ -130,8 +130,8 @@ export function missionDisplayName(mission: MissionView | undefined, fallbackId?
   if (mission?.name?.trim()) return mission.name.trim();
   if (mission?.agentId?.trim()) return mission.agentId.trim();
   const id = mission?.id ?? fallbackId;
-  if (!id) return 'Misión sin nombre';
-  return id.length > 12 ? `Misión ${id.slice(0, 6)}…` : `Misión ${id}`;
+  if (!id) return 'Untitled Mission';
+  return id.length > 12 ? `Mission ${id.slice(0, 6)}…` : `Mission ${id}`;
 }
 
 export function buildMissionBreadcrumb(
@@ -189,38 +189,36 @@ export function buildUnifiedMovements(input: {
     const recipientAddr = op.result?.intent?.recipient;
     const vendor = recipientAddr ? vendorByAddress.get(recipientAddr) : undefined;
     const recipientName = vendor?.name ?? op.details?.provider;
-    const status = classifyStatusSpanish(op.paymentState);
+    const status = classifyStatusEn(op.paymentState);
     const feeLovelace = op.confirmedFeeLovelace ?? op.fee;
 
     let category: MovementCategory = 'mission';
     let direction: MovementDirection = 'neutral';
-    let title = 'Movimiento de misión';
+    let title = 'Mission Operation';
 
     if (op.kind === 'PAY' || op.kind === 'PURCHASE') {
       category = 'payment';
       direction = 'out';
       title = recipientName
-        ? `Pago a ${recipientName}`
+        ? `Payment to ${recipientName}`
         : op.details?.description
           ? op.details.description
-          : 'Pago a proveedor';
+          : 'Vendor Payment';
     } else if (op.kind === 'CREATE_ROOT') {
       category = 'mission';
       direction = 'neutral';
-      title = missionName ? `Nueva misión · ${missionName}` : 'Nueva misión creada';
+      title = missionName ? `New Mission · ${missionName}` : 'Root Mission Created';
     } else if (op.kind === 'DELEGATE') {
       category = 'mission';
       direction = 'neutral';
       const count = op.childIds?.length;
       title = count
-        ? `Delegación de ${count} sub-misi${count === 1 ? 'ón' : 'ones'}`
-        : 'Sub-misiones delegadas';
+        ? `Delegated ${count} Sub-Mission${count === 1 ? '' : 's'}`
+        : 'Sub-Missions Delegated';
     } else if (op.kind === 'CLOSE') {
       category = 'close';
       direction = 'in';
-      title = missionName
-        ? `Cierre y retorno · ${missionName}`
-        : 'Cierre de misión y retorno';
+      title = missionName ? `Closed & Returned · ${missionName}` : 'Mission Closed & Returned';
     }
 
     rows.push({
@@ -251,20 +249,26 @@ export function buildUnifiedMovements(input: {
   }
 
   for (const t of topups) {
+    const hasSplit =
+      t.treasuryLovelace !== undefined || t.sponsorLovelace !== undefined;
     const total =
       t.amount ??
       (bigIntOrZero(t.treasuryLovelace) + bigIntOrZero(t.sponsorLovelace)).toString();
-    const status = classifyStatusSpanish(t.state ?? t.status);
+    const status = classifyStatusEn(t.state ?? t.status);
     rows.push({
       id: `topup:${t.topupId}`,
       category: 'topup',
-      title: 'Recarga de cuenta',
+      title: 'Account Top-Up',
       direction: 'in',
       amountLovelace: total,
       statusLabel: status.label,
       statusKind: status.kind,
       timestamp: t.updatedAt || t.createdAt,
-      description: `Cuenta Principal: ${formatAdaClean(t.treasuryLovelace)} · Comisiones: ${formatAdaClean(t.sponsorLovelace)}`,
+      ...(hasSplit
+        ? {
+            description: `Treasury: ${formatAdaClean(t.treasuryLovelace)} · Sponsor: ${formatAdaClean(t.sponsorLovelace)}`,
+          }
+        : { description: 'Distributor top-up' }),
       ...(t.txHash ? { txHash: t.txHash } : {}),
     });
   }
@@ -272,7 +276,7 @@ export function buildUnifiedMovements(input: {
   for (const f of fees) {
     const feeAmt = f.amount ?? f.feeLovelace ?? '0';
     const ts = f.recordedAt ?? f.createdAt ?? new Date().toISOString();
-    const status = classifyStatusSpanish(f.status ?? 'CONFIRMED');
+    const status = classifyStatusEn(f.status ?? 'CONFIRMED');
     const mission = f.missionId ? missionsById.get(f.missionId) : undefined;
     const missionName = f.missionId ? missionDisplayName(mission, f.missionId) : undefined;
     rows.push({
@@ -280,10 +284,10 @@ export function buildUnifiedMovements(input: {
       category: 'fee',
       title:
         f.costType === 'COLLATERAL_LOSS'
-          ? 'Pérdida de colateral'
+          ? 'Collateral Loss'
           : f.costType === 'SOVEREIGN_FEE'
-            ? 'Comisión de cierre soberano'
-            : 'Comisión de red Cardano',
+            ? 'Sovereign Close Fee'
+            : 'Cardano Network Fee',
       direction: 'out',
       amountLovelace: feeAmt,
       statusLabel: status.label,

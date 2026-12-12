@@ -322,13 +322,6 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
 
   // Organization & Wallets / Top-Ups / Fees state
   const [vendors, setVendors] = useState<ProviderRecord[]>([]);
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    document.body.classList.toggle('body--apple', view === 'client');
-    return () => {
-      document.body.classList.remove('body--apple');
-    };
-  }, [view]);
   const [wallets, setWallets] = useState<ClientWalletsView | null>(null);
   const [fees, setFees] = useState<FeeRecord[]>([]);
   const [topups, setTopups] = useState<TopUpRecord[]>([]);
@@ -447,14 +440,14 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
       distRes,
     ] = await Promise.allSettled([
       api.getManifest(),
-      api.getMissions(undefined, orgId),
-      api.getExposure(undefined, orgId),
-      api.getOperations(undefined, orgId),
-      api.getCloseCascades(orgId),
-      api.getOperationReview(orgId),
-      api.getClientWallets(orgId),
-      api.getClientFees(orgId),
-      api.getClientTopUps(orgId),
+      api.getMissions(undefined, loadOrgId),
+      api.getExposure(undefined, loadOrgId),
+      api.getOperations(undefined, loadOrgId),
+      api.getCloseCascades(loadOrgId),
+      api.getOperationReview(loadOrgId),
+      api.getClientWallets(loadOrgId),
+      api.getClientFees(loadOrgId),
+      api.getClientTopUps(loadOrgId),
       api.getDistributor(),
     ]);
     if (!isCurrent()) {
@@ -475,9 +468,14 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
     if (missionsRes.status === 'fulfilled') {
       setMissions(missionsRes.value);
       setMissionsMeta({ orgId: loadOrgId, loadSeq: seq });
+    } else {
+      setMissions([]);
+      setMissionsMeta(null);
     }
     if (exposureRes.status === 'fulfilled') {
       setExposure(exposureRes.value);
+    } else {
+      setExposure(null);
     }
     if (opsRes.status === 'fulfilled') {
       setOperations(opsRes.value);
@@ -490,6 +488,8 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
         for (const [id] of acknowledged) delete next[id];
         return next;
       });
+    } else {
+      setOperations([]);
     }
     if (cascadesRes.status === 'fulfilled') {
       setCloseCascades(cascadesRes.value);
@@ -2101,7 +2101,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
   };
 
   return (
-    <div className={`app-shell ${view === 'client' ? 'app-shell--apple' : ''}`}>
+    <div className="app-shell">
       <header className="topbar">
         <div className="topbar__brand">
           <div className="brand-mark">AL</div>
@@ -2174,7 +2174,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
       <nav className="view-tabs" aria-label="Vistas">
         {(
           [
-            ['client', 'Portal Cliente'],
+            ['client', 'Client Portal'],
             ['ops', 'Operación'],
             ['owners', 'Clients'],
             ['providers', 'Vendors'],
@@ -2214,7 +2214,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
           blockedIds={blockedIds}
           orgId={orgId}
           orgName={orgs.find((o) => o.orgId === orgId)?.name}
-          network={manifest?.network ?? health?.network}
+          network={manifest?.network ?? wallets?.network ?? health?.network}
           apiOnline={apiOnline}
           manifest={manifest}
           wallets={wallets}

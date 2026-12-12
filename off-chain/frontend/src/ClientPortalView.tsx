@@ -5,15 +5,19 @@ import {
   buildUnifiedMovements,
   countSubMissions,
   formatAdaClean,
-  formatDateShortSpanish,
-  formatExpirySpanish,
+  formatDateShortEn,
+  formatExpiryEn,
   getCardanoExplorerUrl,
   missionDisplayName,
   type ClientMovement,
 } from './clientPortalHelpers';
-import { classifyPaymentState, classifyTopUpStatus, bannerKindFor } from './features/payments/payIntent';
+import { isMissionExpired, type ExposureView } from './features/exposure/exposureView';
+import {
+  bannerKindFor,
+  classifyPaymentState,
+  classifyTopUpStatus,
+} from './features/payments/payIntent';
 import { MAX_MISSION_DEPTH } from './protocolLimits';
-import type { ExposureView } from './features/exposure/exposureView';
 import type {
   ChildRequest,
   ClientWalletsView,
@@ -37,9 +41,6 @@ import {
   type MissionTreeNode,
 } from './utils';
 import './clientPortal.css';
-
-const SAMPLE_SMOKE_RECIPIENT =
-  'addr_test1qpzqu289qjvq3m7czytcxs4f7n0f96ljzcrr3jj2y36jsa9f443rpz98plz2uhd98w0nh8qe62nhg9s83pun5ydzq06schlpw8';
 
 type IssuedTokenModalPayload = {
   title: string;
@@ -98,7 +99,7 @@ function makeClientChildDraft(parent: MissionView, index: number): ClientChildDr
   );
   return {
     key: `cp-child-${Date.now()}-${index}-${Math.random().toString(16).slice(2, 6)}`,
-    name: `Sub-misión #${index + 1}`,
+    name: `Sub-Mission #${index + 1}`,
     amount: '20',
     maxPayment: '10',
     recipients: [...parent.policy.recipients],
@@ -107,17 +108,20 @@ function makeClientChildDraft(parent: MissionView, index: number): ClientChildDr
   };
 }
 
-function missionStatusSpanish(status: MissionView['status']): { label: string; pillClass: string } {
-  switch (status) {
-    case 'ACTIVE':
-      return { label: 'Activa', pillClass: 'cp-pill--active' };
-    case 'EXPIRED':
-      return { label: 'Vencida', pillClass: 'cp-pill--expired' };
-    case 'CLOSED':
-      return { label: 'Cerrada', pillClass: 'cp-pill--closed' };
-    default:
-      return { label: 'Desconocida', pillClass: 'cp-pill--neutral' };
+function missionStatusEn(
+  mission: MissionView,
+  nowMs: number,
+): { label: string; pillClass: string; expired: boolean } {
+  if (mission.status === 'CLOSED') {
+    return { label: 'Closed', pillClass: 'cp-pill--closed', expired: false };
   }
+  if (mission.status === 'UNKNOWN') {
+    return { label: 'Unknown', pillClass: 'cp-pill--neutral', expired: false };
+  }
+  if (isMissionExpired(mission, nowMs)) {
+    return { label: 'Expired', pillClass: 'cp-pill--expired', expired: true };
+  }
+  return { label: 'Active', pillClass: 'cp-pill--active', expired: false };
 }
 
 export function ClientPortalView({
@@ -185,6 +189,10 @@ export function ClientPortalView({
   const [topupSubmitting, setTopupSubmitting] = useState(false);
   const [topupError, setTopupError] = useState<string | null>(null);
 
+  const nowMs = Date.now();
+  const effectiveNetwork = manifest?.network ?? wallets?.network ?? network;
+  const maxDepthCap = manifest?.operationalCaps.maxDepth ?? MAX_MISSION_DEPTH;
+
   const vendorByAddress = useMemo(() => {
     const map = new Map<string, ProviderRecord>();
     for (const v of vendors) {
@@ -230,11 +238,22 @@ export function ClientPortalView({
     });
   }, [allMovements, advancedMode, movementFilter, missionFilterId]);
 
+  // Exact on-chain + exposure magnitudes (no double-counting of expiredRecoverable,
+  // since exposureView.reserved already includes active unexpired + expired pending close).
+  const treasuryConfirmed = bigIntOrZero(wallets?.treasury.confirmedLovelace);
   const treasuryFree = bigIntOrZero(wallets?.treasury.freeLovelace);
-  const inMissions = bigIntOrZero(exposureView.reserved.lovelace);
+  const treasuryInFlight = bigIntOrZero(wallets?.treasury.reservedLovelace);
+
+  const inMissionsTotal = bigIntOrZero(exposureView.reserved.lovelace);
+  const spendableInMissions = bigIntOrZero(exposureView.availableCurrent.lovelace);
   const recoverable = bigIntOrZero(exposureView.expiredRecoverable.lovelace);
+  const activeUnexpiredReserved =
+    inMissionsTotal > recoverable ? inMissionsTotal - recoverable : 0n;
+
+  const sponsorConfirmed = bigIntOrZero(wallets?.sponsor?.confirmedLovelace);
   const sponsorFree = bigIntOrZero(wallets?.sponsor?.freeLovelace);
-  const totalManaged = treasuryFree + inMissions + recoverable + sponsorFree;
+
+  const totalManaged = treasuryConfirmed + inMissionsTotal + sponsorConfirmed;
 
   const pct = (part: bigint): number => {
     if (totalManaged <= 0n || part <= 0n) return 0;
@@ -268,7 +287,7 @@ export function ClientPortalView({
     }
   };
 
-  // --- Create Mission ---
+  // --- New Mission ---
   const openCreateModal = () => {
     setCreateError(null);
     setNewName('');
@@ -276,10 +295,17 @@ export function ClientPortalView({
     setNewMaxPay('15');
     setNewExpiryHours('24');
     setNewMayDelegate(true);
-    setNewMaxDepth('3');
+    setNewMaxDepth(String(Math.min(3, maxDepthCap)));
     setNewRecipients(vendors.length > 0 ? [vendors[0]!.walletAddress] : []);
     setCustomRecipient('');
     setCreateOpen(true);
+  };
+
+  const addCustomRecipient = () => {
+    const addr = customRecipient.trim();
+    if (!addr) return;
+    setNewRecipients((prev) => (prev.includes(addr) ? prev : [...prev, addr]));
+    setCustomRecipient('');
   };
 
   const handleCreateMission = async (e: React.FormEvent) => {
@@ -288,38 +314,37 @@ export function ClientPortalView({
 
     const trimmedName = newName.trim();
     if (!trimmedName) {
-      setCreateError('Ingresá un nombre para identificar la misión.');
+      setCreateError('Enter a mission name.');
       return;
     }
     const amountLov = parseAmountToLovelace(newBudget, 'ada');
     const maxPayLov = parseAmountToLovelace(newMaxPay, 'ada');
     if (!amountLov || !maxPayLov) {
-      setCreateError('Ingresá montos válidos mayores a 0.');
+      setCreateError('Enter valid positive amounts for budget and max payment.');
       return;
     }
     if (BigInt(maxPayLov) > BigInt(amountLov)) {
-      setCreateError('El límite por pago no puede superar el presupuesto total de la misión.');
+      setCreateError('Max Payment cannot exceed the total mission budget.');
       return;
     }
     if (wallets?.treasury && BigInt(amountLov) > treasuryFree) {
       setCreateError(
-        `Tu Cuenta Principal tiene ${formatAdaClean(treasuryFree.toString())} disponibles. Reducí el presupuesto o recargá tu cuenta.`,
+        `Treasury Wallet has ${formatAdaClean(treasuryFree.toString())} free and the budget is ${formatAdaClean(amountLov)}. Lower the budget or top up first.`,
       );
       return;
     }
     if (newRecipients.length === 0) {
-      setCreateError('Elegí al menos un proveedor autorizado.');
+      setCreateError('Select or add at least one allowed vendor address.');
       return;
     }
     const expiryHoursNum = Number(newExpiryHours);
     if (!Number.isFinite(expiryHoursNum) || expiryHoursNum <= 0) {
-      setCreateError('La duración debe ser mayor a 0 horas.');
+      setCreateError('Expiry hours must be greater than 0.');
       return;
     }
-    const maxDepthCap = manifest?.operationalCaps.maxDepth ?? MAX_MISSION_DEPTH;
     const maxDepthNum = newMayDelegate ? Number(newMaxDepth) : 0;
     if (!Number.isInteger(maxDepthNum) || maxDepthNum < 0 || maxDepthNum > maxDepthCap) {
-      setCreateError(`La profundidad debe estar entre 0 y ${maxDepthCap}.`);
+      setCreateError(`Max depth must be an integer between 0 and ${maxDepthCap}.`);
       return;
     }
 
@@ -337,21 +362,21 @@ export function ClientPortalView({
           mayDelegate: newMayDelegate,
           maxDepth: maxDepthNum,
         },
-      }, network);
+      }, effectiveNetwork);
       const op = res.operation;
       const outcome = classifyPaymentState(op.paymentState);
       onBanner({
         kind: bannerKindFor(outcome),
         text:
           outcome === 'CONFIRMED'
-            ? `Misión "${trimmedName}" creada con éxito (${formatAdaClean(amountLov)}).`
+            ? `Mission "${trimmedName}" confirmed (${formatAdaClean(amountLov)}).`
             : outcome === 'FAILED'
-              ? `No se pudo crear "${trimmedName}": ${op.error?.message || op.paymentState}`
-              : `La creación de "${trimmedName}" está en proceso. Verificá su estado en Movimientos.`,
+              ? `Creation of "${trimmedName}" failed: ${op.error?.message || op.paymentState}`
+              : `Mission "${trimmedName}" is pending (${op.paymentState}). Check Movements for status.`,
       });
       if (res.missionToken && res.mission) {
         onIssuedTokens({
-          title: `Credencial lista para "${res.mission.name ?? trimmedName}"`,
+          title: `TOKEN_MISSION ready for "${res.mission.name ?? trimmedName}"`,
           tokens: [
             {
               missionId: res.mission.id,
@@ -365,7 +390,7 @@ export function ClientPortalView({
       if (outcome === 'CONFIRMED') {
         setCreateOpen(false);
       } else if (outcome === 'FAILED') {
-        setCreateError(op.error?.message || 'La operación no fue confirmada.');
+        setCreateError(op.error?.message || `Operation ended with ${op.paymentState}.`);
       }
       await onRefresh();
     } catch (err) {
@@ -374,15 +399,15 @@ export function ClientPortalView({
           ? err.message
           : err instanceof Error
             ? err.message
-            : 'No se pudo crear la misión';
+            : 'Failed to create mission';
       setCreateError(msg);
-      onError(err, 'No se pudo crear la misión');
+      onError(err, 'Failed to create mission');
     } finally {
       setCreateSubmitting(false);
     }
   };
 
-  // --- Delegate Sub-missions ---
+  // --- Delegate Sub-Missions ---
   const openDelegate = (mission: MissionView) => {
     setDelegateError(null);
     setDelegateTarget(mission);
@@ -400,28 +425,28 @@ export function ClientPortalView({
     for (let i = 0; i < childDrafts.length; i += 1) {
       const draft = childDrafts[i]!;
       if (!draft.name.trim()) {
-        setDelegateError(`Sub-misión #${i + 1}: ingresá un nombre.`);
+        setDelegateError(`Sub-Mission #${i + 1}: name is required.`);
         return;
       }
       const amt = parseAmountToLovelace(draft.amount, 'ada');
       const cap = parseAmountToLovelace(draft.maxPayment, 'ada');
       if (!amt || !cap) {
-        setDelegateError(`Sub-misión #${i + 1}: ingresá montos válidos.`);
+        setDelegateError(`Sub-Mission #${i + 1}: enter valid positive amounts.`);
         return;
       }
       if (BigInt(cap) > BigInt(delegateTarget.policy.maxPayment)) {
         setDelegateError(
-          `Sub-misión #${i + 1}: el límite por pago no puede superar el de la misión padre (${formatAdaClean(delegateTarget.policy.maxPayment)}).`,
+          `Sub-Mission #${i + 1}: Max Payment cannot exceed parent cap (${formatAdaClean(delegateTarget.policy.maxPayment)}).`,
         );
         return;
       }
       if (draft.recipients.length === 0) {
-        setDelegateError(`Sub-misión #${i + 1}: seleccioná al menos un proveedor.`);
+        setDelegateError(`Sub-Mission #${i + 1}: select at least one allowed vendor.`);
         return;
       }
       const hours = Number(draft.expiryHours);
       if (!Number.isFinite(hours) || hours <= 0) {
-        setDelegateError(`Sub-misión #${i + 1}: la duración debe ser mayor a 0.`);
+        setDelegateError(`Sub-Mission #${i + 1}: expiry hours must be greater than 0.`);
         return;
       }
       const childExpiryMs = Math.min(
@@ -444,13 +469,13 @@ export function ClientPortalView({
 
     if (totalAllocated > BigInt(delegateTarget.spendable)) {
       setDelegateError(
-        `El total asignado (${formatAdaClean(totalAllocated.toString())}) supera el saldo disponible de la misión (${formatAdaClean(delegateTarget.spendable)}).`,
+        `Total delegated (${formatAdaClean(totalAllocated.toString())}) exceeds parent spendable (${formatAdaClean(delegateTarget.spendable)}).`,
       );
       return;
     }
 
     if (blockedIds?.has(delegateTarget.id)) {
-      setDelegateError('La misión está en cierre o pendiente de conciliación.');
+      setDelegateError('This mission is closing or pending reconciliation.');
       return;
     }
     setDelegateSubmitting(true);
@@ -458,20 +483,20 @@ export function ClientPortalView({
       const op = await api.delegateMission(delegateTarget.id, {
         operationId: newOperationId(),
         children,
-      }, orgId, network);
+      }, orgId, effectiveNetwork);
       const outcome = classifyPaymentState(op.paymentState);
       onBanner({
         kind: bannerKindFor(outcome),
         text:
           outcome === 'CONFIRMED'
-            ? `${children.length} sub-misión(es) creadas dentro de "${missionDisplayName(delegateTarget)}".`
+            ? `${children.length} sub-mission(s) confirmed under "${missionDisplayName(delegateTarget)}".`
             : outcome === 'FAILED'
-              ? `No se pudo delegar: ${op.error?.message || op.paymentState}`
-              : 'Delegación en proceso. Revisá Movimientos para confirmar.',
+              ? `Delegation failed: ${op.error?.message || op.paymentState}`
+              : 'Delegation pending. Check Movements for confirmation.',
       });
       if (op.childMissions && op.childMissions.length > 0) {
         onIssuedTokens({
-          title: `Credenciales generadas (${op.childMissions.length} sub-misiones)`,
+          title: `TOKEN_MISSION issued (${op.childMissions.length} sub-missions)`,
           tokens: op.childMissions.map((cm) => ({
             missionId: cm.missionId,
             name: cm.name,
@@ -483,7 +508,7 @@ export function ClientPortalView({
       if (outcome === 'CONFIRMED') {
         setDelegateTarget(null);
       } else if (outcome === 'FAILED') {
-        setDelegateError(op.error?.message || 'La delegación no se completó.');
+        setDelegateError(op.error?.message || `Operation ended with ${op.paymentState}.`);
       }
       await onRefresh();
     } catch (err) {
@@ -492,9 +517,9 @@ export function ClientPortalView({
           ? err.message
           : err instanceof Error
             ? err.message
-            : 'No se pudo delegar la misión';
+            : 'Delegation failed';
       setDelegateError(msg);
-      onError(err, 'No se pudo delegar');
+      onError(err, 'Delegation failed');
     } finally {
       setDelegateSubmitting(false);
     }
@@ -506,7 +531,7 @@ export function ClientPortalView({
     setTopupError(null);
     const totalLov = parseAmountToLovelace(topupAmount, 'ada');
     if (!totalLov) {
-      setTopupError('Ingresá un monto mayor a 0.');
+      setTopupError('Enter a valid amount greater than 0.');
       return;
     }
     setTopupSubmitting(true);
@@ -521,16 +546,16 @@ export function ClientPortalView({
         topupId: newOperationId(),
         orgId,
         ...targetPayload,
-      }, network);
+      }, effectiveNetwork);
       const outcome = classifyTopUpStatus(rec.state ?? rec.status);
       onBanner({
         kind: bannerKindFor(outcome),
         text:
           outcome === 'CONFIRMED'
-            ? `Recarga confirmada: +${formatAdaClean(totalLov)} acreditados en tus cuentas.`
+            ? `Top-Up confirmed: +${formatAdaClean(totalLov)} credited.`
             : outcome === 'FAILED'
-              ? `La recarga no pudo completarse (${rec.state ?? rec.status}).`
-              : 'Recarga en proceso. Podés verificarla en Movimientos.',
+              ? `Top-Up failed (${rec.state ?? rec.status}).`
+              : 'Top-Up pending confirmation. Check Movements for status.',
       });
       if (outcome === 'CONFIRMED') {
         setTopupOpen(false);
@@ -542,9 +567,9 @@ export function ClientPortalView({
           ? err.message
           : err instanceof Error
             ? err.message
-            : 'Error al recargar';
+            : 'Top-Up failed';
       setTopupError(msg);
-      onError(err, 'Error al recargar');
+      onError(err, 'Top-Up failed');
     } finally {
       setTopupSubmitting(false);
     }
@@ -553,19 +578,21 @@ export function ClientPortalView({
   const renderVendorLabel = (addr: string) => {
     const v = vendorByAddress.get(addr);
     if (v) return v.name;
-    return advancedMode ? truncateMiddle(addr, 10, 6) : 'Proveedor autorizado';
+    return truncateMiddle(addr, 10, 6);
   };
 
   const renderMissionCardTree = (node: MissionTreeNode, isChild = false): React.ReactNode => {
     const m = node.mission;
-    const isActive = m.status === 'ACTIVE' && !blockedIds?.has(m.id);
-    const canDelegate = isActive && m.policy.mayDelegate && m.depth < m.policy.maxDepth;
-    const canClose = m.status !== 'CLOSED';
-    const statusInfo = missionStatusSpanish(m.status);
+    const statusInfo = missionStatusEn(m, nowMs);
+    const isBlocked = Boolean(blockedIds?.has(m.id));
+    const isLive = m.status === 'ACTIVE' && !statusInfo.expired && !isBlocked;
+    const canDelegate = isLive && m.policy.mayDelegate && m.depth < m.policy.maxDepth;
+    const canClose = m.status !== 'CLOSED' && !isBlocked;
     const hasChildren = node.children.length > 0;
     const isCollapsed = collapsedIds.has(m.id);
     const subStats = countSubMissions(m.id, visibleMissions);
-    const utxoTxUrl = m.utxo ? getCardanoExplorerUrl(network, 'tx', m.utxo.txHash) : null;
+    const utxoTxUrl = m.utxo ? getCardanoExplorerUrl(effectiveNetwork, 'tx', m.utxo.txHash) : null;
+    const cardSpendable = m.status === 'CLOSED' || statusInfo.expired ? '0' : m.spendable;
 
     return (
       <div key={m.id} className="cp-tree-branch" data-testid={`cp-mission-branch-${m.id}`}>
@@ -577,12 +604,12 @@ export function ClientPortalView({
             <div className="cp-mission-card__identity">
               <div className="cp-mission-card__badges">
                 <span className="cp-level-tag">
-                  {m.depth === 0 ? 'Misión principal' : `Sub-misión · Nivel ${m.depth}`}
+                  {m.depth === 0 ? 'Root Mission' : `Sub-Mission · Depth ${m.depth}`}
                 </span>
                 <span className={`cp-pill ${statusInfo.pillClass}`}>{statusInfo.label}</span>
                 {subStats.total > 0 && (
                   <span className="cp-pill cp-pill--blue">
-                    {subStats.total} sub-misi{subStats.total === 1 ? 'ón' : 'ones'}
+                    {subStats.total} sub-mission{subStats.total === 1 ? '' : 's'}
                   </span>
                 )}
               </div>
@@ -590,27 +617,41 @@ export function ClientPortalView({
             </div>
 
             <div className="cp-mission-card__balance-wrap">
-              <span className="cp-mission-card__balance-label">Disponible</span>
-              <div className="cp-mission-card__balance cp-num">{formatAdaClean(m.spendable)}</div>
+              <span className="cp-mission-card__balance-label">
+                {statusInfo.expired ? 'Recoverable' : 'Spendable'}
+              </span>
+              <div className="cp-mission-card__balance cp-num">
+                {statusInfo.expired ? formatAdaClean(m.reserved) : formatAdaClean(cardSpendable)}
+              </div>
             </div>
           </div>
 
           <div className="cp-mission-card__meta">
             <div className="cp-meta-item">
-              <span className="cp-meta-item__label">Límite por pago</span>
+              <span className="cp-meta-item__label">Reserved</span>
+              <span className="cp-meta-item__value cp-num">{formatAdaClean(m.reserved)}</span>
+            </div>
+            <div className="cp-meta-item">
+              <span className="cp-meta-item__label">Per-Tx Cap</span>
               <span className="cp-meta-item__value cp-num">
                 {formatAdaClean(m.policy.maxPayment)}
               </span>
             </div>
             <div className="cp-meta-item">
-              <span className="cp-meta-item__label">Vigencia</span>
+              <span className="cp-meta-item__label">Depth</span>
+              <span className="cp-meta-item__value cp-num">
+                {m.depth}/{m.policy.maxDepth}
+              </span>
+            </div>
+            <div className="cp-meta-item">
+              <span className="cp-meta-item__label">Expiry</span>
               <span className="cp-meta-item__value">
-                {m.status === 'CLOSED' ? 'Finalizada' : formatExpirySpanish(m.policy.expiryMs)}
+                {m.status === 'CLOSED' ? 'Closed' : formatExpiryEn(m.policy.expiryMs, nowMs)}
               </span>
             </div>
             <div className="cp-meta-item">
               <span className="cp-meta-item__label">
-                Proveedores autorizados ({m.policy.recipients.length})
+                Allowed Vendors ({m.policy.recipients.length})
               </span>
               <div className="cp-vendor-pills">
                 {m.policy.recipients.map((addr) => (
@@ -638,12 +679,12 @@ export function ClientPortalView({
                       className="cp-copy-chip"
                       onClick={() => void handleCopy(`mid-${m.id}`, m.id)}
                     >
-                      {copiedKey === `mid-${m.id}` ? 'Copiado' : 'Copiar'}
+                      {copiedKey === `mid-${m.id}` ? 'Copied' : 'Copy'}
                     </button>
                   </div>
                 </div>
                 <div className="cp-tech-kv">
-                  <span>UTxO en Cardano</span>
+                  <span>Cardano UTxO</span>
                   {m.utxo ? (
                     <div className="cp-inline-copy">
                       <code>{`${truncateMiddle(m.utxo.txHash, 10, 6)}#${m.utxo.outputIndex}`}</code>
@@ -659,20 +700,18 @@ export function ClientPortalView({
                       )}
                     </div>
                   ) : (
-                    <code>Sin UTxO activo</code>
+                    <code>No active UTxO</code>
                   )}
                 </div>
                 <div className="cp-tech-kv">
-                  <span>Reservado / Min-UTxO</span>
+                  <span>Reserved / Min-UTxO</span>
                   <code title={formatLovelaceExact(m.reserved)}>
                     {formatAdaClean(m.reserved)} · min {formatAdaClean(m.minContinuation)}
                   </code>
                 </div>
                 <div className="cp-tech-kv">
-                  <span>Profundidad / Agent PKH</span>
-                  <code>
-                    {m.depth}/{m.policy.maxDepth} · {truncateMiddle(m.agentPkh, 8, 6)}
-                  </code>
+                  <span>Agent PKH</span>
+                  <code>{truncateMiddle(m.agentPkh, 10, 8)}</code>
                 </div>
               </div>
             </div>
@@ -680,13 +719,13 @@ export function ClientPortalView({
 
           <div className="cp-mission-card__actions">
             <div className="cp-mission-card__actions-left">
-              {isActive && (
+              {isLive && (
                 <button
                   type="button"
                   className="cp-btn cp-btn--primary cp-btn--sm"
                   onClick={() => onOpenPay(m)}
                 >
-                  Pagar
+                  Pay
                 </button>
               )}
               {canDelegate && (
@@ -695,7 +734,7 @@ export function ClientPortalView({
                   className="cp-btn cp-btn--secondary cp-btn--sm"
                   onClick={() => openDelegate(m)}
                 >
-                  Delegar sub-misión
+                  Delegate
                 </button>
               )}
               <button
@@ -703,16 +742,16 @@ export function ClientPortalView({
                 className="cp-btn cp-btn--subtle cp-btn--sm"
                 onClick={() => focusMissionMovements(m.id)}
               >
-                Movimientos
+                Movements
               </button>
-              {advancedMode && isActive && (
+              {advancedMode && isLive && (
                 <button
                   type="button"
                   className="cp-btn cp-btn--secondary cp-btn--sm"
                   disabled={tokenBusyId === m.id}
                   onClick={() => void onRotateMissionToken(m)}
                 >
-                  {tokenBusyId === m.id ? 'Generando…' : 'Rotar Token'}
+                  {tokenBusyId === m.id ? 'Generating…' : 'Rotate Token'}
                 </button>
               )}
               {canClose && (
@@ -722,7 +761,7 @@ export function ClientPortalView({
                   disabled={closingId === m.id}
                   onClick={() => onCloseMission(m)}
                 >
-                  {closingId === m.id ? 'Cerrando…' : 'Cerrar y recuperar'}
+                  {closingId === m.id ? 'Closing…' : 'Close'}
                 </button>
               )}
             </div>
@@ -734,15 +773,19 @@ export function ClientPortalView({
                 onClick={() => toggleBranch(m.id)}
               >
                 {isCollapsed
-                  ? `Mostrar ${node.children.length} sub-misión(es) ▾`
-                  : `Ocultar sub-misiones ▴`}
+                  ? `Show ${node.children.length} sub-mission${node.children.length === 1 ? '' : 's'} ▾`
+                  : 'Hide sub-missions ▴'}
               </button>
             )}
           </div>
         </article>
 
         {hasChildren && !isCollapsed && (
-          <div className="cp-tree-children" role="group" aria-label={`Sub-misiones de ${missionDisplayName(m)}`}>
+          <div
+            className="cp-tree-children"
+            role="group"
+            aria-label={`Sub-missions of ${missionDisplayName(m)}`}
+          >
             {node.children.map((child) => (
               <div key={child.mission.id} className="cp-tree-child-wrap">
                 {renderMissionCardTree(child, true)}
@@ -755,13 +798,13 @@ export function ClientPortalView({
   };
 
   const treasuryExplorerUrl = wallets?.treasury.address
-    ? getCardanoExplorerUrl(network, 'address', wallets.treasury.address)
+    ? getCardanoExplorerUrl(effectiveNetwork, 'address', wallets.treasury.address)
     : null;
   const sponsorExplorerUrl = wallets?.sponsor?.address
-    ? getCardanoExplorerUrl(network, 'address', wallets.sponsor.address)
+    ? getCardanoExplorerUrl(effectiveNetwork, 'address', wallets.sponsor.address)
     : null;
   const scriptExplorerUrl = manifest?.scriptAddress
-    ? getCardanoExplorerUrl(network, 'address', manifest.scriptAddress)
+    ? getCardanoExplorerUrl(effectiveNetwork, 'address', manifest.scriptAddress)
     : null;
   const sponsorShareBps = BigInt(distributor?.sponsorShareBps ?? 1000);
   const topupPreviewTotal = BigInt(parseAmountToLovelace(topupAmount, 'ada') ?? '0');
@@ -779,13 +822,14 @@ export function ClientPortalView({
       <header className="cp-header">
         <div className="cp-header__title-wrap">
           <span className="cp-eyebrow">
-            Portal de Cliente · {apiOnline ? 'Conectado' : 'Sin conexión'}
+            Client Portal · {(effectiveNetwork ?? 'preprod').toUpperCase()} ·{' '}
+            {apiOnline ? 'Online' : 'Offline'}
           </span>
-          <h2 className="cp-title">{orgName || orgId || 'Mi Cuenta'}</h2>
+          <h2 className="cp-title">{orgName || orgId || 'Client Account'}</h2>
         </div>
 
         <div className="cp-header__actions">
-          <div className="cp-segmented" role="group" aria-label="Nivel de detalle">
+          <div className="cp-segmented" role="group" aria-label="Detail level">
             <button
               type="button"
               className={`cp-segmented__btn ${!advancedMode ? 'cp-segmented__btn--active' : ''}`}
@@ -795,7 +839,7 @@ export function ClientPortalView({
                 if (movementFilter === 'fee') setMovementFilter('all');
               }}
             >
-              Vista Simple
+              Simple View
             </button>
             <button
               type="button"
@@ -804,7 +848,7 @@ export function ClientPortalView({
               data-testid="client-advanced-toggle"
               onClick={() => setAdvancedMode(true)}
             >
-              Modo Avanzado
+              Advanced Mode
             </button>
           </div>
 
@@ -816,7 +860,7 @@ export function ClientPortalView({
               setTopupOpen(true);
             }}
           >
-            Recargar fondos
+            Top-Up
           </button>
 
           <button
@@ -824,46 +868,49 @@ export function ClientPortalView({
             className="cp-btn cp-btn--primary"
             onClick={openCreateModal}
           >
-            + Nueva Misión
+            + New Mission
           </button>
         </div>
       </header>
 
-      {/* Hero Wealth Card */}
-      <section className="cp-card cp-hero" aria-label="Resumen de dinero">
+      {/* Hero Balance Card */}
+      <section className="cp-card cp-hero" aria-label="Balance summary">
         <div className="cp-hero__top">
           <div>
-            <div className="cp-hero__label">Dinero total en tu cuenta</div>
+            <div className="cp-hero__label">Total Balance Across Accounts &amp; Missions</div>
             <div className="cp-hero__amount cp-num" data-testid="cp-total-balance">
               {formatAdaClean(totalManaged.toString())}
             </div>
             <p className="cp-hero__sub">
-              {exposureView.activeMissions}{' '}
-              {exposureView.activeMissions === 1 ? 'misión activa' : 'misiones activas'} · Fondo
-              protegido por reglas automáticas de gasto
+              {exposureView.activeMissions} active{' '}
+              {exposureView.activeMissions === 1 ? 'mission' : 'missions'} · Spendable now:{' '}
+              <strong className="cp-num">{formatAdaClean(spendableInMissions.toString())}</strong>
             </p>
           </div>
 
           {recoverable > 0n && (
             <div className="cp-recoverable-pill">
               <span className="cp-dot cp-dot--amber" />
-              <span>{formatAdaClean(recoverable.toString())} listos para recuperar</span>
+              <span>{formatAdaClean(recoverable.toString())} expired recoverable</span>
             </div>
           )}
         </div>
 
         <div className="cp-alloc-bar" aria-hidden="true">
-          {treasuryFree > 0n && (
-            <div className="cp-alloc-seg--free" style={{ width: `${pct(treasuryFree)}%` }} />
+          {treasuryConfirmed > 0n && (
+            <div className="cp-alloc-seg--free" style={{ width: `${pct(treasuryConfirmed)}%` }} />
           )}
-          {inMissions > 0n && (
-            <div className="cp-alloc-seg--missions" style={{ width: `${pct(inMissions)}%` }} />
+          {activeUnexpiredReserved > 0n && (
+            <div
+              className="cp-alloc-seg--missions"
+              style={{ width: `${pct(activeUnexpiredReserved)}%` }}
+            />
           )}
           {recoverable > 0n && (
             <div className="cp-alloc-seg--expired" style={{ width: `${pct(recoverable)}%` }} />
           )}
-          {sponsorFree > 0n && (
-            <div className="cp-alloc-seg--sponsor" style={{ width: `${pct(sponsorFree)}%` }} />
+          {sponsorConfirmed > 0n && (
+            <div className="cp-alloc-seg--sponsor" style={{ width: `${pct(sponsorConfirmed)}%` }} />
           )}
         </div>
 
@@ -871,46 +918,54 @@ export function ClientPortalView({
           <div className="cp-metric">
             <span className="cp-metric__label">
               <span className="cp-dot cp-dot--blue" />
-              Disponible para asignar
+              Treasury Available
             </span>
             <strong className="cp-metric__value cp-num" data-testid="cp-treasury-free">
               {formatAdaClean(treasuryFree.toString())}
             </strong>
-            <span className="cp-metric__hint">Listo para nuevas misiones</span>
+            <span className="cp-metric__hint">
+              {treasuryInFlight > 0n
+                ? `${formatAdaClean(treasuryInFlight.toString())} in-flight`
+                : 'Ready for new missions'}
+            </span>
           </div>
 
           <div className="cp-metric">
             <span className="cp-metric__label">
               <span className="cp-dot cp-dot--green" />
-              Asignado en misiones
+              Allocated to Missions
             </span>
             <strong className="cp-metric__value cp-num" data-testid="cp-missions-reserved">
-              {formatAdaClean(inMissions.toString())}
+              {formatAdaClean(inMissionsTotal.toString())}
             </strong>
-            <span className="cp-metric__hint">Bajo control de tus agentes</span>
+            <span className="cp-metric__hint">
+              {formatAdaClean(spendableInMissions.toString())} spendable now
+            </span>
           </div>
 
           <div className="cp-metric">
             <span className="cp-metric__label">
               <span className="cp-dot cp-dot--purple" />
-              Reserva para red
+              Sponsor Reserve
             </span>
             <strong className="cp-metric__value cp-num" data-testid="cp-sponsor-free">
               {formatAdaClean(sponsorFree.toString())}
             </strong>
-            <span className="cp-metric__hint">Cubre costos de transacción</span>
+            <span className="cp-metric__hint">
+              Fees paid: {formatAdaClean(wallets?.sponsor?.totalFeesPaid ?? '0')}
+            </span>
           </div>
 
           {recoverable > 0n && (
             <div className="cp-metric">
               <span className="cp-metric__label">
                 <span className="cp-dot cp-dot--amber" />
-                Vencido recuperable
+                Expired Recoverable
               </span>
               <strong className="cp-metric__value cp-num">
                 {formatAdaClean(recoverable.toString())}
               </strong>
-              <span className="cp-metric__hint">Cerrá la misión para recuperarlo</span>
+              <span className="cp-metric__hint">Close expired missions to return</span>
             </div>
           )}
         </div>
@@ -919,11 +974,11 @@ export function ClientPortalView({
           <div className="cp-tech-drawer" data-testid="cp-hero-tech">
             <div className="cp-tech-grid">
               <div className="cp-tech-kv">
-                <span>Red Cardano</span>
-                <code>{(manifest?.network ?? network ?? 'devnet').toUpperCase()}</code>
+                <span>Cardano Network</span>
+                <code>{(effectiveNetwork ?? 'preprod').toUpperCase()}</code>
               </div>
               <div className="cp-tech-kv">
-                <span>Contrato (Script Address)</span>
+                <span>Script Address</span>
                 {manifest?.scriptAddress ? (
                   <div className="cp-inline-copy">
                     <code>{truncateMiddle(manifest.scriptAddress, 14, 8)}</code>
@@ -939,7 +994,7 @@ export function ClientPortalView({
                     )}
                   </div>
                 ) : (
-                  <code>No disponible</code>
+                  <code>Unavailable</code>
                 )}
               </div>
               <div className="cp-tech-kv">
@@ -947,10 +1002,10 @@ export function ClientPortalView({
                 <code>{manifest?.policyId ? truncateMiddle(manifest.policyId, 12, 8) : '—'}</code>
               </div>
               <div className="cp-tech-kv">
-                <span>Observado</span>
+                <span>Observed At</span>
                 <code>
                   {wallets?.observedAt
-                    ? new Date(wallets.observedAt).toLocaleTimeString('es-AR')
+                    ? new Date(wallets.observedAt).toLocaleTimeString('en-US')
                     : '—'}
                 </code>
               </div>
@@ -960,21 +1015,21 @@ export function ClientPortalView({
       </section>
 
       {/* Wallets Section */}
-      <section className="cp-section" aria-label="Mis cuentas">
+      <section className="cp-section" aria-label="Client Wallets">
         <div className="cp-section__header">
           <div className="cp-section__title-group">
-            <h3 className="cp-section__title">Mis Wallets</h3>
+            <h3 className="cp-section__title">Wallets</h3>
           </div>
         </div>
 
         <div className="cp-wallets-grid">
-          {/* Cuenta Principal (Treasury) */}
+          {/* Treasury Wallet */}
           <div className="cp-card cp-wallet-card" data-testid="cp-wallet-treasury">
             <div className="cp-wallet-card__head">
               <div>
-                <div className="cp-wallet-card__name">Cuenta Principal</div>
+                <div className="cp-wallet-card__name">Treasury Wallet</div>
                 <div className="cp-wallet-card__desc">
-                  Financia tus misiones y recibe el saldo cuando se cierran
+                  CreateRoot capital &amp; Close returns
                 </div>
               </div>
               <span
@@ -986,7 +1041,7 @@ export function ClientPortalView({
                       : 'cp-pill--neutral'
                 }`}
               >
-                {wallets?.treasury ? 'Activa' : 'Sin cuenta'}
+                {wallets?.treasury ? wallets.treasury.freshness : 'UNLINKED'}
               </span>
             </div>
 
@@ -996,20 +1051,20 @@ export function ClientPortalView({
                   {formatAdaClean(wallets.treasury.freeLovelace)}
                 </div>
                 <div className="cp-wallet-card__sub">
-                  Disponible
-                  {bigIntOrZero(wallets.treasury.reservedLovelace) > 0n
-                    ? ` · ${formatAdaClean(wallets.treasury.reservedLovelace)} en espera`
+                  Free · Confirmed: {formatAdaClean(wallets.treasury.confirmedLovelace)}
+                  {treasuryInFlight > 0n
+                    ? ` · Reserved: ${formatAdaClean(wallets.treasury.reservedLovelace)}`
                     : ''}
                 </div>
               </div>
             ) : (
-              <div className="cp-wallet-card__sub">Sin cuenta vinculada aún.</div>
+              <div className="cp-wallet-card__sub">No Treasury wallet linked for {orgId}.</div>
             )}
 
             {advancedMode && wallets?.treasury && (
               <div className="cp-tech-drawer">
                 <div className="cp-tech-kv">
-                  <span>Dirección Cardano</span>
+                  <span>Cardano Address</span>
                   <div className="cp-inline-copy">
                     <code>{truncateMiddle(wallets.treasury.address, 16, 10)}</code>
                     <button
@@ -1017,7 +1072,7 @@ export function ClientPortalView({
                       className="cp-copy-chip"
                       onClick={() => void handleCopy('w-treasury', wallets.treasury.address)}
                     >
-                      {copiedKey === 'w-treasury' ? 'Copiado' : 'Copiar'}
+                      {copiedKey === 'w-treasury' ? 'Copied' : 'Copy'}
                     </button>
                     {treasuryExplorerUrl && (
                       <a
@@ -1033,7 +1088,7 @@ export function ClientPortalView({
                 </div>
                 <div className="cp-tech-grid">
                   <div className="cp-tech-kv">
-                    <span>Confirmado / UTxOs</span>
+                    <span>Confirmed / UTxOs</span>
                     <code>
                       {formatAdaClean(wallets.treasury.confirmedLovelace)} ·{' '}
                       {wallets.treasury.utxoCount} UTxO(s)
@@ -1057,26 +1112,30 @@ export function ClientPortalView({
                   setTopupOpen(true);
                 }}
               >
-                Recargar cuenta
+                Top-Up Client
               </button>
             </div>
           </div>
 
-          {/* Cuenta de Comisiones (Sponsor) */}
+          {/* Sponsor Wallet */}
           <div className="cp-card cp-wallet-card" data-testid="cp-wallet-sponsor">
             <div className="cp-wallet-card__head">
               <div>
-                <div className="cp-wallet-card__name">Cuenta de Comisiones</div>
+                <div className="cp-wallet-card__name">Sponsor Wallet</div>
                 <div className="cp-wallet-card__desc">
-                  Paga automáticamente los costos operativos de la red
+                  Covers Cardano transaction fees &amp; collateral
                 </div>
               </div>
               <span
                 className={`cp-pill ${
-                  wallets?.sponsor ? 'cp-pill--active' : 'cp-pill--neutral'
+                  wallets?.sponsor
+                    ? wallets.sponsor.freshness === 'LIVE'
+                      ? 'cp-pill--active'
+                      : 'cp-pill--pending'
+                    : 'cp-pill--neutral'
                 }`}
               >
-                {wallets?.sponsor ? 'Activa' : 'Sin activar'}
+                {wallets?.sponsor ? wallets.sponsor.freshness : 'UNPROVISIONED'}
               </span>
             </div>
 
@@ -1087,7 +1146,7 @@ export function ClientPortalView({
                     {formatAdaClean(wallets.sponsor.freeLovelace)}
                   </div>
                   <div className="cp-wallet-card__sub">
-                    Disponible · Comisiones pagadas:{' '}
+                    Free · Total Fees Paid:{' '}
                     <strong className="cp-num">
                       {formatAdaClean(wallets.sponsor.totalFeesPaid)}
                     </strong>
@@ -1097,14 +1156,15 @@ export function ClientPortalView({
                 {(bigIntOrZero(wallets.sponsor.freeLovelace) < 5_000_000n ||
                   wallets.sponsor.utxoCount < 2) && (
                   <div className="cp-alert-soft">
-                    Saldo bajo para cubrir envíos en la red. Te recomendamos recargar.
+                    Low Sponsor liquidity (&lt; 5 tADA free or &lt; 2 UTxOs). Top up to cover fees
+                    and collateral.
                   </div>
                 )}
 
                 {advancedMode && (
                   <div className="cp-tech-drawer">
                     <div className="cp-tech-kv">
-                      <span>Dirección Cardano</span>
+                      <span>Cardano Address</span>
                       <div className="cp-inline-copy">
                         <code>{truncateMiddle(wallets.sponsor.address, 16, 10)}</code>
                         <button
@@ -1112,7 +1172,7 @@ export function ClientPortalView({
                           className="cp-copy-chip"
                           onClick={() => void handleCopy('w-sponsor', wallets.sponsor!.address)}
                         >
-                          {copiedKey === 'w-sponsor' ? 'Copiado' : 'Copiar'}
+                          {copiedKey === 'w-sponsor' ? 'Copied' : 'Copy'}
                         </button>
                         {sponsorExplorerUrl && (
                           <a
@@ -1128,11 +1188,11 @@ export function ClientPortalView({
                     </div>
                     <div className="cp-tech-grid">
                       <div className="cp-tech-kv">
-                        <span>Derivación HD</span>
+                        <span>Derivation Path</span>
                         <code>m/1852&apos;/1815&apos;/{wallets.sponsor.accountIndex}&apos;/0/0</code>
                       </div>
                       <div className="cp-tech-kv">
-                        <span>UTxOs / PKH</span>
+                        <span>UTxOs / Payment PKH</span>
                         <code>
                           {wallets.sponsor.utxoCount} UTxO(s) ·{' '}
                           {truncateMiddle(wallets.sponsor.paymentPkh, 8, 6)}
@@ -1152,14 +1212,14 @@ export function ClientPortalView({
                       setTopupOpen(true);
                     }}
                   >
-                    Recargar reserva
+                    Top-Up Sponsor
                   </button>
                 </div>
               </>
             ) : (
               <div className="cp-wallet-card__footer">
                 <span className="cp-wallet-card__sub">
-                  Aún no está activada para este cliente.
+                  Sponsor HD account not provisioned for {orgId}.
                 </span>
                 <button
                   type="button"
@@ -1167,7 +1227,7 @@ export function ClientPortalView({
                   disabled={ensuringSponsor}
                   onClick={() => void onEnsureSponsor()}
                 >
-                  {ensuringSponsor ? 'Activando…' : 'Activar cuenta'}
+                  {ensuringSponsor ? 'Provisioning…' : '+ Ensure Sponsor'}
                 </button>
               </div>
             )}
@@ -1175,28 +1235,28 @@ export function ClientPortalView({
         </div>
       </section>
 
-      {/* Missions & Sub-missions Hierarchy Section */}
-      <section className="cp-section" aria-label="Misiones">
+      {/* Missions & Sub-Missions Hierarchy Section */}
+      <section className="cp-section" aria-label="Missions">
         <div className="cp-section__header">
           <div className="cp-section__title-group">
-            <h3 className="cp-section__title">Misiones</h3>
+            <h3 className="cp-section__title">Missions</h3>
             <span className="cp-count-badge">{visibleMissions.length}</span>
           </div>
 
-          <div className="cp-segmented" role="group" aria-label="Filtro de misiones">
+          <div className="cp-segmented" role="group" aria-label="Mission filter">
             <button
               type="button"
               className={`cp-segmented__btn ${missionScope === 'active' ? 'cp-segmented__btn--active' : ''}`}
               onClick={() => setMissionScope('active')}
             >
-              Activas
+              Active
             </button>
             <button
               type="button"
               className={`cp-segmented__btn ${missionScope === 'all' ? 'cp-segmented__btn--active' : ''}`}
               onClick={() => setMissionScope('all')}
             >
-              Todas ({missions.length})
+              All ({missions.length})
             </button>
           </div>
         </div>
@@ -1205,14 +1265,14 @@ export function ClientPortalView({
           <div className="cp-empty">
             <h3>
               {missions.length === 0
-                ? 'Todavía no creaste misiones'
-                : 'No hay misiones activas en este momento'}
+                ? 'No missions found yet'
+                : 'No active missions right now'}
             </h3>
             <p>
-              Creá una misión para asignar un presupuesto con límites claros a un agente o equipo.
+              Create a Root Mission to lock a budget on Cardano with clear spending rules.
             </p>
             <button type="button" className="cp-btn cp-btn--primary" onClick={openCreateModal}>
-              + Crear primera misión
+              + New Mission
             </button>
           </div>
         ) : (
@@ -1227,21 +1287,21 @@ export function ClientPortalView({
         ref={movementsSectionRef}
         id="cp-movements-section"
         className="cp-section"
-        aria-label="Movimientos"
+        aria-label="Movements"
       >
         <div className="cp-section__header">
           <div className="cp-section__title-group">
-            <h3 className="cp-section__title">Movimientos</h3>
+            <h3 className="cp-section__title">Movements</h3>
             <span className="cp-count-badge">{filteredMovements.length}</span>
           </div>
 
           <div className="cp-movements-controls">
             {missionFilterId ? (
               <span className="cp-filter-chip">
-                Misión: {missionDisplayName(missionsById.get(missionFilterId), missionFilterId)}
+                Mission: {missionDisplayName(missionsById.get(missionFilterId), missionFilterId)}
                 <button
                   type="button"
-                  aria-label="Quitar filtro de misión"
+                  aria-label="Clear mission filter"
                   onClick={() => setMissionFilterId('')}
                 >
                   ×
@@ -1251,11 +1311,11 @@ export function ClientPortalView({
               missions.length > 0 && (
                 <select
                   className="cp-mission-select"
-                  aria-label="Filtrar movimientos por misión"
+                  aria-label="Filter movements by mission"
                   value={missionFilterId}
                   onChange={(e) => setMissionFilterId(e.target.value)}
                 >
-                  <option value="">Por misión: Todas</option>
+                  <option value="">By mission: All</option>
                   {missions.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.depth > 0 ? `${'↳ '.repeat(m.depth)}` : ''}
@@ -1266,14 +1326,14 @@ export function ClientPortalView({
               )
             )}
 
-            <div className="cp-segmented" role="tablist" aria-label="Tipo de movimiento">
+            <div className="cp-segmented" role="tablist" aria-label="Movement type">
               {(
                 [
-                  ['all', 'Todos'],
-                  ['payment', 'Pagos'],
-                  ['topup', 'Ingresos'],
-                  ['mission', 'Misiones'],
-                  ...(advancedMode ? ([['fee', 'Comisiones']] as const) : []),
+                  ['all', 'All'],
+                  ['payment', 'Payments'],
+                  ['topup', 'Top-Ups'],
+                  ['mission', 'Missions'],
+                  ...(advancedMode ? ([['fee', 'Sponsor Fees']] as const) : []),
                 ] as Array<[MovementFilter, string]>
               ).map(([key, label]) => (
                 <button
@@ -1294,7 +1354,7 @@ export function ClientPortalView({
         <div className="cp-card" style={{ padding: '8px 16px' }}>
           {filteredMovements.length === 0 ? (
             <div className="cp-empty" style={{ border: 'none', padding: '28px 12px' }}>
-              <p>No hay movimientos para mostrar con este filtro.</p>
+              <p>No movements recorded for this filter.</p>
             </div>
           ) : (
             <div className="cp-movement-list" data-testid="cp-movements-list">
@@ -1304,7 +1364,7 @@ export function ClientPortalView({
                 const amountPrefix =
                   mov.direction === 'in' ? '+ ' : mov.direction === 'out' ? '− ' : '';
                 const txExplorer = mov.txHash
-                  ? getCardanoExplorerUrl(network, 'tx', mov.txHash)
+                  ? getCardanoExplorerUrl(effectiveNetwork, 'tx', mov.txHash)
                   : null;
 
                 return (
@@ -1325,7 +1385,7 @@ export function ClientPortalView({
                       <div className="cp-movement-row__text">
                         <span className="cp-movement-row__title">{mov.title}</span>
                         <span className="cp-movement-row__sub">
-                          <span>{formatDateShortSpanish(mov.timestamp)}</span>
+                          <span>{formatDateShortEn(mov.timestamp)}</span>
                           <span>·</span>
                           <span className={`cp-pill cp-pill--${mov.statusKind}`}>
                             {mov.statusLabel}
@@ -1363,28 +1423,28 @@ export function ClientPortalView({
         </div>
       </section>
 
-      {/* Modal: Nueva Misión */}
+      {/* Modal: New Mission */}
       {createOpen && (
         <div
           className="cp-modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Nueva Misión"
+          aria-label="New Mission"
           onClick={() => setCreateOpen(false)}
         >
           <div className="cp-modal" onClick={(e) => e.stopPropagation()}>
             <div className="cp-modal__header">
               <div>
-                <h3 className="cp-modal__title">Nueva Misión</h3>
+                <h3 className="cp-modal__title">New Mission</h3>
                 <p className="cp-modal__sub">
-                  Disponible en tu Cuenta Principal:{' '}
+                  Treasury Free:{' '}
                   <strong className="cp-num">{formatAdaClean(treasuryFree.toString())}</strong>
                 </p>
               </div>
               <button
                 type="button"
                 className="cp-modal__close"
-                aria-label="Cerrar"
+                aria-label="Close"
                 onClick={() => setCreateOpen(false)}
               >
                 ×
@@ -1393,13 +1453,13 @@ export function ClientPortalView({
 
             <form className="cp-form" onSubmit={(e) => void handleCreateMission(e)}>
               <label className="cp-field">
-                <span className="cp-field__label">Nombre de la misión</span>
+                <span className="cp-field__label">Mission Name</span>
                 <input
                   className="cp-input"
                   type="text"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
-                  placeholder="Ej. Compras de infraestructura Q4"
+                  placeholder="e.g. Q4 Infrastructure Spend"
                   maxLength={80}
                   autoFocus
                   required
@@ -1408,7 +1468,7 @@ export function ClientPortalView({
 
               <div className="cp-field-row">
                 <label className="cp-field">
-                  <span className="cp-field__label">Presupuesto total (tADA)</span>
+                  <span className="cp-field__label">Budget (tADA)</span>
                   <input
                     className="cp-input cp-num"
                     type="text"
@@ -1420,7 +1480,7 @@ export function ClientPortalView({
                 </label>
 
                 <label className="cp-field">
-                  <span className="cp-field__label">Tope por cada pago (tADA)</span>
+                  <span className="cp-field__label">Max Payment (tADA)</span>
                   <input
                     className="cp-input cp-num"
                     type="text"
@@ -1434,7 +1494,7 @@ export function ClientPortalView({
 
               <div className="cp-field">
                 <span className="cp-field__label">
-                  Proveedores autorizados ({newRecipients.length})
+                  Allowed Vendors ({newRecipients.length})
                 </span>
                 {vendors.length > 0 ? (
                   <div className="cp-chip-grid">
@@ -1460,85 +1520,104 @@ export function ClientPortalView({
                     })}
                   </div>
                 ) : (
-                  <div className="cp-summary-box">
-                    <span className="cp-switch-row__hint">
-                      No hay proveedores cargados en Vendors todavía.
-                    </span>
-                    <button
-                      type="button"
-                      className="cp-btn cp-btn--secondary cp-btn--sm"
-                      onClick={() =>
-                        setNewRecipients((prev) =>
-                          prev.includes(SAMPLE_SMOKE_RECIPIENT)
-                            ? prev
-                            : [...prev, SAMPLE_SMOKE_RECIPIENT],
-                        )
-                      }
-                    >
-                      Usar proveedor de prueba
-                    </button>
+                  <p className="cp-switch-row__hint">
+                    No vendors registered yet. Add them in the Vendors tab or paste a recipient
+                    address below.
+                  </p>
+                )}
+
+                {newRecipients.some((addr) => !vendorByAddress.has(addr)) && (
+                  <div className="cp-chip-grid">
+                    {newRecipients
+                      .filter((addr) => !vendorByAddress.has(addr))
+                      .map((addr) => (
+                        <button
+                          key={addr}
+                          type="button"
+                          className="cp-select-chip cp-select-chip--selected"
+                          onClick={() =>
+                            setNewRecipients((prev) => prev.filter((a) => a !== addr))
+                          }
+                        >
+                          ✓ {truncateMiddle(addr, 10, 6)} ×
+                        </button>
+                      ))}
                   </div>
                 )}
 
-                {advancedMode && (
-                  <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                {(advancedMode || vendors.length === 0) && (
+                  <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                     <input
                       className="cp-input"
                       type="text"
                       value={customRecipient}
                       onChange={(e) => setCustomRecipient(e.target.value)}
-                      placeholder="Agregar dirección addr_test1..."
+                      placeholder="addr_test1..."
+                      aria-label="Recipient address"
                     />
                     <button
                       type="button"
                       className="cp-btn cp-btn--subtle cp-btn--sm"
-                      onClick={() => {
-                        const addr = customRecipient.trim();
-                        if (!addr) return;
-                        setNewRecipients((prev) => (prev.includes(addr) ? prev : [...prev, addr]));
-                        setCustomRecipient('');
-                      }}
+                      onClick={addCustomRecipient}
                     >
-                      Agregar
+                      Add
                     </button>
                   </div>
                 )}
               </div>
 
-              <div className="cp-field">
-                <span className="cp-field__label">Duración</span>
-                <div className="cp-chip-grid">
-                  {[
-                    ['24', '24 horas'],
-                    ['48', '48 horas'],
-                    ['168', '7 días'],
-                  ].map(([hrs, label]) => (
-                    <button
-                      key={hrs}
-                      type="button"
-                      className={`cp-select-chip ${newExpiryHours === hrs ? 'cp-select-chip--selected' : ''}`}
-                      onClick={() => setNewExpiryHours(hrs)}
-                    >
-                      {label}
-                    </button>
-                  ))}
+              <div className="cp-field-row">
+                <label className="cp-field">
+                  <span className="cp-field__label">Expiry (hours)</span>
+                  <div className="cp-chip-grid">
+                    {[
+                      ['24', '24h'],
+                      ['48', '48h'],
+                      ['168', '7d'],
+                    ].map(([hrs, label]) => (
+                      <button
+                        key={hrs}
+                        type="button"
+                        className={`cp-select-chip ${newExpiryHours === hrs ? 'cp-select-chip--selected' : ''}`}
+                        onClick={() => setNewExpiryHours(hrs)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                    <input
+                      className="cp-input cp-num"
+                      style={{ width: 84 }}
+                      type="number"
+                      min="1"
+                      value={newExpiryHours}
+                      onChange={(e) => setNewExpiryHours(e.target.value)}
+                      aria-label="Expiry (hours)"
+                      required
+                    />
+                  </div>
+                </label>
+
+                <label className="cp-field">
+                  <span className="cp-field__label">Max Depth (0–{maxDepthCap})</span>
                   <input
                     className="cp-input cp-num"
-                    style={{ width: 96 }}
                     type="number"
-                    min="1"
-                    value={newExpiryHours}
-                    onChange={(e) => setNewExpiryHours(e.target.value)}
-                    aria-label="Horas de vigencia"
+                    min="0"
+                    max={maxDepthCap}
+                    value={newMayDelegate ? newMaxDepth : '0'}
+                    disabled={!newMayDelegate}
+                    onChange={(e) => setNewMaxDepth(e.target.value)}
+                    aria-label="Max Depth"
+                    required
                   />
-                </div>
+                </label>
               </div>
 
               <div className="cp-switch-row">
                 <div className="cp-switch-row__text">
-                  <span className="cp-switch-row__title">Permitir sub-misiones</span>
+                  <span className="cp-switch-row__title">Allow hierarchical delegation</span>
                   <span className="cp-switch-row__hint">
-                    La misión podrá dividir su presupuesto en sub-misiones hijas
+                    Permits splitting this budget into stricter sub-missions
                   </span>
                 </div>
                 <input
@@ -1547,20 +1626,6 @@ export function ClientPortalView({
                   onChange={(e) => setNewMayDelegate(e.target.checked)}
                 />
               </div>
-
-              {newMayDelegate && advancedMode && (
-                <label className="cp-field">
-                  <span className="cp-field__label">Niveles máximos de jerarquía</span>
-                  <input
-                    className="cp-input"
-                    type="number"
-                    min="1"
-                    max={manifest?.operationalCaps.maxDepth ?? MAX_MISSION_DEPTH}
-                    value={newMaxDepth}
-                    onChange={(e) => setNewMaxDepth(e.target.value)}
-                  />
-                </label>
-              )}
 
               {createError && (
                 <div className="cp-error-box" role="alert">
@@ -1574,14 +1639,14 @@ export function ClientPortalView({
                   className="cp-btn cp-btn--subtle"
                   onClick={() => setCreateOpen(false)}
                 >
-                  Cancelar
+                  Cancel
                 </button>
                 <button
                   type="submit"
                   className="cp-btn cp-btn--primary"
                   disabled={createSubmitting}
                 >
-                  {createSubmitting ? 'Creando misión…' : 'Crear Misión'}
+                  {createSubmitting ? 'Creating…' : 'Create Root Mission'}
                 </button>
               </div>
             </form>
@@ -1589,28 +1654,28 @@ export function ClientPortalView({
         </div>
       )}
 
-      {/* Modal: Delegar Sub-misiones */}
+      {/* Modal: Delegate Sub-Missions */}
       {delegateTarget && (
         <div
           className="cp-modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Delegar Sub-misiones"
+          aria-label="Delegate Sub-Missions"
           onClick={() => setDelegateTarget(null)}
         >
           <div className="cp-modal cp-modal--wide" onClick={(e) => e.stopPropagation()}>
             <div className="cp-modal__header">
               <div>
-                <h3 className="cp-modal__title">Delegar Sub-misiones</h3>
+                <h3 className="cp-modal__title">Delegate Sub-Missions (1–4)</h3>
                 <p className="cp-modal__sub">
-                  Desde <strong>{missionDisplayName(delegateTarget)}</strong> · Disponible:{' '}
+                  Parent: <strong>{missionDisplayName(delegateTarget)}</strong> · Spendable:{' '}
                   <strong className="cp-num">{formatAdaClean(delegateTarget.spendable)}</strong>
                 </p>
               </div>
               <button
                 type="button"
                 className="cp-modal__close"
-                aria-label="Cerrar"
+                aria-label="Close"
                 onClick={() => setDelegateTarget(null)}
               >
                 ×
@@ -1621,7 +1686,7 @@ export function ClientPortalView({
               {childDrafts.map((draft, idx) => (
                 <div key={draft.key} className="cp-child-box">
                   <div className="cp-child-box__head">
-                    <strong>Sub-misión #{idx + 1}</strong>
+                    <strong>Sub-Mission #{idx + 1}</strong>
                     {childDrafts.length > 1 && (
                       <button
                         type="button"
@@ -1630,14 +1695,14 @@ export function ClientPortalView({
                           setChildDrafts((prev) => prev.filter((c) => c.key !== draft.key))
                         }
                       >
-                        Quitar
+                        Remove
                       </button>
                     )}
                   </div>
 
                   <div className="cp-field-row">
                     <label className="cp-field">
-                      <span className="cp-field__label">Nombre</span>
+                      <span className="cp-field__label">Name</span>
                       <input
                         className="cp-input"
                         type="text"
@@ -1653,7 +1718,7 @@ export function ClientPortalView({
                       />
                     </label>
                     <label className="cp-field">
-                      <span className="cp-field__label">Presupuesto (tADA)</span>
+                      <span className="cp-field__label">Budget (tADA)</span>
                       <input
                         className="cp-input cp-num"
                         type="text"
@@ -1669,7 +1734,7 @@ export function ClientPortalView({
                       />
                     </label>
                     <label className="cp-field">
-                      <span className="cp-field__label">Tope por pago (tADA)</span>
+                      <span className="cp-field__label">Max Payment (tADA)</span>
                       <input
                         className="cp-input cp-num"
                         type="text"
@@ -1685,7 +1750,7 @@ export function ClientPortalView({
                       />
                     </label>
                     <label className="cp-field">
-                      <span className="cp-field__label">Vigencia (h)</span>
+                      <span className="cp-field__label">Expiry (hours)</span>
                       <input
                         className="cp-input cp-num"
                         type="number"
@@ -1704,7 +1769,7 @@ export function ClientPortalView({
                   </div>
 
                   <div className="cp-field">
-                    <span className="cp-field__label">Proveedores habilitados</span>
+                    <span className="cp-field__label">Allowed Vendors</span>
                     <div className="cp-chip-grid">
                       {delegateTarget.policy.recipients.map((addr) => {
                         const selected = draft.recipients.includes(addr);
@@ -1755,7 +1820,7 @@ export function ClientPortalView({
                     ])
                   }
                 >
-                  + Agregar sub-misión ({childDrafts.length}/4)
+                  + Add Sub-Mission ({childDrafts.length}/4)
                 </button>
 
                 <div style={{ display: 'flex', gap: 10 }}>
@@ -1764,14 +1829,14 @@ export function ClientPortalView({
                     className="cp-btn cp-btn--subtle"
                     onClick={() => setDelegateTarget(null)}
                   >
-                    Cancelar
+                    Cancel
                   </button>
                   <button
                     type="submit"
                     className="cp-btn cp-btn--primary"
                     disabled={delegateSubmitting}
                   >
-                    {delegateSubmitting ? 'Delegando…' : 'Confirmar delegación'}
+                    {delegateSubmitting ? 'Delegating…' : 'Confirm Delegation'}
                   </button>
                 </div>
               </div>
@@ -1780,27 +1845,27 @@ export function ClientPortalView({
         </div>
       )}
 
-      {/* Modal: Recargar Fondos */}
+      {/* Modal: Top-Up */}
       {topupOpen && (
         <div
           className="cp-modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Recargar fondos"
+          aria-label="Top-Up"
           onClick={() => setTopupOpen(false)}
         >
           <div className="cp-modal" onClick={(e) => e.stopPropagation()}>
             <div className="cp-modal__header">
               <div>
-                <h3 className="cp-modal__title">Recargar fondos</h3>
+                <h3 className="cp-modal__title">Top-Up Client</h3>
                 <p className="cp-modal__sub">
-                  Acreditá saldo en las cuentas de {orgName || orgId}
+                  Transfer funds to {orgName || orgId} from the Distributor
                 </p>
               </div>
               <button
                 type="button"
                 className="cp-modal__close"
-                aria-label="Cerrar"
+                aria-label="Close"
                 onClick={() => setTopupOpen(false)}
               >
                 ×
@@ -1809,7 +1874,7 @@ export function ClientPortalView({
 
             <form className="cp-form" onSubmit={(e) => void handleTopUp(e)}>
               <div className="cp-field">
-                <span className="cp-field__label">Monto a recargar (tADA)</span>
+                <span className="cp-field__label">Amount (tADA)</span>
                 <div className="cp-chip-grid" style={{ marginBottom: 6 }}>
                   {['50', '100', '250', '500'].map((preset) => (
                     <button
@@ -1834,7 +1899,7 @@ export function ClientPortalView({
 
               {advancedMode && (
                 <label className="cp-field">
-                  <span className="cp-field__label">Destino de la recarga</span>
+                  <span className="cp-field__label">Destination Account</span>
                   <select
                     className="cp-input"
                     value={topupTarget}
@@ -1843,28 +1908,36 @@ export function ClientPortalView({
                     }
                   >
                     <option value="split">
-                      Reparto automático ({(10_000 - Number(sponsorShareBps)) / 100}% Principal /{' '}
-                      {Number(sponsorShareBps) / 100}% Comisiones)
+                      Automatic split ({(10_000 - Number(sponsorShareBps)) / 100}% Treasury /{' '}
+                      {Number(sponsorShareBps) / 100}% Sponsor)
                     </option>
-                    <option value="treasury">Solo Cuenta Principal (Treasury)</option>
-                    <option value="sponsor">Solo Cuenta de Comisiones (Sponsor)</option>
+                    <option value="treasury">Treasury Wallet only</option>
+                    <option value="sponsor">Sponsor Wallet only</option>
                   </select>
                 </label>
               )}
 
               <div className="cp-summary-box">
                 <div className="cp-summary-row">
-                  <span>Para nuevas misiones (Cuenta Principal)</span>
+                  <span>→ Treasury Wallet (mission budget)</span>
                   <strong className="cp-num">
                     {formatAdaClean(topupPreviewTreasury.toString())}
                   </strong>
                 </div>
                 <div className="cp-summary-row">
-                  <span>Reserva para comisiones de red</span>
+                  <span>→ Sponsor Wallet (fees &amp; collateral)</span>
                   <strong className="cp-num">
                     {formatAdaClean(topupPreviewSponsor.toString())}
                   </strong>
                 </div>
+                {distributor && (
+                  <div className="cp-summary-row">
+                    <span>Distributor available</span>
+                    <strong className="cp-num">
+                      {formatAdaClean(distributor.confirmedLovelace)}
+                    </strong>
+                  </div>
+                )}
               </div>
 
               {topupError && (
@@ -1879,14 +1952,14 @@ export function ClientPortalView({
                   className="cp-btn cp-btn--subtle"
                   onClick={() => setTopupOpen(false)}
                 >
-                  Cancelar
+                  Cancel
                 </button>
                 <button
                   type="submit"
                   className="cp-btn cp-btn--primary"
                   disabled={topupSubmitting}
                 >
-                  {topupSubmitting ? 'Confirmando…' : 'Confirmar recarga'}
+                  {topupSubmitting ? 'Confirming…' : 'Confirm Top-Up'}
                 </button>
               </div>
             </form>
@@ -1894,12 +1967,14 @@ export function ClientPortalView({
         </div>
       )}
 
-      {/* Modal: Detalle de Movimiento (destino, misión y modo avanzado) */}
+      {/* Modal: Movement Detail */}
       {selectedMovement && (() => {
         const mov = selectedMovement;
-        const explorerTx = mov.txHash ? getCardanoExplorerUrl(network, 'tx', mov.txHash) : null;
+        const explorerTx = mov.txHash
+          ? getCardanoExplorerUrl(effectiveNetwork, 'tx', mov.txHash)
+          : null;
         const explorerDest = mov.recipientAddress
-          ? getCardanoExplorerUrl(network, 'address', mov.recipientAddress)
+          ? getCardanoExplorerUrl(effectiveNetwork, 'address', mov.recipientAddress)
           : null;
         const amountPrefix = mov.direction === 'in' ? '+ ' : mov.direction === 'out' ? '− ' : '';
 
@@ -1908,19 +1983,19 @@ export function ClientPortalView({
             className="cp-modal-backdrop"
             role="dialog"
             aria-modal="true"
-            aria-label="Detalle de movimiento"
+            aria-label="Movement Detail"
             onClick={() => setSelectedMovement(null)}
           >
             <div className="cp-modal" onClick={(e) => e.stopPropagation()}>
               <div className="cp-modal__header">
                 <div>
                   <h3 className="cp-modal__title">{mov.title}</h3>
-                  <p className="cp-modal__sub">{formatDateShortSpanish(mov.timestamp)}</p>
+                  <p className="cp-modal__sub">{formatDateShortEn(mov.timestamp)}</p>
                 </div>
                 <button
                   type="button"
                   className="cp-modal__close"
-                  aria-label="Cerrar"
+                  aria-label="Close"
                   onClick={() => setSelectedMovement(null)}
                 >
                   ×
@@ -1931,7 +2006,7 @@ export function ClientPortalView({
                 <div className="cp-receipt-amount cp-num">
                   {mov.amountLovelace
                     ? `${amountPrefix}${formatAdaClean(mov.amountLovelace)}`
-                    : 'Operación de estructura'}
+                    : 'Mission Structure'}
                 </div>
                 <span className={`cp-pill cp-pill--${mov.statusKind}`}>{mov.statusLabel}</span>
               </div>
@@ -1939,48 +2014,46 @@ export function ClientPortalView({
               <div className="cp-detail-list">
                 {(mov.recipientName || mov.recipientAddress) && (
                   <div className="cp-detail-row">
-                    <span>Hacia dónde salió</span>
+                    <span>Destination</span>
                     <strong>
                       {mov.recipientName ||
                         (detailShowTech && mov.recipientAddress
                           ? truncateMiddle(mov.recipientAddress, 14, 10)
-                          : 'Proveedor autorizado')}
+                          : 'Allowed Vendor')}
                     </strong>
                   </div>
                 )}
                 {(mov.missionPath || mov.missionName) && (
                   <div className="cp-detail-row">
-                    <span>Misión asociada</span>
+                    <span>Mission</span>
                     <strong>{mov.missionPath ?? mov.missionName}</strong>
                   </div>
                 )}
                 {mov.description && (
                   <div className="cp-detail-row">
-                    <span>Detalle</span>
+                    <span>Description</span>
                     <strong>{mov.description}</strong>
                   </div>
                 )}
                 {mov.categoryLabel && (
                   <div className="cp-detail-row">
-                    <span>Categoría</span>
+                    <span>Category</span>
                     <strong>{mov.categoryLabel}</strong>
                   </div>
                 )}
                 {mov.invoiceId && (
                   <div className="cp-detail-row">
-                    <span>Factura</span>
+                    <span>Invoice ID</span>
                     <strong>{mov.invoiceId}</strong>
                   </div>
                 )}
                 {mov.reference && (
                   <div className="cp-detail-row">
-                    <span>Referencia</span>
+                    <span>Reference</span>
                     <strong>{mov.reference}</strong>
                   </div>
                 )}
-                {mov.errorMessage && (
-                  <div className="cp-error-box">{mov.errorMessage}</div>
-                )}
+                {mov.errorMessage && <div className="cp-error-box">{mov.errorMessage}</div>}
               </div>
 
               {!detailShowTech ? (
@@ -1990,13 +2063,13 @@ export function ClientPortalView({
                     className="cp-btn cp-btn--subtle cp-btn--sm"
                     onClick={() => setDetailShowTech(true)}
                   >
-                    Ver datos técnicos (Cardano)
+                    View technical details (Cardano)
                   </button>
                 </div>
               ) : (
                 <div className="cp-tech-drawer" data-testid="cp-movement-tech">
                   <div className="cp-tech-kv">
-                    <span>Transacción en Cardano (TxHash)</span>
+                    <span>Cardano Transaction (TxHash)</span>
                     {mov.txHash ? (
                       <div className="cp-inline-copy">
                         <code>{mov.txHash}</code>
@@ -2007,17 +2080,17 @@ export function ClientPortalView({
                             rel="noreferrer"
                             className="cp-ext-link"
                           >
-                            Ver en Cardanoscan ↗
+                            View on Cardanoscan ↗
                           </a>
                         )}
                       </div>
                     ) : (
-                      <code>Sin hash registrado</code>
+                      <code>No transaction hash recorded</code>
                     )}
                   </div>
                   {mov.recipientAddress && (
                     <div className="cp-tech-kv">
-                      <span>Dirección destino</span>
+                      <span>Recipient Address</span>
                       <div className="cp-inline-copy">
                         <code>{truncateMiddle(mov.recipientAddress, 16, 10)}</code>
                         {explorerDest && (
@@ -2042,13 +2115,13 @@ export function ClientPortalView({
                     )}
                     {mov.feeLovelace && (
                       <div className="cp-tech-kv">
-                        <span>Comisión de red</span>
+                        <span>Network Fee</span>
                         <code>{formatAdaClean(mov.feeLovelace)}</code>
                       </div>
                     )}
                     {mov.publicationState && (
                       <div className="cp-tech-kv">
-                        <span>Metadata CIP-20</span>
+                        <span>CIP-20 Metadata</span>
                         <code>{mov.publicationState}</code>
                       </div>
                     )}
@@ -2062,7 +2135,7 @@ export function ClientPortalView({
                   className="cp-btn cp-btn--primary"
                   onClick={() => setSelectedMovement(null)}
                 >
-                  Listo
+                  Done
                 </button>
               </div>
             </div>
