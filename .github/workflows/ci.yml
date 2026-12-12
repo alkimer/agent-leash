@@ -1,0 +1,193 @@
+# Minimal CI for agent-leash (AL-20 / T15).
+#
+# What a green run proves:
+#   1. the Aiken validators compile and every `aiken check` test passes;
+#   2. `blueprint/plutus.json` is REPRODUCIBLE — rebuilding it from source yields
+#      the committed bytes, so the versioned on-chain → off-chain contract cannot
+#      drift from the validators it claims to describe;
+#   3. `off-chain/src/blueprint.generated.ts` is GENERATED, never versioned by
+#      hand (it is gitignored and reappears after a build);
+#   4. the off-chain package type-checks and its suite passes on the `memory`
+#      network profile, with every version and hash recorded in the job log.
+#
+# Deliberately NOT here: preprod. This workflow never holds a provider key and
+# never spends tADA (`CHAIN_MODE` is pinned to `memory`). The Yaci devnet phase
+# (`CARDANO_INIT_REQUIRE_DEVNET=1 just test`) needs a local node and runs on the
+# maintainers' machines; see devnet/README.md.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  AIKEN_VERSION: v1.1.24
+  JUST_VERSION: 1.59.0
+  # The expected SHA-256 of blueprint/plutus.json. Bump it in the same commit
+  # that changes a validator, so a silent blueprint change cannot pass.
+  EXPECTED_BLUEPRINT_SHA256: 3d417881f70c76e858644a084fb77ad4e4f1d8c0ea64c5a5b748e572d0179799
+  EXPECTED_SCRIPT_HASH: 0dcd746e9d74226b90183715d6db6c9b5fb5e68ef5841e80bb15d6e1
+
+jobs:
+  on-chain:
+    name: on-chain · aiken + blueprint reproducibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install just ${{ env.JUST_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o just.tar.gz \
+            "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf just.tar.gz -C "$HOME/.local/bin" just
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install aiken ${{ env.AIKEN_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o aikup.tar.gz \
+            "https://github.com/aiken-lang/aikup/releases/latest/download/aikup-x86_64-unknown-linux-gnu.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf aikup.tar.gz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          aikup install "${AIKEN_VERSION#v}"
+          echo "$HOME/.aiken/bin" >> "$GITHUB_PATH"
+
+      - name: Record versions
+        run: |
+          set -euo pipefail
+          { aiken --version; just --version; node --version; npm --version; } | tee versions.txt
+
+      # The validator tests themselves (the on-chain component's `test`).
+      - name: aiken check
+        run: just -f on-chain/Justfile test
+
+      # Reproducibility: rebuild the blueprint and compare it byte for byte with
+      # the committed artifact, then pin its hash and the applied script hash.
+      - name: Blueprint is reproducible
+        run: just -f on-chain/Justfile verify-blueprint
+
+      - name: Blueprint matches the expected hashes
+        run: |
+          set -euo pipefail
+          actual="$(sha256sum blueprint/plutus.json | cut -d' ' -f1)"
+          echo "blueprint/plutus.json sha256 = $actual"
+          if [ "$actual" != "$EXPECTED_BLUEPRINT_SHA256" ]; then
+            echo "✗ blueprint hash changed. Expected $EXPECTED_BLUEPRINT_SHA256."
+            echo "  If a validator changed on purpose, update EXPECTED_BLUEPRINT_SHA256 in this workflow."
+            exit 1
+          fi
+          grep -q "$EXPECTED_SCRIPT_HASH" config/devnet.json
+          grep -q "$EXPECTED_SCRIPT_HASH" config/preprod.json
+          echo "✓ applied mission script hash $EXPECTED_SCRIPT_HASH still matches both manifests"
+          echo "$actual  blueprint/plutus.json" > blueprint.sha256
+
+      - name: Working tree is clean after the build
+        run: |
+          set -euo pipefail
+          if ! git diff --exit-code -- blueprint/plutus.json; then
+            echo '✗ the build modified the committed blueprint — it is not reproducible.'
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: on-chain-evidence
+          path: |
+            versions.txt
+            blueprint.sha256
+            blueprint/plutus.json
+
+  off-chain:
+    name: off-chain · typecheck + suite (memory profile)
+    runs-on: ubuntu-latest
+    needs: on-chain
+    env:
+      # Explicit network profile (decision 4: memory | yaci | preprod). `memory`
+      # needs no node and no provider key; an unknown value fails closed.
+      CHAIN_MODE: memory
+      INDEXER_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: off-chain/package-lock.json
+
+      - name: Install just ${{ env.JUST_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o just.tar.gz \
+            "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf just.tar.gz -C "$HOME/.local/bin" just
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: on-chain-evidence
+          path: ci-evidence
+
+      # Consumers read blueprint/plutus.json (golden rule 1); take the exact
+      # bytes the on-chain job verified instead of rebuilding Aiken here.
+      - name: Restore the verified blueprint
+        run: |
+          set -euo pipefail
+          cp ci-evidence/blueprint/plutus.json blueprint/plutus.json
+          sha256sum blueprint/plutus.json
+
+      - name: Install dependencies
+        working-directory: off-chain
+        run: npm ci --no-fund --no-audit
+
+      # Golden rule: blueprint.generated.ts is a build artifact. It must be
+      # gitignored (so it is never hand-maintained) and must be produced by the
+      # build from blueprint/plutus.json.
+      - name: blueprint.generated.ts is generated, not versioned
+        run: |
+          set -euo pipefail
+          if git ls-files --error-unmatch off-chain/src/blueprint.generated.ts >/dev/null 2>&1; then
+            echo "✗ off-chain/src/blueprint.generated.ts is tracked by git; it must be generated."
+            exit 1
+          fi
+          git check-ignore -q off-chain/src/blueprint.generated.ts
+          rm -f off-chain/src/blueprint.generated.ts
+          (cd off-chain && npm run --silent bundle-blueprint)
+          test -s off-chain/src/blueprint.generated.ts
+          grep -q "AUTO-GENERATED" off-chain/src/blueprint.generated.ts
+          echo "✓ regenerated from blueprint/plutus.json by scripts/bundle-blueprint.mjs"
+
+      - name: Typecheck
+        working-directory: off-chain
+        run: npm run typecheck
+
+      - name: Test suite (memory profile)
+        working-directory: off-chain
+        run: npm test
+
+      # Reported, never auto-fixed: `npm audit fix --force` upgrades across major
+      # versions and can break the build. The counts are evidence for T15; the
+      # decision is the maintainers'.
+      - name: Dependency review (report only)
+        working-directory: off-chain
+        continue-on-error: true
+        run: |
+          npm audit --json > ../npm-audit.json || true
+          node -e "
+            const a = require('../npm-audit.json');
+            const v = a.metadata?.vulnerabilities ?? {};
+            console.log('npm audit:', JSON.stringify(v));
+          "
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: off-chain-evidence
+          path: |
+            npm-audit.json

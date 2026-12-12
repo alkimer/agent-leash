@@ -1,6 +1,6 @@
 # C05 — Service Gateway (Cliente x402 v2 oficial)
 
-> Hereda las reglas de [`AGENTS.md`](../../AGENTS.md). Módulo interno del backend (`X402_ENABLED=true`, condicional a compuerta G1x).
+> Hereda las reglas de [`AGENTS.md`](../../../AGENTS.md). Módulo interno del backend (`X402_ENABLED=true`, condicional a compuerta G1x).
 
 ## Responsabilidad y alcance (P1)
 - **Propiedad:** `off-chain/src/services/` (cliente HTTP x402 v2 oficial para consumir proveedores externos como `C08`).

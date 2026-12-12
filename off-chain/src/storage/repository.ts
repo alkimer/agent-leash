@@ -18,16 +18,30 @@ import type {
   Result,
   ServiceState,
 } from '../shared/types.js';
-import { computeRiskExposure, type DetailedRiskExposure } from './exposure.js';
+import {
+  computeRiskExposure,
+  type DetailedRiskExposure,
+  type ExposureOptions,
+} from './exposure.js';
+import {
+  isEncryptedKeyRoot,
+  keyRootCipherRequired,
+  sameSecret,
+  type KeyRootCipher,
+} from './key-roots-crypto.js';
 import {
   acquireLock,
   listLockedKeys,
+  listLocks,
+  reclaimLocks,
   releaseLock,
   releaseLocksForOperation,
+  type AcquireLockOptions,
   type LockKind,
+  type LockReclaimResult,
   type LockRecord,
 } from './locks.js';
-import { applySchema, initDatabase, type SqliteDatabase } from './schema.js';
+import { applySchema, enforceSecretFilePermissions, initDatabase, type SqliteDatabase } from './schema.js';
 
 export type PublicationState =
   | 'NOT_REQUESTED'
@@ -650,11 +664,27 @@ function rowToFeeRecord(row: FeeRecordRow): FeeRecord {
  * SQLite-backed implementation of MissionStorePort with idempotent operation creation,
  * exclusive UTxO/sponsor locks, mission tree projection, and BigInt risk exposure.
  */
+export interface SqliteMissionStoreOptions {
+  /**
+   * AL-03. Cipher for the custody root mnemonics, with its key OUTSIDE this database.
+   * When present, roots are written encrypted and plaintext rows are migrated in place on read.
+   * When absent the store stays compatible with plaintext rows but cannot read encrypted ones.
+   */
+  keyRootCipher?: KeyRootCipher | null;
+  /** Injectable clock (ms) used by exposure and lock leases. */
+  now?: () => number;
+}
+
 export class SqliteMissionStore implements MissionStorePort {
   private readonly database: SqliteDatabase;
   private readonly ownsConnection: boolean;
+  private readonly keyRootCipher: KeyRootCipher | null;
+  private readonly now: () => number;
 
-  constructor(dbPathOrDb: string | SqliteDatabase = process.env.DB_PATH || ':memory:') {
+  constructor(
+    dbPathOrDb: string | SqliteDatabase = process.env.DB_PATH || ':memory:',
+    options: SqliteMissionStoreOptions = {},
+  ) {
     if (typeof dbPathOrDb === 'string') {
       this.database = initDatabase(dbPathOrDb);
       this.ownsConnection = true;
@@ -663,6 +693,13 @@ export class SqliteMissionStore implements MissionStorePort {
       this.database = dbPathOrDb;
       this.ownsConnection = false;
     }
+    this.keyRootCipher = options.keyRootCipher ?? null;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  /** True when the custody roots are protected by a key outside the database (AL-03). */
+  get keyRootsEncrypted(): boolean {
+    return this.keyRootCipher !== null;
   }
 
   get db(): SqliteDatabase {
@@ -1143,16 +1180,36 @@ export class SqliteMissionStore implements MissionStorePort {
   async getRiskExposureSummary(
     network: Network,
     missionIds?: ReadonlySet<MissionId>,
+    options: ExposureOptions = {},
   ): Promise<DetailedRiskExposure> {
-    return computeRiskExposure(this.database, network, missionIds);
+    return computeRiskExposure(this.database, network, missionIds, {
+      nowMs: options.nowMs ?? this.now(),
+    });
   }
 
   acquireLock(
     lockKey: string,
     operationId: string,
     kind?: LockKind,
+    options: AcquireLockOptions = {},
   ): Result<LockRecord> {
-    return acquireLock(this.database, lockKey, operationId, kind);
+    return acquireLock(this.database, lockKey, operationId, kind, {
+      nowMs: options.nowMs ?? this.now(),
+      ...(options.leaseMs !== undefined ? { leaseMs: options.leaseMs } : {}),
+    });
+  }
+
+  /**
+   * AL-08 lease reconciliation: drop locks whose holder settled or whose lease expired, keep the
+   * ones whose transaction may still be on chain (SUBMITTED/UNKNOWN). Safe to call at startup.
+   */
+  reclaimLocks(options: { nowMs?: number } = {}): LockReclaimResult {
+    return reclaimLocks(this.database, { nowMs: options.nowMs ?? this.now() });
+  }
+
+  /** Full lock records (key, holder, lease, scope) for diagnostics. */
+  listLocks(): LockRecord[] {
+    return listLocks(this.database);
   }
 
   releaseLock(
@@ -1705,22 +1762,58 @@ export class SqliteMissionStore implements MissionStorePort {
   }
 
   // ---------------------------------------------------------------------------
-  // Custodial key roots (ADR-001). CRUCIAL PENDING: plaintext in SQLite (see schema.ts).
+  // Custodial key roots (ADR-001 / AL-03).
+  // Stored encrypted when a cipher is configured (key outside the database); plaintext rows from
+  // earlier installations are migrated in place on first read. Never logged, never returned by
+  // the API: only this class and the keyring see a mnemonic.
   // ---------------------------------------------------------------------------
 
-  /** Return the mnemonic of a root, creating it with `generate` the first time (atomic). */
+  /** Decrypt a stored value, failing closed when it is encrypted and no key is configured. */
+  private decodeKeyRoot(network: Network, rootRef: string, stored: string): string {
+    if (!isEncryptedKeyRoot(stored)) {
+      return stored;
+    }
+    if (!this.keyRootCipher) {
+      throw keyRootCipherRequired(network, rootRef);
+    }
+    return this.keyRootCipher.decrypt(network, rootRef, stored);
+  }
+
+  private encodeKeyRoot(network: Network, rootRef: string, mnemonic: string): string {
+    return this.keyRootCipher
+      ? this.keyRootCipher.encrypt(network, rootRef, mnemonic)
+      : mnemonic;
+  }
+
+  /**
+   * Return the mnemonic of a root, creating it with `generate` the first time (atomic).
+   * A plaintext row found while a cipher is configured is re-written encrypted (AL-03 migration).
+   */
   ensureKeyRoot(network: Network, rootRef: string, generate: () => string): string {
     const txn = this.database.transaction((): string => {
       const row = this.database
         .prepare(`SELECT mnemonic FROM key_roots WHERE network = ? AND root_ref = ?`)
         .get(network, rootRef) as { mnemonic: string } | undefined;
-      if (row) return row.mnemonic;
+      if (row) {
+        const plain = this.decodeKeyRoot(network, rootRef, row.mnemonic);
+        if (this.keyRootCipher && !isEncryptedKeyRoot(row.mnemonic)) {
+          this.database
+            .prepare(`UPDATE key_roots SET mnemonic = ? WHERE network = ? AND root_ref = ?`)
+            .run(this.encodeKeyRoot(network, rootRef, plain), network, rootRef);
+        }
+        return plain;
+      }
       const mnemonic = generate();
       this.database
         .prepare(
           `INSERT INTO key_roots (network, root_ref, mnemonic, created_at) VALUES (?, ?, ?, ?)`,
         )
-        .run(network, rootRef, mnemonic, new Date().toISOString());
+        .run(
+          network,
+          rootRef,
+          this.encodeKeyRoot(network, rootRef, mnemonic),
+          new Date().toISOString(),
+        );
       return mnemonic;
     });
     return txn.immediate();
@@ -1731,14 +1824,81 @@ export class SqliteMissionStore implements MissionStorePort {
     const normalized = mnemonic.trim().split(/\s+/).join(' ');
     const existing = this.getKeyRoot(network, rootRef);
     if (existing !== null) {
-      if (existing !== normalized) {
+      if (!sameSecret(existing, normalized)) {
         throw new Error(`Key root '${rootRef}' already exists with a different seed`);
       }
       return;
     }
     this.database
       .prepare(`INSERT INTO key_roots (network, root_ref, mnemonic, created_at) VALUES (?, ?, ?, ?)`)
-      .run(network, rootRef, normalized, new Date().toISOString());
+      .run(
+        network,
+        rootRef,
+        this.encodeKeyRoot(network, rootRef, normalized),
+        new Date().toISOString(),
+      );
+  }
+
+  /**
+   * AL-03 migration: encrypt every plaintext root in place, idempotently. Returns counts only,
+   * never seeds. A no-op when no cipher is configured.
+   */
+  migrateKeyRootsToEncrypted(network?: Network): { encrypted: number; alreadyEncrypted: number } {
+    if (!this.keyRootCipher) {
+      return { encrypted: 0, alreadyEncrypted: 0 };
+    }
+    const rows = (
+      network
+        ? (this.database
+            .prepare(`SELECT network, root_ref, mnemonic FROM key_roots WHERE network = ?`)
+            .all(network) as Array<{ network: string; root_ref: string; mnemonic: string }>)
+        : (this.database
+            .prepare(`SELECT network, root_ref, mnemonic FROM key_roots`)
+            .all() as Array<{ network: string; root_ref: string; mnemonic: string }>)
+    );
+    let encrypted = 0;
+    let alreadyEncrypted = 0;
+    const update = this.database.prepare(
+      `UPDATE key_roots SET mnemonic = ? WHERE network = ? AND root_ref = ?`,
+    );
+    const txn = this.database.transaction(() => {
+      for (const row of rows) {
+        if (isEncryptedKeyRoot(row.mnemonic)) {
+          alreadyEncrypted += 1;
+          continue;
+        }
+        const net = row.network as Network;
+        update.run(
+          this.encodeKeyRoot(net, row.root_ref, row.mnemonic),
+          row.network,
+          row.root_ref,
+        );
+        encrypted += 1;
+      }
+    });
+    txn.immediate();
+    return { encrypted, alreadyEncrypted };
+  }
+
+  /** Inventory of custody roots for a network: references and protection state, never seeds. */
+  keyRootStatus(network: Network): {
+    rootRefs: string[];
+    encrypted: number;
+    plaintext: number;
+  } {
+    const rows = this.database
+      .prepare(`SELECT root_ref, mnemonic FROM key_roots WHERE network = ? ORDER BY root_ref`)
+      .all(network) as Array<{ root_ref: string; mnemonic: string }>;
+    return {
+      rootRefs: rows.map((r) => r.root_ref),
+      encrypted: rows.filter((r) => isEncryptedKeyRoot(r.mnemonic)).length,
+      plaintext: rows.filter((r) => !isEncryptedKeyRoot(r.mnemonic)).length,
+    };
+  }
+
+  /** AL-03: tighten the permissions of the database file (and WAL/SHM) to 0600. */
+  enforceSecretPermissions(dbPath: string): void {
+    enforceSecretFilePermissions(dbPath);
   }
 
   /** Register (idempotently) a real wallet that belongs to Agent-Leash itself. */
@@ -1812,7 +1972,8 @@ export class SqliteMissionStore implements MissionStorePort {
     const row = this.database
       .prepare(`SELECT mnemonic FROM key_roots WHERE network = ? AND root_ref = ?`)
       .get(network, rootRef) as { mnemonic: string } | undefined;
-    return row?.mnemonic ?? null;
+    if (!row) return null;
+    return this.decodeKeyRoot(network, rootRef, row.mnemonic);
   }
 
   // ---------------------------------------------------------------------------
@@ -1963,23 +2124,52 @@ export class SqliteMissionStore implements MissionStorePort {
   }
 
   /** Strictly resolve which organization a mission belongs to from its Treasury/Sponsor addresses. */
+  /**
+   * AL-05 (defence in depth): resolve the owning organization of a mission from its datum
+   * addresses, **failing closed** on any inconsistency instead of returning the first match.
+   *
+   * Returns `null` when the Treasury side and the Sponsor side point at different organizations,
+   * or when either side matches more than one organization. A caller that gets `null` must not
+   * assume ownership.
+   */
   findOrgIdForMission(
     network: Network,
     ownerReturnAddress: Address,
     sponsorAddress: Address,
   ): string | null {
-    const owner = this.database
-      .prepare(
-        `SELECT org_id FROM owner_wallets WHERE network = ? AND return_address = ? LIMIT 1`,
-      )
-      .get(network, ownerReturnAddress) as { org_id: string } | undefined;
-    if (owner) return owner.org_id;
-    const sponsor = this.database
-      .prepare(
-        `SELECT org_id FROM sponsor_wallets WHERE network = ? AND sponsor_address = ? LIMIT 1`,
-      )
-      .get(network, sponsorAddress) as { org_id: string } | undefined;
-    return sponsor?.org_id ?? null;
+    const treasuryOrgs = new Set(
+      (
+        this.database
+          .prepare(
+            `SELECT org_id FROM treasury_wallets WHERE network = ? AND treasury_address = ?
+             UNION
+             SELECT org_id FROM owner_wallets WHERE network = ? AND return_address = ?`,
+          )
+          .all(network, ownerReturnAddress, network, ownerReturnAddress) as Array<{
+          org_id: string;
+        }>
+      ).map((r) => r.org_id),
+    );
+    const sponsorOrgs = new Set(
+      (
+        this.database
+          .prepare(`SELECT org_id FROM sponsor_wallets WHERE network = ? AND sponsor_address = ?`)
+          .all(network, sponsorAddress) as Array<{ org_id: string }>
+      ).map((r) => r.org_id),
+    );
+
+    // Ambiguous on either side: two clients cannot share a Treasury or a Sponsor address.
+    if (treasuryOrgs.size > 1 || sponsorOrgs.size > 1) {
+      return null;
+    }
+    const treasuryOrg = treasuryOrgs.values().next().value ?? null;
+    const sponsorOrg = sponsorOrgs.values().next().value ?? null;
+
+    if (treasuryOrg && sponsorOrg) {
+      // Both wallets registered: they must belong to the same client.
+      return treasuryOrg === sponsorOrg ? treasuryOrg : null;
+    }
+    return treasuryOrg ?? sponsorOrg ?? null;
   }
 
   /**

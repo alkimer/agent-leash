@@ -1,6 +1,6 @@
 # C00 — Contratos de interfaz y tipos compartidos
 
-> Hereda las reglas de [`AGENTS.md`](../../AGENTS.md). Este módulo define el contrato único off-chain que consumen C02–C09.
+> Hereda las reglas de [`AGENTS.md`](../../../AGENTS.md). Este módulo define el contrato único off-chain que consumen C02–C09.
 
 ## Responsabilidad y alcance (P0)
 - **Propiedad:** `off-chain/src/shared/` (esquemas Zod, tipos TypeScript, codecs compartidos, catálogo de errores, interfaces de puertos como `ChainPort`), manifiestos públicos en `config/` (`devnet.json`, `preprod.json`) y documentación de contratos en `docs/abi/` y `docs/design/`.

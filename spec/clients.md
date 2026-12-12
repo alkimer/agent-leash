@@ -21,7 +21,7 @@ Agent-Leash crea y custodia las wallets de cada cliente y entrega **credenciales
 |---|---|---|
 | **Operador Agent-Leash (admin)** | `API_AUTH_TOKEN` (bearer). En preprod es **obligatorio**: si no está configurado, el server genera uno en `data/private/<red>/admin-api-token`. Solo en `memory`/`devnet` sin token la API corre abierta (dev local). El dashboard local no lo pide: el proxy de Vite lo agrega solo (MVP). | Todo: alta/archivo de clientes, recargas, Distributor, config. |
 | **Cliente** (ej. FRAVEGA) | `TOKEN_CLIENTE` (`al_cli_…`), uno activo por cliente. | Su organización: wallets (`/api/client/*`), crear/cerrar misiones, rotar/revocar tokens de misión, operaciones, fees, y MCP de cliente (`create_mission`, `list_missions`, `close_mission`, `revoke_mission_token`, `get_balance`). |
-| **Misión** | `TOKEN_MISSION` (`al_msn_…`), uno activo por misión. | Lectura de *su* misión y descendientes; `pay`, `delegate` y `purchase` únicamente sobre *su* misión; MCP de misión (`get_mission`, `pay`, `delegate_budget`, `get_operation`). Vence con `expiry_ms` y se revoca al hacer `Close`. |
+| **Misión** | `TOKEN_MISSION` (`al_msn_…`), uno activo por misión. | Lectura de *su* misión y descendientes; `pay`, `delegate`, `purchase` y **`close` (autocierre)** únicamente sobre *su* misión; MCP de misión (`get_mission`, `pay`, `delegate_budget`, `close_mission`, `get_operation`). No puede cerrar su padre, sus hijas ni ninguna otra misión. Vence con `expiry_ms` y se revoca al confirmarse el `Close` de *su* misión. |
 | **Agente (legacy ADR-001)** | `al_agt_…` (compatibilidad). | Misiones asignadas a su `agent_pkh`. |
 
 - Los tokens son aleatorios (192 bits), se muestran **una sola vez** al emitirlos y se guardan
@@ -50,8 +50,24 @@ mueven por la API y firma Agent-Leash.
   por cada misión hija y devuelve un `TOKEN_MISSION` (`al_msn_…`) distinto por cada hija.
 - **Rotación / Revocación sin tocar la cadena**: `POST /api/missions/:id/token` rota el `TOKEN_MISSION`;
   `POST /api/missions/:id/token/revoke` lo revoca de inmediato.
-- **Cierre** (`POST /api/missions/:id/close`, admin o cliente): devuelve los fondos a la Treasury y
-  revoca automáticamente el `TOKEN_MISSION`.
+- **Cierre** (`POST /api/missions/:id/close`, admin, cliente **o el propio `TOKEN_MISSION` de esa
+  misión — autocierre, [ADR-003](../docs/adr/ADR-003-autocierre-de-mision.md) §2.1**): devuelve los
+  fondos a la Treasury y revoca el `TOKEN_MISSION` de esa misión al confirmarse el cierre.
+  - El alcance de un cierre es **exactamente una misión**: no recorre descendientes. Cerrar la raíz
+    **no** cierra sus hijas, que conservan estado `ACTIVE`, saldo, token y credencial, y se cierran
+    individualmente (ADR-003 §2.2). Esto es una propiedad del contrato, no una limitación de la
+    implementación: el validador admite un solo input de misión por transición, de modo que un
+    cierre en cascada nunca podría ser atómico (`on-chain/lib/mission/accounting.ak:89`, prueba
+    `close_fails_with_parent_and_child_in_one_transaction`).
+  - El destino del remanente **no es elegible por el solicitante**: el validador exige que vaya al
+    `owner_return_address` del datum, es decir la Treasury del cliente, y rechaza cualquier
+    redirección o reparto (`on-chain/lib/mission/accounting.ak:367–381`, pruebas
+    `close_fails_when_remainder_is_redirected` y
+    `close_fails_when_remainder_is_split_with_a_third_party`). La garantía de ADR-003 §2.3 es
+    **on-chain**, no sólo del esquema de la API. Ver
+    [`mission.md`](mission.md#close-self-close-and-the-destination-of-the-funds).
+  - La revocación exige evidencia del cierre (quema del token y retorno de fondos); la ausencia de
+    información del indexador no es prueba de cierre (ADR-003 §2.4).
 - **Archivo** (`POST /api/orgs/:orgId/archive`, admin) — no hay borrado físico:
   - bloqueado (`409 ORG_ARCHIVE_BLOCKED`) si hay misiones activas (primero hay que cerrarlas);
   - bloqueado si Treasury o Sponsor tienen saldo o no se pudo verificar, salvo `force: true`;
@@ -70,7 +86,7 @@ Demeter y espera la confirmación antes de marcar la operación `CONFIRMED`:
 | CreateRoot | Treasury + Sponsor | `owner_return_address` es siempre la Treasury del cliente |
 | Delegate | clave de la misión padre + Sponsor | cada hija recibe una clave HD nueva de `hd-agent-v1` |
 | Pay | clave de la misión + Sponsor | se valida whitelist, tope, saldo y vencimiento antes de construir |
-| Close (sponsored) | Treasury + Sponsor | los fondos vuelven a la Treasury (`owner_return_address`) |
+| Close (sponsored) | Treasury + Sponsor | los fondos vuelven a la Treasury (`owner_return_address`). El validador exige la firma de la **Treasury** (`owner_pkh`); la del Sponsor no es exigida por el contrato, se incluye porque aporta fee y colateral. La clave de la misión (`agent_pkh`) **no** puede cerrar en cadena: el autocierre de ADR-003 es una decisión de autorización de la API, que firma con la Treasury custodiada. |
 | Recarga (`POST /api/admin/test-topups`) | Distributor | `totalLovelace` se reparte 90% Treasury / 10% Sponsor (`topup_sponsor_share_bps`, default `1000`) |
 
 ## Inventario de billeteras reales
@@ -90,7 +106,14 @@ Toda billetera real vive en la base con su semilla y su titular (`custody_wallet
 - CLI-06: en preprod ninguna operación se registra como confirmada sin una tx confirmada en la cadena.
 - CLI-07: toda billetera real creada o usada por Agent-Leash está en `custody_wallets`, asignada a Agent-Leash o a un cliente.
 - CLI-08: en preprod la API no expone nada simulado: ni clientes con claves simuladas, ni sus misiones, operaciones, exposición o agentes.
-- CLI-09: un `TOKEN_MISSION` solo puede ejecutar `pay`/`delegate` sobre su propia misión, vence con `expiry_ms` y se revoca automáticamente al confirmarse `Close`.
+- CLI-09: un `TOKEN_MISSION` solo puede ejecutar `pay`, `delegate` y `close` sobre **su propia**
+  misión (autocierre, ADR-003 §2.1); no puede cerrar su padre, sus hijas ni una misión de otra
+  organización. Vence con `expiry_ms` y se revoca al confirmarse el `Close` de su misión.
+- CLI-10: el alcance de un cierre es exactamente una misión. Cerrar la raíz no modifica el estado,
+  el saldo ni las credenciales de sus hijas (ADR-003 §2.2).
+- CLI-11: ningún principal puede alterar el destino del remanente de un cierre. El destino es el
+  `owner_return_address` del datum y lo impone el validador, además del esquema `strict` de la API
+  (ADR-003 §2.3).
 
 Cubierto por `off-chain/src/api/orgs.test.ts`, `off-chain/src/api/real-engine.test.ts`,
 `off-chain/src/mcp/http.test.ts`, `off-chain/tests/integration/mcp.test.ts` y `off-chain/src/chain/custody.test.ts`.

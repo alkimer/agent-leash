@@ -2,7 +2,7 @@
 
 **Plazo de cierre:** 13/12/2026 · 15:00 ART (18:00 UTC)  
 **Fuente de diseño:** `../documentacion/idea/Agent-Leash_MVP_Diseno.md` (v1.1)  
-**Regla base:** Cada módulo trabaja sobre su propia carpeta y rama leyendo su `CLAUDE.md` local y [`AGENTS.md`](../../AGENTS.md). Ningún componente importa código interno de otro; todo se compone vía `blueprint/plutus.json`, `off-chain/src/shared/` y `.env`.
+**Regla base:** Cada módulo trabaja sobre su propia carpeta y rama leyendo su `CLAUDE.md` local y [`AGENTS.md`](../AGENTS.md). Ningún componente importa código interno de otro; todo se compone vía `blueprint/plutus.json`, `off-chain/src/shared/` y `.env`.
 
 ---
 

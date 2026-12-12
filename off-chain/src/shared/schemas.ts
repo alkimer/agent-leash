@@ -198,6 +198,44 @@ export const ChildRequestSchema = z
   })
   .strict();
 
+/**
+ * AL-35 — operational ceiling on the execution budget of one Delegate transaction.
+ *
+ * The validator's own invariants (1..4 children, <= 16 recipients each, depth <= 4) are
+ * enforced on-chain and are NOT changed here. What the schemas allowed, though, was any
+ * *combination* of them, and the widest ones do not fit in a Cardano transaction.
+ *
+ * Measurement (Contract front, 12/12/2026) against the live preprod protocol parameters of
+ * epoch 331 (`max_tx_ex_mem` 17,500,000 / `max_tx_ex_steps` 10,000,000,000), expressed as a
+ * percentage of the per-transaction budget. Cost tracks the TOTAL number of recipients across
+ * all children (Σ recipients):
+ *
+ *   | Delegate shape      | Σ recipients | memory | CPU   |
+ *   |---------------------|-------------:|-------:|------:|
+ *   | 4 children x 1      |            4 |  30.3% | 19.9% |
+ *   | 1 child   x 16      |           16 |  37.6% | 29.6% |
+ *   | 4 children x 8      |           32 |  57.9% | 43.2% |
+ *   | 2 children x 16     |           32 |  60.0% | 50.2% |
+ *   | 4 children x 16     |           64 | 105.3% | 91.6% |  <- cannot be executed
+ *
+ * The 4x16 shape was accepted by the API, built, signed and only then rejected by the ledger:
+ * an opaque, late failure that costs the caller a round trip and a sponsor fee. It is now
+ * refused up front, before the transaction is assembled.
+ *
+ * The ceiling is Σ recipients <= 32, which keeps the worst accepted shape near 60% of the
+ * memory budget. That headroom is deliberate: the measurement comes from the Aiken harness,
+ * which does NOT model `ScriptContext` deserialization, so real on-chain cost can be higher
+ * than measured. Do not raise this number without a measurement on a real ledger.
+ */
+export const MAX_DELEGATE_TOTAL_RECIPIENTS = 32;
+
+/** Total recipients across every child of a delegation (the cost driver measured above). */
+export function totalDelegateRecipients(
+  children: ReadonlyArray<{ policy: { recipients: ReadonlyArray<unknown> } }>,
+): number {
+  return children.reduce((acc, child) => acc + child.policy.recipients.length, 0);
+}
+
 /** Atomic delegation request schema (1 to 4 children). */
 export const DelegateRequestSchema = z
   .object({
@@ -205,7 +243,21 @@ export const DelegateRequestSchema = z
     children: z.array(ChildRequestSchema).min(1).max(4),
     details: OperationDetailsSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    const total = totalDelegateRecipients(val.children);
+    if (total > MAX_DELEGATE_TOTAL_RECIPIENTS) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['children'],
+        message:
+          `this delegation adds up to ${total} recipients across ${val.children.length} ` +
+          `child mission(s), and at most ${MAX_DELEGATE_TOTAL_RECIPIENTS} fit in one ` +
+          'transaction execution budget (AL-35). Split it into several delegations, or ' +
+          'narrow the recipient lists of the children.',
+      });
+    }
+  });
 
 /** Direct agent payment request schema. */
 export const PayRequestSchema = z

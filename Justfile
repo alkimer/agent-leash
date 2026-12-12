@@ -33,6 +33,24 @@ test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
     @just -f devnet/Justfile test
 
+# --- Delivery: single start command (RT-11) ---
+# The hackathon asks for ONE documented start command from the repo root, so
+# this is a deliberate, documented exception to the scaffold rule "no top-level
+# dev target" (AGENTS.md · Golden rules 4). It prepares backend + frontend
+# dependencies, generates the blueprint module (off-chain/src/blueprint.generated.ts,
+# a build artifact that is not in Git), validates the chain mode and only then
+# reports the API and the dashboard as available. See README.md · Quick start.
+frontend:
+    @./dev.sh start
+
+# Stop only the processes `just frontend` started (never foreign ones).
+frontend-stop:
+    @./dev.sh stop
+
+# Report what is running and which network the API announces.
+frontend-status:
+    @./dev.sh status
+
 # --- Aggregate tasks ---
 build: build-on-chain build-off-chain
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'

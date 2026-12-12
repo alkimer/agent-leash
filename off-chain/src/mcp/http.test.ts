@@ -50,6 +50,10 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
     expect((await fetch(`${url}/mcp`, { method: 'GET' })).status).toBe(405);
   });
 
+  // Catalogue aligned with the REST authorization matrix (ADR-003 + decision 6 of 12/12/2026):
+  // a mission token reads its own subtree, pays, delegates and may close ITS OWN mission
+  // (ADR-003 §2.1 — REST binds the close target to the token identity). Client/admin tools and
+  // the disabled features (`purchase_service`, `consolidate_treasury`) are never offered.
   it('serves mission tools to a TOKEN_MISSION client and excludes client/admin tools', async () => {
     const client = new Client({ name: 'test-mission-agent', version: '0.0.1' });
     await client.connect(
@@ -73,6 +77,7 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
       'rotate_mission_token',
       'get_balance',
       'consolidate_treasury',
+      'purchase_service',
       'sign_arbitrary_tx',
     ]) {
       expect(tools).not.toContain(forbidden);
@@ -98,9 +103,11 @@ describe('C06 MCP over Streamable HTTP (remote connector)', () => {
     expect(tools).toContain('revoke_mission_token');
     expect(tools).toContain('rotate_mission_token');
     expect(tools).toContain('get_balance');
-    expect(tools).toContain('consolidate_treasury');
     expect(tools).toContain('list_operations');
     expect(tools).toContain('list_providers');
+    // Disabled for this delivery (decision 6 of 12/12/2026): never advertised as operative.
+    expect(tools).not.toContain('consolidate_treasury');
+    expect(tools).not.toContain('purchase_service');
     expect(tools).not.toContain('sign_arbitrary_tx');
     await client.close();
   });

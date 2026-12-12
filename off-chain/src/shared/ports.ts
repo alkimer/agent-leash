@@ -76,19 +76,41 @@ export interface ChainPort {
   getConfirmedTx(hash: string): Promise<ConfirmedTx | null>;
 }
 
-/** Aggregated financial risk exposure across observed active missions without double counting. */
+/**
+ * Aggregated financial risk exposure across observed active missions without double counting.
+ *
+ * AL-32: four distinct magnitudes, never interchangeable (all in lovelace, BigInt arithmetic):
+ *   - `reserved`           locked inside the mission UTxO (includes the min-UTxO continuation).
+ *   - `availableNow`       what can still be spent **with the current clock**; 0 once expired.
+ *   - `maxSinglePayment`   ceiling of ONE payment = min(policy.maxPayment, availableNow); 0 once expired.
+ *   - `expiredRecoverable` reserved balance of expired missions, pending a Close that returns it.
+ * `spendable` is kept for backwards compatibility and ignores the expiry; prefer `availableNow`.
+ */
 export interface RiskExposureSummary {
   network: Network;
   observedAt: string;
+  /** Milliseconds of the clock used to decide what is expired (injectable for tests). */
+  observedAtMs?: number;
   totalReserved: Lovelace;
+  /** Expiry-blind sum, kept for compatibility. Use `totalAvailableNow`. */
   totalSpendable: Lovelace;
+  /** Sum of `availableNow` over non-expired active missions. */
+  totalAvailableNow?: Lovelace;
+  /** Sum of `reserved` over expired active missions (pending recovery by Close). */
+  totalExpiredRecoverable?: Lovelace;
   activeMissionCount: number;
+  expiredMissionCount?: number;
   byAgent: Array<{
     agentPkh: KeyHash;
     agentId?: string;
     reserved: Lovelace;
     maxSinglePayment: Lovelace;
     missionCount: number;
+    /** Sum of the agent's non-expired mission balances. */
+    availableNow?: Lovelace;
+    /** Sum of the agent's expired mission balances, pending recovery. */
+    expiredRecoverable?: Lovelace;
+    expiredMissionCount?: number;
   }>;
   byMission?: Array<{
     missionId: MissionId;
@@ -100,6 +122,9 @@ export interface RiskExposureSummary {
     maxPayment: Lovelace;
     maxSinglePayment: Lovelace;
     expiryMs: number;
+    availableNow?: Lovelace;
+    expiredRecoverable?: Lovelace;
+    expired?: boolean;
   }>;
   assumptions: string[];
 }

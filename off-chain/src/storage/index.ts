@@ -1,21 +1,78 @@
-export { applySchema, initDatabase, type SqliteDatabase } from './schema.js';
 export {
+  applySchema,
+  enforceSecretFilePermissions,
+  initDatabase,
+  type SqliteDatabase,
+} from './schema.js';
+export {
+  DEFAULT_DB_RELATIVE_PATH,
+  EPHEMERAL_DB_PATH,
+  defaultDbPath,
+  ensureUsableDbFile,
+  inspectKeyRootInstallation,
+  repositoryRoot,
+  resolveCustodyStorage,
+  resolveDbPath,
+  type CustodyStorageDecision,
+  type DbPathKind,
+  type KeyRootInstallState,
+  type KeyRootInstallation,
+  type ResolvedDbPath,
+} from './db-path.js';
+export {
+  KEY_ROOT_CIPHER_PREFIX,
+  createKeyRootCipher,
+  isEncryptedKeyRoot,
+  keyRootCipherRequired,
+  loadKeyRootCipher,
+  type KeyRootCipher,
+  type KeyRootCipherEnv,
+} from './key-roots-crypto.js';
+export {
+  DEFAULT_LOCK_LEASE_MS,
+  SETTLED_PAYMENT_STATES,
+  UNCERTAIN_PAYMENT_STATES,
   acquireLock,
   getLock,
   listLockedKeys,
+  listLocks,
+  orgLockKey,
+  reclaimLocks,
   releaseLock,
   releaseLocksForOperation,
+  type AcquireLockOptions,
   type LockKind,
+  type LockReclaimResult,
   type LockRecord,
 } from './locks.js';
+export { OrgSerialQueue, type OrgQueueStats, type OrgSerialQueueOptions } from './org-queue.js';
+export {
+  openCustodyStore,
+  type OpenCustodyStoreParams,
+  type OpenedCustodyStore,
+} from './open-store.js';
+export {
+  SPONSOR_COLLATERAL_LOVELACE,
+  SPONSOR_MIN_FEE_UTXO_LOVELACE,
+  SPONSOR_MIN_OPERABLE_LOVELACE,
+  assessSponsorLiquidity,
+  minOperableSponsorLovelace,
+  minTopUpForOperableSponsor,
+  type SponsorLiquidityAssessment,
+  type SponsorLiquidityReason,
+  type SponsorLiquidityThresholds,
+} from './sponsor-liquidity.js';
 export {
   computeRiskExposure,
+  type AgentExposure,
   type DetailedRiskExposure,
+  type ExposureOptions,
   type MissionExposure,
   type RootExposure,
 } from './exposure.js';
 export {
   SqliteMissionStore,
+  type SqliteMissionStoreOptions,
   type AgentRecord,
   type ClientTreasuryRecord,
   type CustodyWalletRecord,

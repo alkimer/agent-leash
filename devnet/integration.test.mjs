@@ -125,6 +125,29 @@ async function main() {
       fail("../blueprint/plutus.json has no validators.");
     }
     pass(`Blueprint loaded: ${validators.length} validator(s) ready to deploy against the devnet.`);
+
+    // AL-20: this smoke test only proves the devnet SEAM. The scaffold's GiftCard
+    // example is not a substitute for the project's own validator, so in strict
+    // mode the blueprint must actually carry `mission`. The journey itself is
+    // T22 (off-chain/tests/e2e/mission-yaci.test.ts), which scripts/devnet-test.sh
+    // requires to have run.
+    const missionValidators = validators.filter((v) =>
+      typeof v.title === "string" && v.title.startsWith("mission.mission."),
+    );
+    if (missionValidators.length > 0) {
+      pass(`Protocol validator present: ${missionValidators.map((v) => v.title).join(", ")}.`);
+    } else if (requireDevnet) {
+      fail(
+        "The blueprint carries no 'mission.mission.*' validator. The GiftCard example alone " +
+          "does not satisfy CARDANO_INIT_REQUIRE_DEVNET — build the project's own on-chain component.",
+      );
+    } else {
+      skip("No 'mission.mission.*' validator in the blueprint (only the scaffold example).");
+    }
+  } else if (requireDevnet) {
+    fail(
+      "No ../blueprint/plutus.json, but CARDANO_INIT_REQUIRE_DEVNET is set — run `just build` first.",
+    );
   } else {
     skip("No ../blueprint/plutus.json yet — build the on-chain component to deploy against the devnet.");
   }

@@ -2,6 +2,11 @@
 
 Instrucciones para instalar todas las dependencias y ejecutar **Agent-Leash** en tu máquina local (probado en Linux).
 
+> **¿Solo querés arrancarlo?** Desde la raíz del repositorio alcanza con **`just frontend`**:
+> instala las dependencias de backend y frontend, genera el blueprint, valida la red y levanta
+> la API y el dashboard. Las secciones 1–3 de esta guía son los requisitos previos; la 4 y la 5
+> las hace ese comando por vos. Ver [README](../README.md#quick-start--one-command-rt-11).
+
 ---
 
 ## 1. Herramientas base del sistema
@@ -91,12 +96,23 @@ DEPLOYMENT_MANIFEST=./config/devnet.json
 
 HOST=127.0.0.1
 PORT=3001
-DB_PATH=/ruta/absoluta/a/agent-leash/data/agent-leash.sqlite
+WEB_HOST=127.0.0.1
+WEB_PORT=5173
+DB_PATH=./data/agent-leash.sqlite
 
 X402_ENABLED=false
 ```
 
+El servidor lee **`HOST` / `PORT`** (no `API_HOST` / `API_PORT`); `dev.sh` y el proxy de Vite
+leen esas mismas dos claves, así que lanzador, servidor y proxy quedan alineados. `DB_PATH` es
+la **única** fuente de la ubicación de la base: `db-snapshot.sh` resuelve esa misma clave, de
+modo que no hay dos rutas distintas. Es relativa a la raíz del repositorio.
+
 *(Si prefieres no persistir en disco durante pruebas rápidas, usa `DB_PATH=:memory:`.)*
+
+`CHAIN_MODE` admite exactamente tres etiquetas: `memory` (simulador), `yaci` (DevNet local;
+el código todavía acepta el alias histórico `devnet`) y `preprod`. Cualquier otro valor
+**aborta el arranque**: nunca cae al simulador en silencio. `mainnet` está prohibido.
 
 ---
 
@@ -104,7 +120,7 @@ X402_ENABLED=false
 
 | Herramienta | Para qué sirve | Cómo instalar / configurar |
 |---|---|---|
-| **`just`** | Ejecutar las recetas del `Justfile` raíz (`just build`, `just test`, `just clean`) | `cargo install just` o `sudo apt install just` (o `brew install just`) |
+| **`just`** | Ejecutar las recetas del `Justfile` raíz (`just frontend`, `just build`, `just test`, `just clean`) | `cargo install just` o `sudo apt install just` (o `brew install just`) |
 | **Yaci DevKit** | Levantar una DevNet local de Cardano real (`devnet/`) | Requiere Docker y seguir [devkit.yaci.xyz](https://devkit.yaci.xyz) (`npm i -g @bloxbean/yaci-devkit`) |
 | **Demeter (`demeter.run`)** | Conectar a Cardano `preprod` sin nodo propio (Blockfrost API / Ogmios / Kupo) | Crear proyecto en [console.demeter.run](https://console.demeter.run), activar `preprod` y colocar `INDEXER_URL` + `DEMETER_API_KEY` en `.env` |
 | **Wallet CIP-30** | *Solo herramienta de desarrollo* (ver o mover tADA de las billeteras de prueba). Con el modelo custodio ([ADR-001](adr/ADR-001-modelo-custodio.md)) los clientes **no** usan billetera: la app firma `CreateRoot` / `Close` | Opcional: extensión **Lace**, **Eternl** o **Vespr** en modo **Preprod** |
@@ -121,7 +137,9 @@ X402_ENABLED=false
    aiken build
    cp -f plutus.json ../blueprint/plutus.json
    ```
-   Esperado: `24 checks, 0 errors, 0 warnings`.
+   Esperado: `0 errors, 0 warnings`. Equivalente desde la raíz: `just build-on-chain`, que
+   además deja el blueprint en `blueprint/plutus.json`. El `plutus.json` versionado es
+   **reproducible**: recompilarlo da el mismo archivo (`sha256 3d417881…79799`).
 
 2. **TypeScript, Tests unitarios/integración y CLI (`off-chain/`):**
    ```bash
@@ -131,7 +149,10 @@ X402_ENABLED=false
    npm test
    npx tsx src/cli/demo.ts
    ```
-   Esperado: `npm test` pasa `15` archivos (`63` tests; `1` del scaffold Yaci omitido si no hay DevNet activa) y `demo.ts` finaliza con exit code `0`.
+   Medido el 12/12/2026 sobre un clon limpio de la línea de base de la auditoría
+   (`node v24.13.1`, `aiken v1.1.24+bacbeb3`): `npm run typecheck` sin errores, `demo.ts` con
+   exit code `0`, y `npx vitest run` con **4 fallos / 78 aprobados / 1 omitido** sobre 21
+   archivos. Los cuatro fallos son conocidos y están en remediación; no los tomes como éxito.
 
 3. **Build del Dashboard (`off-chain/frontend/`):**
    ```bash
@@ -143,15 +164,37 @@ X402_ENABLED=false
 
 ## 8. Cómo levantar la aplicación en local
 
-- **Terminal 1 — API REST (`http://127.0.0.1:3001`):**
-  ```bash
-  cd agent-leash/off-chain
-  npx tsx src/api/server.ts
-  ```
-- **Terminal 2 — Dashboard Web (`http://127.0.0.1:5173`):**
-  ```bash
-  cd agent-leash/off-chain/frontend
-  npm run dev
-  ```
-- **Host MCP `stdio` (opcional, para agentes LLM):**
-  Apuntar tu cliente MCP a `node /ruta/absoluta/a/agent-leash/off-chain/dist/mcp/index.js` con `AGENT_LEASH_API_URL=http://127.0.0.1:3001/api`.
+**Forma recomendada — un solo comando desde la raíz:**
+
+```bash
+just frontend          # prepara todo y levanta API + dashboard
+just frontend-status   # qué está corriendo y en qué red
+just frontend-stop     # detiene SOLO lo que arrancó este comando
+```
+
+Puertos: `PORT=` para la API, `WEB_PORT=` para el dashboard. Si un puerto está ocupado por un
+proceso ajeno, el comando **aborta e informa el PID**; no mata nada que no haya arrancado él.
+Logs en `logs/api.log` y `logs/frontend.log`.
+
+**Arranque manual (si querés los procesos por separado).** Antes hay que generar el módulo del
+blueprint, que es un artefacto y no está en Git: sin él, `src/chain/codec.ts` no resuelve su
+importación y el servidor termina con `ERR_MODULE_NOT_FOUND`.
+
+```bash
+cd agent-leash/off-chain && npm run bundle-blueprint     # genera src/blueprint.generated.ts
+
+# Terminal 1 — API REST (http://127.0.0.1:3001)
+cd agent-leash/off-chain && npx tsx src/api/server.ts
+
+# Terminal 2 — Dashboard Web (http://127.0.0.1:5173)
+cd agent-leash/off-chain/frontend && npm run dev
+```
+
+- **Host MCP `stdio` (opcional, para agentes LLM):** apuntar tu cliente MCP a
+  `node <ruta-del-repo>/off-chain/dist/mcp/index.js` (hace falta `npm run build` antes) con
+  `AGENT_LEASH_API_URL=http://127.0.0.1:3001/api`.
+
+> **Acceso.** En `memory`/`devnet` la API corre abierta para desarrollo local. En `preprod`
+> exige token admin y **el proxy de Vite ya no lo agrega solo**: un visitante anónimo no
+> obtiene privilegios de escritura (hallazgo AL-01). Ver
+> [`deploy-vps.md`](deploy-vps.md#acceso-autenticado).

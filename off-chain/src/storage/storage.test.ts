@@ -255,12 +255,18 @@ describe('C03 SQLite Storage, Locks & Risk Exposure', () => {
     expect(exposure.totalReserved).toBe('100000000'); // 70M + 30M, no double counting
     expect(exposure.totalSpendable).toBe('96000000'); // 68M + 28M
     expect(exposure.byAgent).toHaveLength(2);
+    // AL-32: byRoot now reports the four distinct magnitudes. With no expired mission in
+    // this fixture, `availableNow` equals the expiry-blind `spendable`; they diverge once a
+    // mission expires (then availableNow -> 0 and expiredRecoverable holds the reserved).
     expect(exposure.byRoot).toEqual([
       {
         rootId,
         reserved: '100000000',
         spendable: '96000000',
+        availableNow: '96000000',
+        expiredRecoverable: '0',
         activeMissionCount: 2,
+        expiredMissionCount: 0,
       },
     ]);
 

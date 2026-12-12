@@ -8,6 +8,29 @@ build:
 test:
     @aiken check
 
+# Reproducibility gate for the on-chain → off-chain contract (AL-20, T15).
+#
+# `blueprint/plutus.json` is a build artifact that is nevertheless versioned,
+# because every consumer binds to its script hashes and parameter shapes. This
+# recipe rebuilds it and compares it BYTE FOR BYTE with the committed copy, so a
+# validator change that was never rebuilt — or a hand-edited blueprint — fails
+# instead of drifting silently. The CI workflow runs it on every push.
+verify-blueprint:
+    @mkdir -p build
+    @test -f ../blueprint/plutus.json || { echo '✗ ../blueprint/plutus.json is missing — run `just build` first.'; exit 1; }
+    @cp -f ../blueprint/plutus.json build/plutus.committed.json
+    @aiken build >/dev/null
+    @cp -f plutus.json ../blueprint/plutus.json
+    @if cmp -s build/plutus.committed.json ../blueprint/plutus.json; then \
+        echo "✓ blueprint reproducible — sha256 $(sha256sum ../blueprint/plutus.json | cut -d' ' -f1)"; \
+     else \
+        echo "✗ blueprint is NOT reproducible:"; \
+        echo "    committed sha256: $(sha256sum build/plutus.committed.json | cut -d' ' -f1)"; \
+        echo "    rebuilt   sha256: $(sha256sum ../blueprint/plutus.json | cut -d' ' -f1)"; \
+        cp -f build/plutus.committed.json ../blueprint/plutus.json; \
+        exit 1; \
+     fi
+
 clean:
     @rm -rf build/
     @rm -f plutus.json

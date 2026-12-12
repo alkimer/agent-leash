@@ -1,10 +1,12 @@
 /**
- * C02 Mesh Codec — Plutus V3 Data (Constr) encoders and script/ID helpers
- * matching `on-chain/lib/mission/types.ak` and `on-chain/lib/mission/identity.ak`.
+ * C02 Mesh Codec — Plutus V3 Data (Constr) encoders, network-aware address validation
+ * and ID helpers matching `on-chain/lib/mission/types.ak` and `.../identity.ak`.
+ *
+ * The applied mission script itself lives in `./codec.ts` (see `getAppliedMissionScript`),
+ * so the blueprint stays the single source of script hash / policy id / address.
  */
 
 import {
-  applyParamsToScript,
   deserializeAddress,
   deserializeDatum,
   mConStr0,
@@ -13,47 +15,80 @@ import {
   mPubKeyAddress,
   mScriptAddress,
   resolveDataHash,
-  resolveScriptHash,
   serializeAddressObj,
-  serializePlutusScript,
   SLOT_CONFIG_NETWORK,
   unixTimeToEnclosingSlot,
   type Data,
 } from '@meshsdk/core';
-import type { Address, KeyHash, Lovelace, MissionId, OutRef } from '../shared/index.js';
-import { loadBlueprint, type MissionDatum } from './codec.js';
-
-export interface AppliedMissionScript {
-  scriptCbor: string;
-  scriptHash: string;
-  policyId: string;
-  scriptAddress: Address;
-}
+import {
+  ErrorCodes,
+  errCode,
+  ok,
+  type Address,
+  type KeyHash,
+  type Lovelace,
+  type MissionId,
+  type OutRef,
+  type Result,
+} from '../shared/index.js';
+import { TESTNET_NETWORK_ID, type MissionDatum } from './codec.js';
 
 /**
- * Load `mission.mission.spend` from `blueprint/plutus.json` and apply empty params
- * so MeshJS receives the exact CBOR-wrapped Plutus V3 script bytes.
+ * Network-tag aware Bech32 validation (AL-19). The HRP alone decides the network
+ * (`addr` = mainnet, `addr_test` = testnet) and `deserializeAddress` verifies the
+ * checksum and the credential shape, which a regex cannot do.
+ *
+ * Only the real (Mesh) path uses this: the in-memory simulator works with
+ * deterministic placeholder addresses that are not valid Bech32 by design.
  */
-export function getAppliedMissionScript(blueprintPath?: string): AppliedMissionScript {
-  const bp = loadBlueprint(blueprintPath);
-  const validator =
-    bp.validators.find((v) => v.title === 'mission.mission.spend') ??
-    bp.validators.find((v) => v.title === 'mission.mission.mint');
-
-  if (!validator?.compiledCode) {
-    throw new Error('mission.mission.spend compiledCode not found in blueprint');
+export function validateAddressForNetwork(
+  address: Address,
+  expectedNetworkId: 0 | 1 = TESTNET_NETWORK_ID,
+): Result<Address> {
+  const value = (address ?? '').trim();
+  if (!value) {
+    return errCode(ErrorCodes.INVALID_ADDRESS, 'Address must be a non-empty Bech32 string');
   }
 
-  const scriptCbor = applyParamsToScript(validator.compiledCode, []);
-  const scriptHash = resolveScriptHash(scriptCbor, 'V3');
-  const { address } = serializePlutusScript({ code: scriptCbor, version: 'V3' }, undefined, 0);
+  const isMainnetHrp = value.startsWith('addr1');
+  const isTestnetHrp = value.startsWith('addr_test1');
+  if (!isMainnetHrp && !isTestnetHrp) {
+    return errCode(
+      ErrorCodes.INVALID_ADDRESS,
+      `Address '${value}' is not a Cardano payment address (expected 'addr1' or 'addr_test1')`,
+    );
+  }
 
-  return {
-    scriptCbor,
-    scriptHash,
-    policyId: scriptHash,
-    scriptAddress: address,
-  };
+  const addressNetworkId: 0 | 1 = isMainnetHrp ? 1 : 0;
+  if (addressNetworkId === 1) {
+    return errCode(
+      ErrorCodes.MAINNET_BLOCKED,
+      `Mainnet address '${value}' is forbidden in this MVP`,
+    );
+  }
+  if (addressNetworkId !== expectedNetworkId) {
+    return errCode(
+      ErrorCodes.INVALID_ADDRESS,
+      `Address '${value}' belongs to network id ${addressNetworkId}, expected ${expectedNetworkId}`,
+    );
+  }
+
+  let parsed: ReturnType<typeof deserializeAddress>;
+  try {
+    parsed = deserializeAddress(value);
+  } catch (error) {
+    return errCode(
+      ErrorCodes.INVALID_ADDRESS,
+      `Address '${value}' failed Bech32/CBOR decoding: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!parsed.pubKeyHash && !parsed.scriptHash) {
+    return errCode(
+      ErrorCodes.INVALID_ADDRESS,
+      `Address '${value}' has no payment credential`,
+    );
+  }
+  return ok(value);
 }
 
 /** Encode `OutputReference { transaction_id, output_index }` as Plutus Data. */

@@ -1,8 +1,23 @@
 # Agent-Leash — Estado del Proyecto y Handoff Técnico
 
+> ### 📌 DOCUMENTO HISTÓRICO — corte del 11/12/2026
+>
+> Se conserva como registro del estado de ese día. **No es la guía vigente** y parte de su
+> contenido quedó superado el 12/12/2026:
+>
+> - El arranque local es **`just frontend`** desde la raíz (ver [README](../../README.md) y
+>   [`docs/instalacion-local.md`](../instalacion-local.md)); los comandos manuales de la §4
+>   fallan en un clon limpio porque falta el módulo generado del blueprint (hallazgo AL-33).
+> - La política de cierre vigente es la de [ADR-003](../adr/ADR-003-autocierre-de-mision.md):
+>   cierre individual, autocierre del agente permitido, sin recorrido en cascada.
+> - El acceso anónimo con privilegios de administrador **se retiró** (hallazgo AL-01); ver
+>   [`docs/deploy-vps.md`](../deploy-vps.md#acceso-autenticado).
+> - Las decisiones sobre wallet CIP-30 que menciona son anteriores al modelo custodio
+>   ([ADR-001](../adr/ADR-001-modelo-custodio.md)).
+
 **Fecha de corte:** 11/12/2026  
 **Deadline del hackathon:** 13/12/2026 · 15:00 ART (18:00 UTC)  
-**Repositorio:** `/mnt/Datos/Proyectos/DevEx_Hackathon_2026/agent-leash`  
+**Repositorio:** raíz del repositorio `agent-leash` (las rutas de este documento son relativas a ella)  
 **Especificaciones fuente:**
 - Diseño maestro MVP: `../documentacion/idea/Agent-Leash_MVP_Diseno.md`
 - Plan progresivo: `docs/plan-implementacion.md`
@@ -90,14 +105,16 @@ flowchart TD
 
 ## 4. Cómo ejecutar el entorno local ahora mismo
 
-- **Base de datos SQLite:** `.env` apunta a `DB_PATH=/mnt/Datos/Proyectos/DevEx_Hackathon_2026/agent-leash/data/agent-leash.sqlite` (abrir en DBeaver; si se reinicia la API, usar **Disconnect → Connect** en DBeaver por el modo `WAL`).
+> Superado: usá `just frontend` desde la raíz. Lo que sigue se conserva como registro.
+
+- **Base de datos SQLite:** `.env` apunta a `DB_PATH=./data/agent-leash.sqlite`, relativo a la raíz del repositorio (abrir en DBeaver; si se reinicia la API, usar **Disconnect → Connect** en DBeaver por el modo `WAL`).
 - **Terminal 1 (API `:3001`):**
   ```bash
-  cd /mnt/Datos/Proyectos/DevEx_Hackathon_2026/agent-leash/off-chain && npx tsx src/api/server.ts
+  cd <raíz-del-repo>/off-chain && npm run bundle-blueprint && npx tsx src/api/server.ts
   ```
 - **Terminal 2 (Frontend `:5173`):**
   ```bash
-  cd /mnt/Datos/Proyectos/DevEx_Hackathon_2026/agent-leash/off-chain/frontend && npm run dev
+  cd <raíz-del-repo>/off-chain/frontend && npm run dev
   ```
 - **Configuración dinámica en caliente (`runtime_config`):**
   - `GET http://127.0.0.1:3001/api/config`

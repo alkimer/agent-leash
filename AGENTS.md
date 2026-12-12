@@ -16,8 +16,10 @@ These invariants are what let the components compose. Preserve them in any chang
 
 1. **Blueprint is the on-chain → off-chain contract.** The `on-chain/` component's `build` writes the CIP-57 Plutus blueprint to **`blueprint/plutus.json`**. Every other component reads that file — never reach into the on-chain source to get script bytes or parameter shapes.
 2. **`plutus.json` may be absent.** It only exists after an on-chain `build`. Consumers must **degrade gracefully** when it is missing, not crash.
+   - The off-chain side reads it through the **generated module `off-chain/src/blueprint.generated.ts`** (produced by `off-chain/scripts/bundle-blueprint.mjs`, wired into the `pre*` npm hooks). That file is a build artifact, is gitignored, and `src/chain/codec.ts` imports it statically — so it must be generated *before* anything starts, or the process dies with `ERR_MODULE_NOT_FOUND` (audit finding AL-33). `just frontend`, `just build` and `deploy-vps.sh package` all generate it. When `plutus.json` is missing the module emits a `null` placeholder and the stack starts **degraded**; in that state a real signature must be refused, never attempted with a placeholder script.
 3. **`.env` is the connection seam — never hand-wire it.** Whichever component provisions a local endpoint writes the standard vars (`INDEXER_URL`, `OGMIOS_URL`, `NODE_SOCKET_PATH`, …) into the root `.env` during its `dev`. Consumers read those keys and **fall back gracefully when blank** (e.g. to a public provider). Do not add bespoke cross-component config; react to the presence of a key, never to which tool set it.
 4. **Every component is standalone and composable.** Each component `Justfile` exposes `build`, `test`, `clean` and must succeed on its own. `dev` is **optional and per-component** (only where a real watch/daemon/devnet mode exists) and is **never** aggregated at the top level.
+   - **Documented exception for this project:** the hackathon requires *one* documented start command from the repository root (RT-11), so the top level also exposes `just frontend` (plus `frontend-stop` / `frontend-status`), implemented by `./dev.sh`. It is a launcher, not an aggregated `dev`: it does not call any component's `dev`, and `build` / `test` / `clean` remain the only aggregated targets. Do not add further long-running top-level targets.
 5. **Components talk to the contract, not to each other.** There is no direct dependency between, say, `off-chain/` and `on-chain/` — only through `blueprint/` and `.env`.
 
 ## Layout
@@ -40,6 +42,7 @@ agent-leash/
 Everything is driven by [`just`](https://just.systems). Run these from the root:
 
 ```bash
+just frontend # Prepare everything and run the API + dashboard locally (single start command)
 just build    # Build all components (on-chain / protocol first, so the blueprint exists)
 just test     # Build the blueprint, then run each component's tests in role order
 just clean    # Remove build artifacts (and blueprint/plutus.json)
@@ -100,4 +103,7 @@ Then run `/cardano-context` to persist Cardano directives into this project. (Ot
 - **Don't hand-edit connection URLs in `.env`.** They're populated at runtime by whichever component provides a local endpoint (see Golden rule 3). Blank is a valid state — it means "use the public fallback."
 - **`blueprint/plutus.json` is a build artifact**, not source. It won't exist until an on-chain build has run; regenerate it with `just build` rather than editing it by hand.
 - **Keep the interface contract intact.** If you add or swap a component, make it read/write the same `blueprint/` and `.env` keys — that's what keeps the stack composable without per-pair glue.
-- **Don't add a top-level `dev` target** or make one component import another's source. Cross-component coupling belongs in the contract, not the code.
+- **Don't add a top-level `dev` target** or make one component import another's source. Cross-component coupling belongs in the contract, not the code. (`just frontend` is the one documented launcher exception — see Golden rule 4.)
+- **`HOST` / `PORT` are the API's keys.** The server, `dev.sh` and the Vite dev proxy all read those two; `API_HOST` / `API_PORT` are only accepted as legacy aliases, with a warning. `DB_PATH` is likewise the single source for the database location, shared with `db-snapshot.sh`.
+- **No anonymous administrative authority.** Neither the Vite dev proxy nor the server's nginx may attach a credential to an unauthenticated request (audit finding AL-01). Never commit, print or document a real token.
+- **`CHAIN_MODE` has exactly three labels** — `memory`, `yaci`, `preprod` (`devnet` survives as the historic alias of `yaci` inside the code). An unknown value must **fail closed**, never fall back to the simulator. `mainnet` is prohibited in this MVP.

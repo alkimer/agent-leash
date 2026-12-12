@@ -5,12 +5,21 @@ import { describe, expect, it } from 'vitest';
 const ROOT_DIR = resolve(import.meta.dirname, '../../..');
 
 describe('Integration: G0 Workspace Coherence (C00 + C01 + C09 + C10)', () => {
-  it('verifies .env.example includes Demeter preprod & DevNet keys without secrets', () => {
+  it('verifies .env.example declares the three network labels and the keys, without secrets', () => {
     const envExamplePath = resolve(ROOT_DIR, '.env.example');
     expect(existsSync(envExamplePath)).toBe(true);
 
     const content = readFileSync(envExamplePath, 'utf8');
-    expect(content).toContain('CHAIN_MODE=devnet');
+    // Decision 4 of the 12/12 brief: three unambiguous, separate network labels
+    // (`memory` | `yaci` | `preprod`), no silent fallback. The template must
+    // document all three and preselect one of them — never the legacy `devnet`,
+    // which `dev.sh` now rejects as unknown.
+    const chainMode = /^CHAIN_MODE=(.*)$/m.exec(content)?.[1]?.trim();
+    expect(['memory', 'yaci', 'preprod']).toContain(chainMode);
+    for (const label of ['memory', 'yaci', 'preprod']) {
+      expect(content, `.env.example must document the '${label}' profile`).toContain(label);
+    }
+    expect(content).not.toMatch(/^CHAIN_MODE=devnet\s*$/m);
     expect(content).toContain('INDEXER_URL=');
     expect(content).toContain('DEMETER_API_KEY=');
     expect(content).toContain('DEPLOYMENT_MANIFEST=');

@@ -195,12 +195,28 @@ export type HealthResponse = {
   [key: string]: unknown;
 };
 
+/**
+ * AL-32: four magnitudes that are never interchangeable.
+ *  - `reserved`           locked in the mission UTxO (includes min-UTxO).
+ *  - `availableNow`       spendable with the current clock; 0 once expired.
+ *  - `maxSinglePayment`   ceiling of ONE payment = min(cap, availableNow).
+ *                         **Not a balance**; 0 once expired.
+ *  - `expiredRecoverable` reserved on expired missions, pending the Close that
+ *                         returns it.
+ * `spendable` / `totalSpendable` are expiry-blind and kept only for backwards
+ * compatibility — never display them as "available".
+ */
 export type AgentExposure = {
   agentId: string;
   agentPkh?: KeyHash;
   reserved: Lovelace;
+  /** Expiry-blind; the API maps it to `maxSinglePayment`. Do not display. */
   spendable: Lovelace;
   activeMissions: number;
+  availableNow?: Lovelace;
+  maxSinglePayment?: Lovelace;
+  expiredRecoverable?: Lovelace;
+  expiredMissionCount?: number;
 };
 
 export type MissionExposure = {
@@ -209,16 +225,24 @@ export type MissionExposure = {
   name?: string;
   depth: number;
   reserved: Lovelace;
+  /** Expiry-blind. Prefer `availableNow`. */
   spendable: Lovelace;
   maxPayment: Lovelace;
   maxSinglePayment: Lovelace;
   expiryMs: number;
+  availableNow?: Lovelace;
+  expiredRecoverable?: Lovelace;
+  expired?: boolean;
 };
 
 export type ExposureResponse = {
   totalReserved: Lovelace;
+  /** Expiry-blind sum. Prefer `totalAvailableNow`. */
   totalSpendable: Lovelace;
+  totalAvailableNow?: Lovelace;
+  totalExpiredRecoverable?: Lovelace;
   activeMissions: number;
+  expiredMissionCount?: number;
   byAgent: AgentExposure[];
   byMission?: MissionExposure[];
   observedAt?: string;

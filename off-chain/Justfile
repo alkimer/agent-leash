@@ -20,8 +20,31 @@ _install:
 build: _install
     @npm run --silent build
 
+# Run every suite. The network profile is the EXPLICIT label CHAIN_MODE
+# (`memory` | `yaci` | `preprod`, decision 4 of the 12/12 brief); an unknown
+# value fails closed. Absent/blank means `memory`, so the integration and E2E
+# suites that need a node self-skip and this stays green with no devnet.
 test: _install
     @npm run --silent test
+    @echo '  · dashboard (jsdom, mocked fetch) — T16 / T17'
+    @just -f frontend/Justfile test
+
+# The protocol's own end-to-end journey on a real local devnet (T22, AL-20):
+# CreateRoot → Pay → Delegate (shorter deadline) → Pay from the child → an
+# out-of-policy payment the validator rejects → Close root → Close child, with
+# the same MeshTxBuilder and the same CustodialKeyring as the API's real engine.
+#
+# Needs a live Yaci devnet. Either start a persistent one
+# (`just -f ../devnet/Justfile dev`) and export INDEXER_URL / YACI_ADMIN_URL, or
+# let the devnet component do the whole round-trip, which is what `just test`
+# at the root runs:  CARDANO_INIT_REQUIRE_DEVNET=1 just test-integration
+test-e2e-yaci: _install
+    CHAIN_MODE=yaci npx vitest run tests/e2e/mission-yaci.test.ts --reporter=basic
+
+# The GiftCard scaffold round-trip against the same devnet (NOT a substitute for
+# test-e2e-yaci: it exercises the generated example, not the mission validator).
+test-e2e-giftcard: _install
+    CHAIN_MODE=yaci npx vitest run src/contract.integration.test.ts --reporter=basic
 
 # Status: show the loaded blueprint and whether the env is ready for txs.
 dev: _install

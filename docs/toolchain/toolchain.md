@@ -1,6 +1,6 @@
 # Agent-Leash Toolchain & Scaffold Inventory (G0)
 
-Captured on `2026-12-10` in `/mnt/Datos/Proyectos/DevEx_Hackathon_2026/agent-leash`.
+Captured on `2026-12-10` at the repository root.
 
 ## 1. Observed Tool Versions
 

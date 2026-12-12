@@ -24,14 +24,22 @@ import {
   TEST_DISTRIBUTOR,
   CustodialKeyring,
   createChainProvider,
+  resolveChainMode as resolveCanonicalChainMode,
   encodeMissionDatum,
   loadBlueprint,
   registerTestActorFixtures,
   type ChainMode,
 } from '../chain/index.js';
 import { TEST_ACTORS } from '../cli/fixtures.js';
-import type { ChainPort, Network } from '../shared/index.js';
-import { SqliteMissionStore } from '../storage/index.js';
+import { ErrorCodes, errCode, ok } from '../shared/errors.js';
+import type { ChainPort, Network, Result } from '../shared/index.js';
+import {
+  SqliteMissionStore,
+  loadKeyRootCipher,
+  resolveCustodyStorage,
+  type CustodyStorageDecision,
+  type KeyRootCipher,
+} from '../storage/index.js';
 import { createApp } from './app.js';
 
 const ORG_B_TREASURY_ADDRESS =
@@ -42,11 +50,18 @@ const ORG_B_OWNER_PKH = createHash('sha256')
   .slice(0, 56);
 const DEFAULT_SPONSOR_ROOT_REF = 'default-sponsor-root';
 
-function resolveChainMode(raw: string | undefined): ChainMode {
-  if (raw === 'preprod' || raw === 'devnet' || raw === 'memory') {
-    return raw;
-  }
-  return 'memory';
+/**
+ * Brief decision 4: three unambiguous labels (`memory`, `yaci`, `preprod`). The validation itself
+ * lives in `chain/codec.ts` (`resolveChainMode`), which fails closed on an unknown or forbidden
+ * value instead of silently falling back to `memory`. Here it is only normalized back to the
+ * legacy `devnet` spelling that the in-memory wiring of this entrypoint uses.
+ */
+export type StartupChainMode = Exclude<ChainMode, 'yaci'>;
+
+export function resolveStartupChainMode(raw: string | undefined): Result<StartupChainMode> {
+  const canonical = resolveCanonicalChainMode(raw);
+  if (!canonical.ok) return canonical;
+  return ok(canonical.data === 'yaci' ? 'devnet' : canonical.data);
 }
 
 function resolveNetwork(mode: ChainMode, raw: string | undefined): Network {
@@ -204,12 +219,71 @@ async function seedMultiOrgActors(
   }
 }
 
+export interface StartupStorageEnv {
+  CHAIN_MODE?: string | undefined;
+  NETWORK?: string | undefined;
+  DB_PATH?: string | undefined;
+  KEY_ROOT_SECRET_FILE?: string | undefined;
+  KEY_ROOT_SECRET?: string | undefined;
+}
+
+export interface StartupStorageConfig extends CustodyStorageDecision {
+  mode: StartupChainMode;
+  network: Network;
+  /** Null only outside preprod: there, missing key material fails closed (AL-03). */
+  keyRootCipher: KeyRootCipher | null;
+}
+
+/**
+ * AL-31 / AL-03 — resolve, in one place and **before** anything is initialised:
+ *   1. the chain mode (unknown value fails closed, brief decision 4);
+ *   2. the persistent database path (same resolution as the CLIs, independent of cwd);
+ *   3. whether this is an initial provisioning or an existing installation being reopened;
+ *   4. the key material that decrypts the custody roots.
+ *
+ * On a real network an absent, empty, ephemeral or inaccessible `DB_PATH`, or missing key
+ * material, is an error: the server must neither initialise the keyring nor start listening.
+ * Nothing here opens the database for writing, generates a root or logs a secret.
+ */
+export function resolveStartupStorage(
+  env: StartupStorageEnv = process.env as StartupStorageEnv,
+): Result<StartupStorageConfig> {
+  const mode = resolveStartupChainMode(env.CHAIN_MODE);
+  if (!mode.ok) return mode;
+  const network = resolveNetwork(mode.data, env.NETWORK);
+
+  const storage = resolveCustodyStorage({
+    mode: mode.data,
+    network,
+    rawDbPath: env.DB_PATH,
+  });
+  if (!storage.ok) return storage;
+
+  const cipher = loadKeyRootCipher(env);
+  if (!cipher.ok) return cipher;
+
+  if (mode.data === 'preprod' && cipher.data === null) {
+    return errCode(
+      ErrorCodes.KEY_ROOT_SECRET_MISSING,
+      `CHAIN_MODE=preprod requires the custody roots to be encrypted at rest with a key outside ` +
+        `the database (AL-03). Set KEY_ROOT_SECRET_FILE to a 0600 file (umask 077; ` +
+        `openssl rand -hex 32 > <file>) — keep an offline copy of it, without the key the roots ` +
+        `cannot be decrypted — or KEY_ROOT_SECRET. Refusing to start with plaintext seeds.`,
+    );
+  }
+
+  return ok({ ...storage.data, mode: mode.data, network, keyRootCipher: cipher.data });
+}
+
 export async function startServer(): Promise<void> {
-  const mode = resolveChainMode(process.env.CHAIN_MODE);
-  const network = resolveNetwork(mode, process.env.NETWORK);
+  const startup = resolveStartupStorage(process.env as StartupStorageEnv);
+  if (!startup.ok) {
+    // Fail closed: no keyring, no listener, no database side effects.
+    throw new Error(`[agent-leash-api] startup refused (${startup.error.code}): ${startup.error.message}`);
+  }
+  const { mode, network, dbPath, install, allowRootCreation, keyRootCipher } = startup.data;
   const host = process.env.HOST?.trim() || '127.0.0.1';
   const port = Number.parseInt(process.env.PORT ?? '3001', 10);
-  const dbPath = process.env.DB_PATH?.trim() || ':memory:';
   let authToken = process.env.API_AUTH_TOKEN?.trim() || undefined;
 
   // ADR-001 D4: on a real network the API signs with custodial keys, so it never runs open.
@@ -242,11 +316,38 @@ export async function startServer(): Promise<void> {
     chain = memChain;
   }
 
-  const store = new SqliteMissionStore(dbPath);
+  const store = new SqliteMissionStore(dbPath, {
+    ...(keyRootCipher ? { keyRootCipher } : {}),
+  });
+  if (dbPath !== ':memory:') {
+    // AL-03: the database holds custody material; never leave it group/other readable.
+    store.enforceSecretPermissions(dbPath);
+  }
+  // AL-08: a restart must not inherit an eternal lock. Locks whose transaction may still be on
+  // chain (SUBMITTED/UNKNOWN) are deliberately kept.
+  const reclaimed = store.reclaimLocks();
+  if (reclaimed.released.length > 0 || reclaimed.retained.length > 0) {
+    console.log(
+      `[agent-leash-api] locks reconciled: ${reclaimed.released.length} released, ` +
+        `${reclaimed.retained.length} retained (uncertain or leased)`,
+    );
+  }
+
   let keyring: CustodialKeyring | undefined;
   if (mode === 'preprod') {
+    // AL-03: encrypt any legacy plaintext root in place before deriving anything.
+    const migration = store.migrateKeyRootsToEncrypted(network);
+    console.log(
+      `[agent-leash-api] custody roots: ${migration.alreadyEncrypted} already encrypted, ` +
+        `${migration.encrypted} migrated to encrypted-at-rest`,
+    );
+    // AL-31: an existing installation never generates another set of roots.
+    console.log(
+      `[agent-leash-api] custody storage: ${install} installation at ${dbPath} ` +
+        `(root creation ${allowRootCreation ? 'enabled for initial provisioning' : 'disabled'})`,
+    );
     // Real custodial keys (ADR-001 D3). CRUCIAL PENDING: roots live in SQLite → KMS/HSM.
-    keyring = await CustodialKeyring.create(store, network);
+    keyring = await CustodialKeyring.create(store, network, { allowRootCreation });
     const distributor = keyring.distributor();
     store.upsertHouseWallet({
       network,
@@ -305,5 +406,9 @@ const isMain =
   (process.argv[1].endsWith('server.ts') || process.argv[1].endsWith('server.js'));
 
 if (isMain) {
-  void startServer();
+  void startServer().catch((error: unknown) => {
+    // Fail closed with a clear, secret-free message.
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
 }

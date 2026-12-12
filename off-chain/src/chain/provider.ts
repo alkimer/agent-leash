@@ -7,6 +7,8 @@ import { createHash } from 'node:crypto';
 import {
   ErrorCodes,
   createApiError,
+  errCode,
+  ok,
   type Address,
   type ApiError,
   type ChainPort,
@@ -17,12 +19,18 @@ import {
   type Lovelace,
   type Network,
   type OutRef,
+  type Result,
   type TxStatus,
 } from '../shared/index.js';
-import { DEFAULT_SCRIPT_ADDRESS } from './codec.js';
+import {
+  DEFAULT_SCRIPT_ADDRESS,
+  resolveChainMode,
+  type CanonicalChainMode,
+  type ChainMode,
+} from './codec.js';
 import type { Cip20Metadata } from './cip20.js';
 
-export type ChainMode = 'memory' | 'devnet' | 'preprod';
+export type { CanonicalChainMode, ChainMode } from './codec.js';
 
 export type ConfirmedTxWithMetadata = ConfirmedTx & {
   metadata?: Cip20Metadata;
@@ -183,6 +191,8 @@ export class InMemoryChainProvider implements ChainPort {
   private readonly scriptAddress: Address;
   private readonly utxos = new Map<string, ChainUtxo>();
   private readonly spentRefs = new Set<string>();
+  /** Outputs that were created and later spent, kept so historical reads stay possible. */
+  private readonly historicalOutputs = new Map<string, ChainUtxo>();
   private readonly confirmedTxs = new Map<string, ConfirmedTxWithMetadata>();
   private readonly statusOverrides = new Map<string, TxStatus>();
   private currentTimeMs: number;
@@ -252,9 +262,58 @@ export class InMemoryChainProvider implements ChainPort {
     }
   }
 
+  /**
+   * Simulate an *external* spend of `ref` (a close or a payment made outside this engine).
+   * The output stays in the historical record but leaves the live UTxO set (T07).
+   */
+  spendExternally(ref: OutRef): void {
+    const key = outRefKey(ref);
+    const existing = this.utxos.get(key);
+    if (!existing) {
+      throw new ChainAdapterError(
+        ErrorCodes.VALIDATION_ERROR,
+        `Cannot spend unknown UTxO ${key}`,
+      );
+    }
+    this.historicalOutputs.set(key, cloneUtxo(existing));
+    this.utxos.delete(key);
+    this.spentRefs.add(key);
+  }
+
+  /** The output as it was created, spent or not. Mirrors the real provider's semantics. */
+  async getHistoricalOutput(ref: OutRef): Promise<ChainUtxo | null> {
+    const key = outRefKey(ref);
+    const live = this.utxos.get(key);
+    if (live) {
+      return cloneUtxo(live);
+    }
+    const historical = this.historicalOutputs.get(key);
+    return historical ? cloneUtxo(historical) : null;
+  }
+
+  async getOutputState(
+    ref: OutRef,
+  ): Promise<{ state: OutputState; utxo: ChainUtxo | null }> {
+    const key = outRefKey(ref);
+    const live = this.utxos.get(key);
+    if (live) {
+      return { state: 'UNSPENT', utxo: cloneUtxo(live) };
+    }
+    if (this.spentRefs.has(key)) {
+      const historical = this.historicalOutputs.get(key);
+      return { state: 'SPENT', utxo: historical ? cloneUtxo(historical) : null };
+    }
+    return { state: 'UNKNOWN', utxo: null };
+  }
+
+  /** The output only if it is still unspent. */
+  async getUnspentOutput(ref: OutRef): Promise<ChainUtxo | null> {
+    const { state, utxo } = await this.getOutputState(ref);
+    return state === 'UNSPENT' ? utxo : null;
+  }
+
   async getUtxo(ref: OutRef): Promise<ChainUtxo | null> {
-    const found = this.utxos.get(outRefKey(ref));
-    return found ? cloneUtxo(found) : null;
+    return this.getUnspentOutput(ref);
   }
 
   async listScriptUtxos(): Promise<ChainUtxo[]> {
@@ -330,6 +389,10 @@ export class InMemoryChainProvider implements ChainPort {
     // Spend inputs atomically (single-input spend enforced)
     for (const inputRef of envelope.body.inputs) {
       const key = outRefKey(inputRef);
+      const consumed = this.utxos.get(key);
+      if (consumed) {
+        this.historicalOutputs.set(key, cloneUtxo(consumed));
+      }
       this.utxos.delete(key);
       this.spentRefs.add(key);
     }
@@ -480,13 +543,38 @@ export class InMemoryChainProvider implements ChainPort {
   }
 }
 
+/**
+ * Shared contract 2 of the remediation brief: an output is either current, spent or
+ * unknown. A historical output must never be read as a live one (AL-07).
+ */
+export type OutputState = 'UNSPENT' | 'SPENT' | 'UNKNOWN';
+
+/** Blockfrost-compatible transaction output payload (Dolos / minibf / Yaci Store). */
+interface BlockfrostTxOutput {
+  address: string;
+  amount: Array<{ unit: string; quantity: string }>;
+  output_index: number;
+  inline_datum?: string | null;
+  reference_script_hash?: string | null;
+  /** Hash of the transaction that consumed this output, when the adapter exposes it. */
+  consumed_by_tx?: string | null;
+  collateral?: boolean;
+}
+
 export interface DemeterBlockfrostOptions {
   indexerUrl: string;
   apiKey?: string;
   network?: Network;
   scriptAddress?: Address;
   timeoutMs?: number;
+  /** Items per page when walking a paginated listing (Blockfrost caps `count` at 100). */
+  pageSize?: number;
+  /** Safety bound on pages walked per listing; exceeding it is an error, not a truncation. */
+  maxPages?: number;
 }
+
+/** Blockfrost-compatible adapters cap `count` at 100 items per page. */
+export const BLOCKFROST_MAX_PAGE_SIZE = 100;
 
 /**
  * Blockfrost-compatible Demeter / Yaci Store provider implementing `ChainPort` via `fetch`.
@@ -497,6 +585,8 @@ export class DemeterBlockfrostProvider implements ChainPort {
   private readonly network: Network;
   private readonly scriptAddress: Address;
   private readonly timeoutMs: number;
+  private readonly pageSize: number;
+  private readonly maxPages: number;
 
   constructor(options: DemeterBlockfrostOptions) {
     const url = options.indexerUrl.trim().replace(/\/+$/, '');
@@ -518,27 +608,80 @@ export class DemeterBlockfrostProvider implements ChainPort {
     this.network = options.network ?? 'preprod';
     this.scriptAddress = options.scriptAddress ?? DEFAULT_SCRIPT_ADDRESS;
     this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.pageSize = Math.min(
+      Math.max(options.pageSize ?? BLOCKFROST_MAX_PAGE_SIZE, 1),
+      BLOCKFROST_MAX_PAGE_SIZE,
+    );
+    this.maxPages = Math.max(options.maxPages ?? 50, 1);
   }
 
-  async getUtxo(ref: OutRef): Promise<ChainUtxo | null> {
-    const res = await this.requestJson<{
-      outputs?: Array<{
-        address: string;
-        amount: Array<{ unit: string; quantity: string }>;
-        output_index: number;
-        inline_datum?: string | null;
-        reference_script_hash?: string | null;
-      }>;
-    }>(`/txs/${ref.txHash}/utxos`, { allow404: true });
+  /**
+   * The output `ref` as it was *created*, spent or not. `/txs/{hash}/utxos` returns the
+   * historical outputs of a transaction, so this must never be used to decide whether a
+   * mission is still live — use `getUnspentOutput` for that (AL-07).
+   */
+  async getHistoricalOutput(ref: OutRef): Promise<ChainUtxo | null> {
+    const out = await this.fetchTxOutput(ref);
+    return out ? mapBlockfrostOutputToChainUtxo(ref, out) : null;
+  }
 
-    if (!res || !Array.isArray(res.outputs)) {
-      return null;
+  /**
+   * Classify `ref` as UNSPENT / SPENT / UNKNOWN.
+   *
+   * Positive evidence first: `consumed_by_tx` on the historical output (exposed by the
+   * Dolos/minibf adapter in use) proves the output was spent. When the adapter omits the
+   * field we fall back to the current UTxO set of the holding address. A transport error
+   * or a missing transaction yields UNKNOWN, never a silent "still live".
+   */
+  async getOutputState(ref: OutRef): Promise<{ state: OutputState; utxo: ChainUtxo | null }> {
+    let out: BlockfrostTxOutput | null;
+    try {
+      out = await this.fetchTxOutput(ref);
+    } catch {
+      return { state: 'UNKNOWN', utxo: null };
     }
-    const out = res.outputs.find((o) => o.output_index === ref.outputIndex);
     if (!out) {
-      return null;
+      // The transaction itself is not indexed (yet): unknown, not spent.
+      return { state: 'UNKNOWN', utxo: null };
     }
-    return mapBlockfrostOutputToChainUtxo(ref, out);
+
+    const utxo = mapBlockfrostOutputToChainUtxo(ref, out);
+
+    if (typeof out.consumed_by_tx === 'string' && out.consumed_by_tx.length > 0) {
+      return { state: 'SPENT', utxo };
+    }
+
+    if (out.consumed_by_tx === null) {
+      // The adapter answered explicitly: created and not consumed.
+      return { state: 'UNSPENT', utxo };
+    }
+
+    // The adapter does not expose consumption; cross-check the address UTxO set.
+    try {
+      const live = await this.listAddressUtxos(utxo.address);
+      const stillThere = live.some(
+        (u) =>
+          u.ref.txHash.toLowerCase() === ref.txHash.toLowerCase() &&
+          u.ref.outputIndex === ref.outputIndex,
+      );
+      return { state: stillThere ? 'UNSPENT' : 'SPENT', utxo };
+    } catch {
+      return { state: 'UNKNOWN', utxo };
+    }
+  }
+
+  /** The output `ref` only if it is provably still unspent; `null` otherwise. */
+  async getUnspentOutput(ref: OutRef): Promise<ChainUtxo | null> {
+    const { state, utxo } = await this.getOutputState(ref);
+    return state === 'UNSPENT' ? utxo : null;
+  }
+
+  /**
+   * `ChainPort.getUtxo` means "the live UTxO", so it resolves to `getUnspentOutput`.
+   * Callers that genuinely want a historical output must ask for it explicitly.
+   */
+  async getUtxo(ref: OutRef): Promise<ChainUtxo | null> {
+    return this.getUnspentOutput(ref);
   }
 
   /**
@@ -546,15 +689,10 @@ export class DemeterBlockfrostProvider implements ChainPort {
    * a builder only knows the transaction hash. Returns `[]` if the tx is unknown.
    */
   async getTxOutputs(txHash: string): Promise<ChainUtxo[]> {
-    const res = await this.requestJson<{
-      outputs?: Array<{
-        address: string;
-        amount: Array<{ unit: string; quantity: string }>;
-        output_index: number;
-        inline_datum?: string | null;
-        reference_script_hash?: string | null;
-      }>;
-    }>(`/txs/${txHash}/utxos`, { allow404: true });
+    const res = await this.requestJson<{ outputs?: BlockfrostTxOutput[] }>(
+      `/txs/${txHash}/utxos`,
+      { allow404: true },
+    );
 
     if (!res || !Array.isArray(res.outputs)) {
       return [];
@@ -564,35 +702,76 @@ export class DemeterBlockfrostProvider implements ChainPort {
     );
   }
 
+  private async fetchTxOutput(ref: OutRef): Promise<BlockfrostTxOutput | null> {
+    const res = await this.requestJson<{ outputs?: BlockfrostTxOutput[] }>(
+      `/txs/${ref.txHash}/utxos`,
+      { allow404: true },
+    );
+    if (!res || !Array.isArray(res.outputs)) {
+      return null;
+    }
+    return res.outputs.find((o) => o.output_index === ref.outputIndex) ?? null;
+  }
+
   async listScriptUtxos(): Promise<ChainUtxo[]> {
     return this.listAddressUtxos(this.scriptAddress);
   }
 
+  /**
+   * Current UTxO set of `address`, paginated (AL-18). Blockfrost-compatible adapters cap a
+   * page at `count` items, so a single request silently truncates balances and coin
+   * selection. Pages are walked until a short page arrives or `maxPages` is reached, and a
+   * truncated read throws instead of returning a partial set.
+   */
   async listAddressUtxos(address: Address): Promise<ChainUtxo[]> {
-    const res = await this.requestJson<
-      Array<{
-        tx_hash: string;
-        output_index: number;
-        address?: string;
-        amount: Array<{ unit: string; quantity: string }>;
-        inline_datum?: string | null;
-        reference_script_hash?: string | null;
-      }>
-    >(`/addresses/${address}/utxos`, { allow404: true });
+    const all: ChainUtxo[] = [];
+    const seen = new Set<string>();
 
-    if (!Array.isArray(res)) {
-      return [];
+    for (let page = 1; page <= this.maxPages; page += 1) {
+      const res = await this.requestJson<
+        Array<{
+          tx_hash: string;
+          output_index: number;
+          address?: string;
+          amount: Array<{ unit: string; quantity: string }>;
+          inline_datum?: string | null;
+          reference_script_hash?: string | null;
+        }>
+      >(`/addresses/${address}/utxos?count=${this.pageSize}&page=${page}&order=asc`, {
+        allow404: true,
+      });
+
+      if (!Array.isArray(res) || res.length === 0) {
+        return all;
+      }
+
+      for (const item of res) {
+        const ref: OutRef = { txHash: item.tx_hash, outputIndex: item.output_index };
+        const key = `${ref.txHash.toLowerCase()}#${ref.outputIndex}`;
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        all.push(
+          mapBlockfrostOutputToChainUtxo(ref, {
+            address: item.address ?? address,
+            amount: item.amount,
+            output_index: item.output_index,
+            inline_datum: item.inline_datum,
+            reference_script_hash: item.reference_script_hash,
+          }),
+        );
+      }
+
+      if (res.length < this.pageSize) {
+        return all;
+      }
     }
-    return res.map((item) =>
-      mapBlockfrostOutputToChainUtxo(
-        { txHash: item.tx_hash, outputIndex: item.output_index },
-        {
-          address: item.address ?? address,
-          amount: item.amount,
-          inline_datum: item.inline_datum,
-          reference_script_hash: item.reference_script_hash,
-        },
-      ),
+
+    throw new ChainAdapterError(
+      ErrorCodes.CHAIN_UNAVAILABLE,
+      `UTxO listing for ${address} exceeded ${this.maxPages} pages of ${this.pageSize}; refusing to report a truncated balance`,
+      true,
     );
   }
 
@@ -660,22 +839,78 @@ export class DemeterBlockfrostProvider implements ChainPort {
     return hash.replace(/^"|"$/g, '');
   }
 
+  /**
+   * Transaction status from positive evidence only (AL-07 / T23).
+   *
+   * HTTP 200 alone proves nothing: a Plutus transaction can be on-chain with its scripts
+   * having failed. The Blockfrost schema exposes `valid_contract`, which the Dolos/minibf
+   * adapter in use does return, so:
+   *  - `valid_contract === true` plus a block  -> CONFIRMED
+   *  - `valid_contract === false`              -> UNKNOWN (on-chain, scripts failed; never a success)
+   *  - field absent, but block/block_height present -> CONFIRMED (documented degradation)
+   *  - anything else                           -> UNKNOWN, pending reconciliation
+   */
   async transactionStatus(hash: string): Promise<TxStatus> {
+    let info: {
+      hash?: string;
+      block?: string | null;
+      block_height?: number | null;
+      valid_contract?: boolean | null;
+    } | null;
     try {
-      const response = await this.fetchWithTimeout(`${this.baseUrl}/txs/${hash}`, {
-        method: 'GET',
-        headers: this.authHeaders(),
-      });
-      if (response.status === 200) {
-        return 'CONFIRMED';
-      }
-      if (response.status === 404) {
-        return 'NOT_FOUND';
-      }
-      return 'UNKNOWN';
+      info = await this.requestJson(`/txs/${hash}`, { allow404: true });
     } catch {
       return 'UNKNOWN';
     }
+
+    if (info === null) {
+      return 'NOT_FOUND';
+    }
+    if (info.valid_contract === false) {
+      return 'UNKNOWN';
+    }
+    const inABlock =
+      (typeof info.block === 'string' && info.block.length > 0) ||
+      typeof info.block_height === 'number';
+    if (info.valid_contract === true && inABlock) {
+      return 'CONFIRMED';
+    }
+    if (info.valid_contract === undefined || info.valid_contract === null) {
+      return inABlock ? 'CONFIRMED' : 'UNKNOWN';
+    }
+    return 'UNKNOWN';
+  }
+
+  /**
+   * Startup verification of the configured endpoint (AL-13): the indexer must answer and
+   * its genesis `network_magic` must be the magic this network expects. A wrong base path
+   * or an endpoint pointed at another network fails here instead of mid-transaction.
+   */
+  async verifyEndpoint(expectedProtocolMagic: number): Promise<Result<{ protocolMagic: number; tipSlot: number }>> {
+    let genesis: { network_magic?: number } | null;
+    try {
+      genesis = await this.requestJson<{ network_magic?: number }>('/genesis');
+    } catch (error) {
+      return errCode(
+        ErrorCodes.CHAIN_UNAVAILABLE,
+        `Indexer at ${this.baseUrl} did not answer /genesis: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const magic = genesis?.network_magic;
+    if (typeof magic !== 'number') {
+      return errCode(
+        ErrorCodes.CHAIN_UNAVAILABLE,
+        `Indexer at ${this.baseUrl} returned no network_magic in /genesis`,
+      );
+    }
+    if (magic !== expectedProtocolMagic) {
+      return errCode(
+        ErrorCodes.VALIDATION_ERROR,
+        `Indexer at ${this.baseUrl} is on protocol magic ${magic}, expected ${expectedProtocolMagic}`,
+      );
+    }
+    const tip = await this.chainTip();
+    return ok({ protocolMagic: magic, tipSlot: tip.slot });
   }
 
   async getConfirmedTx(hash: string): Promise<ConfirmedTxWithMetadata | null> {
@@ -793,12 +1028,7 @@ export class DemeterBlockfrostProvider implements ChainPort {
 
 function mapBlockfrostOutputToChainUtxo(
   ref: OutRef,
-  out: {
-    address: string;
-    amount: Array<{ unit: string; quantity: string }>;
-    inline_datum?: string | null;
-    reference_script_hash?: string | null;
-  },
+  out: Omit<BlockfrostTxOutput, 'output_index'> & { output_index?: number },
 ): ChainUtxo {
   let lovelace = '0';
   const assets: Record<string, Lovelace> = {};
@@ -863,13 +1093,22 @@ export function parseOgmiosEvaluation(
 
 /**
  * Factory to instantiate the appropriate `ChainPort` implementation for the target mode.
+ *
+ * Brief decision 4: `memory`, `yaci` and `preprod` are separate; any other label (mainnet
+ * included) throws instead of silently degrading to `memory`.
  */
 export function createChainProvider(
-  mode: ChainMode,
+  mode: ChainMode | string,
   env: Record<string, string | undefined> = process.env,
   options: { scriptAddress?: Address } = {},
 ): ChainPort {
-  if (mode === 'memory') {
+  const resolved = resolveChainMode(typeof mode === 'string' ? mode : String(mode));
+  if (!resolved.ok) {
+    throw new ChainAdapterError(resolved.error.code, resolved.error.message);
+  }
+  const canonical: CanonicalChainMode = resolved.data;
+
+  if (canonical === 'memory') {
     return new InMemoryChainProvider({
       network: 'devnet',
       scriptAddress: options.scriptAddress,
@@ -882,10 +1121,10 @@ export function createChainProvider(
   if (!indexerUrl.trim()) {
     throw new ChainAdapterError(
       ErrorCodes.CHAIN_UNAVAILABLE,
-      `INDEXER_URL is not configured for mode '${mode}'`,
+      `INDEXER_URL is not configured for mode '${canonical}'`,
     );
   }
-  if (mode === 'preprod' && !apiKey.trim()) {
+  if (canonical === 'preprod' && !apiKey.trim()) {
     throw new ChainAdapterError(
       ErrorCodes.CHAIN_UNAVAILABLE,
       `DEMETER_API_KEY is not configured for mode 'preprod'`,
@@ -895,7 +1134,7 @@ export function createChainProvider(
   return new DemeterBlockfrostProvider({
     indexerUrl,
     apiKey,
-    network: mode,
+    network: canonical === 'preprod' ? 'preprod' : 'devnet',
     scriptAddress: options.scriptAddress,
   });
 }

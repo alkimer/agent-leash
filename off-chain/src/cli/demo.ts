@@ -3,7 +3,19 @@
  *
  * Uses InMemoryChainProvider + SqliteMissionStore (:memory:) + C02 builder/signer
  * to verify the full Agent-Leash lifecycle, risk exposure without double-counting,
- * INV-01..06 security invariants, and UTxO-level concurrency/locking.
+ * the negative security checks NEG-1..NEG-6, and UTxO-level concurrency/locking.
+ *
+ * Invariant numbering: `spec/mission.md` is the single authoritative table. The
+ * checks below used to carry their own INV-01..06 ids, which collided with it
+ * (what this file called INV-01/INV-02 is INV-03/INV-04 in the spec). They are
+ * now labelled NEG-n and each one names the spec invariant it exercises:
+ *
+ *   NEG-1 missing agent signature   → INV-03 (only the agent may Pay/Delegate)
+ *   NEG-2 amount over cap           → INV-04 (cap)
+ *   NEG-3 recipient not allowlisted → INV-04 (allowlist)
+ *   NEG-4 expired mission           → INV-04 (expiry)
+ *   NEG-5 policy widening           → INV-02 (delegation never widens policy)
+ *   NEG-6 depth > max_depth         → INV-02 (max_depth)
  *
  * Run with: npx tsx src/cli/demo.ts
  */
@@ -525,14 +537,14 @@ async function main(): Promise<void> {
     );
 
     // -----------------------------------------------------------------------
-    // Step 7: Negative Security Checks (INV-01..06)
+    // Step 7: Negative Security Checks (NEG-1..NEG-6 → spec INV-02/03/04)
     // -----------------------------------------------------------------------
-    logSection('Step 7: Negative Security Checks (INV-01..06)');
+    logSection('Step 7: Negative Security Checks (NEG-1..NEG-6 → spec INV-02/03/04)');
     const bUtxo = (await chain.getUtxo(missionB.utxo!))!;
     const sUtxos = await chain.listAddressUtxos(TEST_ACTORS.S0.address);
     const tip7 = await chain.chainTip();
 
-    // INV-01: Missing / wrong signature
+    // NEG-1 (spec INV-03): missing / wrong agent signature
     {
       const validBuilt = buildPayTx({
         request: {
@@ -552,11 +564,11 @@ async function main(): Promise<void> {
       const sponsorOnly = signAsSponsor(validBuilt.data.txCbor, TEST_ACTORS.S0.id, registry);
       assert.ok(sponsorOnly.ok);
       const evalRes = await chain.evaluate(sponsorOnly.data.txCbor);
-      assert.equal(evalRes.ok, false, 'INV-01: missing agent sig must fail evaluation');
-      console.log(`[PASS] INV-01 (Missing agent signature): rejected (${evalRes.error})`);
+      assert.equal(evalRes.ok, false, 'NEG-1 (INV-03): missing agent sig must fail evaluation');
+      console.log(`[PASS] NEG-1 / INV-03 (Missing agent signature): rejected (${evalRes.error})`);
     }
 
-    // INV-02: Over cap (15 tADA > 10 tADA cap)
+    // NEG-2 (spec INV-04): over cap (15 tADA > 10 tADA cap)
     {
       const res = buildPayTx({
         request: {
@@ -571,11 +583,11 @@ async function main(): Promise<void> {
         nowMs: tip7.timeMs,
         currentSlot: tip7.slot,
       });
-      assert.equal(res.ok, false, 'INV-02: over-cap payment must be rejected');
-      console.log(`[PASS] INV-02 (Amount > cap): rejected (${res.error.code})`);
+      assert.equal(res.ok, false, 'NEG-2 (INV-04): over-cap payment must be rejected');
+      console.log(`[PASS] NEG-2 / INV-04 (Amount > cap): rejected (${res.error.code})`);
     }
 
-    // INV-03: Unauthorized recipient X
+    // NEG-3 (spec INV-04): recipient X not on the allowlist
     {
       const res = buildPayTx({
         request: {
@@ -590,11 +602,11 @@ async function main(): Promise<void> {
         nowMs: tip7.timeMs,
         currentSlot: tip7.slot,
       });
-      assert.equal(res.ok, false, 'INV-03: unauthorized recipient X must be rejected');
-      console.log(`[PASS] INV-03 (Unauthorized recipient X): rejected (${res.error.code})`);
+      assert.equal(res.ok, false, 'NEG-3 (INV-04): unauthorized recipient X must be rejected');
+      console.log(`[PASS] NEG-3 / INV-04 (Unauthorized recipient X): rejected (${res.error.code})`);
     }
 
-    // INV-04: Expired mission
+    // NEG-4 (spec INV-04): expired mission
     {
       const res = buildPayTx({
         request: {
@@ -609,11 +621,11 @@ async function main(): Promise<void> {
         nowMs: missionB.policy.expiryMs + 1_000,
         currentSlot: tip7.slot,
       });
-      assert.equal(res.ok, false, 'INV-04: expired mission must be rejected');
-      console.log(`[PASS] INV-04 (Expired mission): rejected (${res.error.code})`);
+      assert.equal(res.ok, false, 'NEG-4 (INV-04): expired mission must be rejected');
+      console.log(`[PASS] NEG-4 / INV-04 (Expired mission): rejected (${res.error.code})`);
     }
 
-    // INV-05: Policy widening (child cap > parent cap / recipient outside parent whitelist)
+    // NEG-5 (spec INV-02): policy widening (child cap > parent cap / recipient outside parent allowlist)
     {
       const res = buildDelegateTx({
         request: {
@@ -639,11 +651,11 @@ async function main(): Promise<void> {
         nowMs: tip7.timeMs,
         currentSlot: tip7.slot,
       });
-      assert.equal(res.ok, false, 'INV-05: policy widening must be rejected');
-      console.log(`[PASS] INV-05 (Policy widening): rejected (${res.error.code})`);
+      assert.equal(res.ok, false, 'NEG-5 (INV-02): policy widening must be rejected');
+      console.log(`[PASS] NEG-5 / INV-02 (Policy widening): rejected (${res.error.code})`);
     }
 
-    // INV-06: Depth > maxDepth (attempting delegation from depth 3 mission when maxDepth is 3)
+    // NEG-6 (spec INV-02): depth > max_depth (delegating from a depth-3 mission when maxDepth is 3)
     {
       const depth3Mission: MissionView = {
         ...missionE,
@@ -675,8 +687,8 @@ async function main(): Promise<void> {
         nowMs: tip7.timeMs,
         currentSlot: tip7.slot,
       });
-      assert.equal(res.ok, false, 'INV-06: depth > maxDepth must be rejected');
-      console.log(`[PASS] INV-06 (Depth > maxDepth): rejected (${res.error.code})`);
+      assert.equal(res.ok, false, 'NEG-6 (INV-02): depth > maxDepth must be rejected');
+      console.log(`[PASS] NEG-6 / INV-02 (Depth > maxDepth): rejected (${res.error.code})`);
     }
 
     // -----------------------------------------------------------------------
@@ -766,7 +778,7 @@ async function main(): Promise<void> {
 
     // Sanity check decodeTxEnvelope works on last confirmed mission state
     assert.equal(typeof decodeTxEnvelope, 'function');
-    console.log('\nAll C09 Demo, Security (INV-01..06), and Concurrency checks PASSED.');
+    console.log('\nAll C09 Demo, Security (NEG-1..NEG-6), and Concurrency checks PASSED.');
   } finally {
     store.close();
   }

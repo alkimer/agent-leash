@@ -1,0 +1,107 @@
+# Seguimiento de remediación — corte del 12/12/2026
+
+Registro del coordinador. Cumple §7.4 del documento rector: estado, evidencia y comando por requisito.
+
+**SHA base:** `f0f46c949c825304ea5f94be26714f1f9a83934d` (tag local `baseline-auditoria-f0f46c9`).
+**Entrega:** 13/12/2026 15:00 ART.
+
+**Regla de este registro:** solo se marca verificado lo que el coordinador ejecutó o consultó él mismo. Lo informado por un frente y todavía no re-ejecutado queda como «informado».
+
+## Línea de base vs. estado actual
+
+| Medición | Base (`f0f46c9`) | Corte 12/12 09:50 | Comando |
+|---|---|---|---|
+| Suite off-chain | 78 aprobadas · **4 fallidas** · 1 omitida (83) | **166 aprobadas · 0 fallidas** · 2 omitidas (168) | `CHAIN_MODE=memory INDEXER_URL= npx vitest run` |
+| Aiken | 27 checks | **83 checks**, 0 errores, 0 advertencias | `aiken check` |
+| `npm run typecheck` | 10 errores transitorios durante la remediación | **0 errores** | `npm run typecheck` |
+| `just build` | Pasaba | **Pasa, exit 0** | `just build` |
+| Build del frontend | Pasaba | **Roto** (refactor AL-29/AL-30 en curso) | `cd off-chain/frontend && npm run build` |
+| Blueprint reproducible | — | **byte a byte idéntico** | SHA-256 `3d417881f70c76e858644a084fb77ad4e4f1d8c0ea64c5a5b748e572d0179799` |
+
+Los cuatro fallos estables de la base quedaron en verde. Las 2 omitidas son las pruebas de devnet que se auto-omiten sin Yaci: son el pendiente de RT-06.
+
+## Matriz de requisitos
+
+| RT | Estado | Evidencia verificada por el coordinador |
+|---|---|---|
+| RT-01 · proyecto iniciado en ventana | **Verificado** | Primer commit `aa94b982360a14209489f44a1dd36c68ee95000b`, 10/12 11:25:16 ART, posterior a la apertura (09:00 ART / 12:00 UTC). `git log --reverse` |
+| RT-02 · repo público nuevo | **Verificado** | API de GitHub: `alkimer/agent-leash`, `private: false`, `visibility: public`, `created_at 2026-12-10T14:26:53Z` (11:26 ART), un minuto después del scaffold. *La API no prueba la visibilidad histórica día por día; la fecha de creación sí es posterior a la apertura.* |
+| RT-03 · primer commit por `cardano-init` | **Verificado** | `aa94b982` · mensaje `chore: scaffold project with cardano-init` y árbol del generador |
+| RT-04 · ContractsLibrary | **Verificado** | `just build` compila `input-output-hk/contracts-library-aiken v0.2.0`; se usa en `on-chain/lib/mission/policy.ak` (`authorization.is_authorized`) |
+| RT-05 · `just build` | **Verificado** | `just build` → exit 0. Blueprint regenerado byte a byte idéntico, hash de script `0dcd746e9d74226b90183715d6db6c9b5fb5e68ef5841e80bb15d6e1` |
+| RT-06 · `just test` con E2E en devnet | **Bloqueado · en curso** | La suite off-chain está en verde, pero la fase Yaci todavía se omite (2 pruebas). Bloqueo técnico identificado: horizonte de slots del devnet contra la ventana de validez del builder. Es el único requisito obligatorio todavía incumplido. |
+| RT-07 · pruebas propias de validadores | **Verificado** | `aiken check` → 83 checks, 0 errores, 0 advertencias (eran 27). Incluye casos límite y negativos del validador `mission`, más los 5 del ejemplo GiftCard preexistente |
+| RT-08 · validadores desplegados en preprod | **Verificado contra la cadena** | Seis transacciones con `valid_contract = true`: CreateRoot `e0cdb2a5…` (bloque 5517022, acuña 1), Pay `37d9fd78…` (5517023), Close `e70433b1…` (5517024, quema 1), Recovery CLI `2bfc5c8e…` (5517038, quema 1), **Delegate 4 hijas `c892b0ff…`** (5518613, acuña 4), **Delegate 3 hijas `34246653…`** (5518615, acuña 3) |
+| RT-09 · direcciones y policy IDs en README | **Informado · revalidar en el SHA final** | El hash del script compilado coincide con el desplegado y con `config/preprod.json`. El manifiesto servido por la API era inconsistente (AL-13) y lo corrigió el frente Ledger |
+| RT-10 · frontend funcional contra preprod | **En curso** | El build está roto por el refactor en curso de AL-29/AL-30. El sitio público responde HTTP 200. Falta demostrar una operación real desde la interfaz |
+| RT-11 · comando único de arranque | **Informado** | `just frontend` implementado por el frente Entrega, con preparación de dependencias, generación del blueprint y verificación de red. Falta ejecutar T20 desde un clon limpio |
+| RT-12 · `.env.example` | **Informado** | Reescrito con los tres perfiles `memory` / `yaci` / `preprod` y sin secretos. Falta re-verificar que no haya claves duplicadas |
+| RT-13 · clave de proveedor externa | **Verificado** | Consulté preprod con la clave de Demeter suministrada externamente. El proveedor es un **Dolos/minibf 2.0.0-beta.4**, cuya base URL no lleva `/api/v1` |
+| RT-14 · integrantes y descripción | **Bloqueado · depende del equipo** | README reescrito como producto, con el bloque de integrantes marcado como pendiente. **No se inventaron nombres ni correos.** |
+| RT-15 · componentes preexistentes | **Informado** | Atribuciones en el README: scaffold `cardano-init`, ejemplo GiftCard, ContractsLibrary v0.2.0, MeshJS, Yaci DevKit, Aiken |
+| RT-16 · URL y SHA en el formulario | **Bloqueado · depende del equipo** | `origin/main` está en `517a5cb`; el trabajo de remediación **no está publicado**. `git push --dry-run` falla: *«Invalid username or token»*. **Hace falta un token de GitHub o que el equipo publique.** |
+| RT-17 · pitch de rentabilidad | **Redactado · pendiente de revisión del equipo** | `docs/pitch/PITCH.md`. Etiqueta cada afirmación como medida / auditada / supuesta / hipótesis, y declara explícitamente que no hay clientes, ingresos ni cartas de intención. Base de costos **medida** en preprod: ≈0,59–0,60 tADA por CreateRoot/Pay/Close y ≈0,97–1,09 tADA por Delegate de 3–4 hijas |
+
+## Decisiones tomadas en este corte
+
+1. **ADR-003 (nuevo).** El autocierre de una misión por su propio token es una **decisión de diseño intencional**, aclarada por el equipo. AL-04 se reclasificó: la contradicción con ADR-002 era **documental (P2)**; lo que seguía siendo P0 hasta probarse era el aislamiento entre misiones y la inmutabilidad del destino del remanente. ADR-002 quedó enmendado con referencias cruzadas, no reescrito.
+2. **Alcance de un cierre: exactamente una misión.** La cascada se retiró porque el contrato admite un solo input de misión por transición, de modo que nunca fue atómica.
+3. **Alcance recortado para la entrega.** `purchase`/x402 y la consolidación de Treasury quedan fuera del catálogo MCP y con sus rutas REST reservadas al administrador.
+4. **Tres etiquetas de red** (`memory`, `yaci`, `preprod`), con fallo cerrado ante un valor desconocido. Mainnet prohibido.
+
+## Hallazgos del coordinador que la auditoría no registraba
+
+1. **La delegación ya estaba demostrada en cadena.** El documento rector decía que faltaba. Hay dos delegaciones reales en preprod con `valid_contract = true`, que acuñaron 4 y 3 tokens hijos. Es el diferencial del producto y el README no las mencionaba.
+2. **`consumed_by_tx` y `valid_contract` sí están disponibles** en el proveedor efectivo. AL-07 era por lo tanto implementable, no una limitación del proveedor.
+3. **El `.env` convive con `NETWORK=devnet` y `CARDANO_NETWORK=preprod`.** La clave `NETWORK` nunca se redefine mientras las otras aparecen dos veces. Confirma AL-13 empíricamente.
+4. **150 tADA bloqueados en 8 misiones abiertas** en el script address de preprod, incluidas las 7 hijas de las dos delegaciones.
+5. **Vulnerabilidad real no registrada por la auditoría**, encontrada y cerrada por el frente Acceso: `mode: 'sovereign'` en el cierre permitía a un token de misión hacer que **la Treasury del cliente pagara la fee**. Ahora está reservado a cliente/administrador y el esquema `strict` rechaza cualquier campo de destino.
+
+## AL-35 (nuevo, P1) — la API acepta una delegación que la cadena no puede ejecutar
+
+Hallazgo surgido de la medición de exUnits del frente Contrato, con los límites verificados por el coordinador contra los **parámetros vivos de preprod** (epoch 331: `max_tx_ex_mem` 17.500.000, `max_tx_ex_steps` 10.000.000.000).
+
+| Caso | memoria | CPU | Veredicto |
+|---|---:|---:|---|
+| Pay, allowlist 16 | 7,9% | 5,1% | ok |
+| Close | 6,1% | 4,1% | ok |
+| CreateRoot, allowlist 16 | 10,6% | 8,3% | ok |
+| Delegate 4 hijas × 1 destinatario | 30,3% | 19,9% | ok |
+| Delegate 1 × 16 | 37,6% | 29,6% | ok |
+| Delegate 4 × 8 | 57,9% | 43,2% | ok |
+| Delegate 2 × 16 | 60,0% | 50,2% | ok |
+| **Delegate 4 × 16** | **105,3%** | 91,6% | **no entra** |
+
+`shared/schemas.ts` valida hasta 16 destinatarios y 1–4 hijas **de forma independiente**, así que acepta la combinación 4×16: la API valida, el builder arma y el ledger rechaza. Fallo opaco y tardío.
+
+**Decisión:** restricción operativa adicional **Σ destinatarios entre todas las hijas ≤ 32** (envolvente ~60% de memoria), aplicada en el esquema antes de construir. No se tocan los límites del protocolo (1–4 hijas, 16 destinatarios, profundidad 4 siguen siendo invariantes del validador en Aiken).
+
+**Por qué 32 y no más:** la medición se hizo en el harness de Aiken, que **no modela la deserialización del `ScriptContext`**, así que el costo real on-chain puede ser mayor. El margen del 40% es deliberado.
+
+**Causas de fondo, registradas como trabajo on-chain posterior a la entrega** (requieren tocar el validador y por lo tanto redeployar): `validate_delegate` se evalúa completo dos veces, una por `Spend` y otra por `Mint` (ratio medido 2,01x), y `child_narrows` es cuadrático en el tamaño de la allowlist.
+
+## La garantía del autocierre quedó probada on-chain
+
+Era la pregunta abierta más importante tras la aclaración del equipo sobre AL-04, y la respuesta es la fuerte: **la impone el validador, no la API**.
+
+- `accounting.ak:367–381` exige exactamente un output a la dirección `owner_return_address` **leída del datum del input autenticado**, con `lovelace >= in_lovelace`. La transacción **no tiene parámetro de destino**.
+- `accounting.ak:40–62` exige que el UTxO lleve un token cuyo nombre sea el `mission_id` de su propio datum, y `:89` admite un solo input de misión: el token de una misión no puede gastar el UTxO de otra.
+- `Close` exige **cero** outputs de misión (`:378`): padre e hija nunca entran en la misma transacción, así que cerrar la raíz no puede afectar a las hijas.
+
+**Precisión que hubo que registrar:** on-chain `Close` exige **solo la firma de `owner_pkh`** (`mission.ak:143–146`). El autocierre es por lo tanto una **capacidad de la API** —el custodio firma con la Treasury del cliente—, no una facultad on-chain del agente. No debilita la garantía del destino, pero hay que decirlo con precisión y está en ADR-003.
+
+## Bloqueos que dependen de una persona
+
+| Qué | Por qué | Quién |
+|---|---|---|
+| **RT-14** · nombre del equipo e integrantes con correo | No se pueden inventar sin falsear la entrega | Equipo |
+| **RT-16** · publicar el SHA final | No hay credenciales de push: `git push` falla con error de autenticación | Equipo (token de GitHub) |
+| **RT-17** · validar el pitch | Contiene hipótesis de mercado que requieren decisión comercial | Equipo |
+| Revisión independiente | Un solo agente coordinó la remediación; falta revisión externa | Próxima auditoría |
+
+## Riesgo residual declarado
+
+- **Custodia:** las semillas pasaron a tener cifrado en reposo con clave externa a la base, pero KMS/HSM, backup cifrado fuera de línea, rotación y respuesta a incidentes siguen pendientes. **Bloqueante para valor real.**
+- **Reconciliación durable:** mitigada, no cerrada. Una operación incierta queda `UNKNOWN` sin reintento automático, y la recuperación es por operador autorizado.
+- **Paralelismo:** no medido. No se afirma.
+- **Frontend:** la cobertura de T16/T17 corre en jsdom con `fetch` mockeado, no en un navegador real.

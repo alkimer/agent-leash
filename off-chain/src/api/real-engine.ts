@@ -45,17 +45,20 @@ import {
   type Address,
   type ApiError,
   type ChainUtxo,
+  type Cip20Metadata,
   type Lovelace,
   type MissionView,
   type Network,
   type Operation,
   type OperationDetails,
+  type OperationIntent,
   type OperationKind,
+  type OperationResult,
   type PaymentState,
   type PublicationState,
   type Result,
 } from '../shared/index.js';
-import { getUtxoMinLovelace } from '@meshsdk/core';
+import { getUtxoMinLovelace, resolveTxHash } from '@meshsdk/core';
 import type { AgentRecord, SqliteMissionStore } from '../storage/index.js';
 import { generateToken, getPrincipal } from './access.js';
 import { buildMcpConfig } from './orgs.js';
@@ -101,17 +104,22 @@ export interface RealEngineContext {
     agentLabel?: string,
   ) => Operation;
   checkPublication: (details?: OperationDetails) => Result<void>;
+  /**
+   * Reconcile fee and publication against the ledger. `builtFee` is optional because the
+   * mesh builder does not report a fee before confirmation, and `confirmedFeeLovelace`
+   * comes back undefined when it is genuinely unknown: an unmeasured fee is not zero (AL-17).
+   */
   reconcile: (params: {
     txHash: string;
-    builtFee: string;
+    builtFee?: string;
     operationId: string;
     kind: OperationKind;
     details?: OperationDetails;
   }) => Promise<{
-    confirmedFeeLovelace: string;
+    confirmedFeeLovelace?: string;
     publicationState: PublicationState;
     metadataVerifiedAt?: string;
-    publishedMetadata?: unknown;
+    publishedMetadata?: Cip20Metadata;
   }>;
   runtimeSetting: (key: string, fallback: string) => string;
   statusCode: (code: string) => number;
@@ -338,6 +346,41 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
   };
 
   /**
+   * Deterministic hash of a signed transaction, computed locally before submitting (AL-06).
+   * Only the hash is ever stored or returned; the signed body is never logged.
+   */
+  const deterministicTxHash = (signedTxHex: string): string | null => {
+    try {
+      return resolveTxHash(signedTxHex);
+    } catch {
+      return null;
+    }
+  };
+
+  /** Chain status of a hash, never throwing: unreachable is UNKNOWN, not absent. */
+  const observeTxStatus = async (
+    txHash: string,
+  ): Promise<'CONFIRMED' | 'PENDING' | 'NOT_OBSERVED' | 'UNKNOWN'> => {
+    try {
+      const status = await chain.transactionStatus(txHash);
+      if (status === 'CONFIRMED') return 'CONFIRMED';
+      if (status === 'PENDING') return 'PENDING';
+      if (status === 'NOT_FOUND') return 'NOT_OBSERVED';
+      return 'UNKNOWN';
+    } catch {
+      return 'UNKNOWN';
+    }
+  };
+
+  /**
+   * `OperationStatePatch.result` is still typed `{ message: string }` in
+   * `storage/repository.ts` (Ops-infra front). The column stores JSON, so the richer
+   * `OperationResult` travels through this narrow cast. Port widening requested in hand-off.
+   */
+  const resultPatch = (result: OperationResult): { message: string } =>
+    result as { message: string };
+
+  /**
    * Common tail of every mission operation: sign, submit, confirm, reconcile fee + CIP-20,
    * record the fee and close the operation. Returns the final operation and the tx hash.
    */
@@ -350,6 +393,8 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
     sponsorAddress: Address;
     missionId: string;
     amount?: Lovelace;
+    /** Destination recorded in the intent; for Close it is the datum beneficiary. */
+    recipient?: Address;
     childIds?: string[];
     details?: OperationDetails;
   }): Promise<Result<{ operation: Operation; txHash: string; confirmed: boolean }>> => {
@@ -366,26 +411,86 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
       return { ok: false, error: apiError };
     }
 
+    // AL-06: record the signed intention and its deterministic hash BEFORE transmitting, so a
+    // process that dies between submit and bookkeeping leaves a recoverable trace. Only the
+    // hash is stored; the signed body never reaches the database or the logs.
+    const plannedHash = deterministicTxHash(signed);
+    const intent: OperationIntent = {
+      kind: params.kind,
+      missionId: params.missionId,
+      ...(params.recipient ? { recipient: params.recipient } : {}),
+      ...(params.amount ? { amount: params.amount } : {}),
+      ...(plannedHash ? { txHash: plannedHash } : {}),
+      recordedAt: new Date().toISOString(),
+    };
+    await store.updateOperationState(params.operationId, {
+      paymentState: 'SIGNED',
+      missionId: params.missionId,
+      ...(plannedHash ? { txHash: plannedHash } : {}),
+      result: resultPatch({
+        message: 'Signed transaction recorded before submission (AL-06).',
+        intent,
+      }),
+    });
+
     const settlement = await settle(signed);
     if (!settlement.ok) {
+      // A transport error does not prove the node ignored the transaction. Ask the chain
+      // about the hash we already know, and if it cannot answer, leave the operation UNKNOWN
+      // with automatic retries blocked instead of declaring a failure that may be false.
+      if (plannedHash) {
+        const observed = await observeTxStatus(plannedHash);
+        if (observed === 'CONFIRMED') {
+          const recovered = await store.updateOperationState(params.operationId, {
+            paymentState: 'CONFIRMED',
+            txHash: plannedHash,
+            result: resultPatch({
+              message: 'Submission answered with an error but the transaction is confirmed on chain.',
+              intent,
+            }),
+          });
+          if (!recovered.ok) return recovered;
+          return ok({ operation: recovered.data, txHash: plannedHash, confirmed: true });
+        }
+        const reason = `submission failed with ${settlement.error.code} after signing; the node may still have received it (observed: ${observed})`;
+        const pending = await store.updateOperationState(params.operationId, {
+          paymentState: 'UNKNOWN',
+          txHash: plannedHash,
+          error: {
+            code: ErrorCodes.TX_STATUS_UNKNOWN,
+            message: reason,
+            retryable: false,
+          },
+          result: resultPatch({
+            message: `Outcome not proven: ${reason}. Reconcile with POST /api/operations/${params.operationId}/reconcile; do not re-send.`,
+            intent,
+            reconciliation: {
+              required: true,
+              autoRetryBlocked: true,
+              reason,
+              observed: observed === 'UNKNOWN' ? 'NOT_OBSERVED' : observed,
+              lastCheckedAt: new Date().toISOString(),
+            },
+          }),
+        });
+        if (!pending.ok) return pending;
+        return ok({ operation: pending.data, txHash: plannedHash, confirmed: false });
+      }
       await failOp(params.operationId, settlement.error);
       return settlement;
     }
     const confirmed = settlement.data.status === 'CONFIRMED';
-    const finalState: PaymentState = confirmed
-      ? 'CONFIRMED'
-      : settlement.data.status === 'REJECTED'
-        ? 'REJECTED'
-        : 'UNKNOWN';
+    // A 404 from the indexer after polling is silence, not a verdict (AL-06): never REJECTED.
+    const finalState: PaymentState = confirmed ? 'CONFIRMED' : 'UNKNOWN';
 
     const reconciled = await ctx.reconcile({
       txHash: settlement.data.txHash,
-      builtFee: '0',
       operationId: params.operationId,
       kind: params.kind,
       ...(params.details ? { details: params.details } : {}),
     });
-    if (confirmed) {
+    // AL-17: an unmeasured fee is not a zero fee. Record one only when the ledger reported it.
+    if (confirmed && reconciled.confirmedFeeLovelace) {
       await store.recordFee({
         orgId: params.orgId,
         network,
@@ -401,19 +506,40 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
       paymentState: finalState,
       missionId: params.missionId,
       txHash: settlement.data.txHash,
-      fee: reconciled.confirmedFeeLovelace,
-      confirmedFeeLovelace: reconciled.confirmedFeeLovelace,
+      ...(reconciled.confirmedFeeLovelace
+        ? {
+            fee: reconciled.confirmedFeeLovelace,
+            confirmedFeeLovelace: reconciled.confirmedFeeLovelace,
+          }
+        : {}),
       publicationState: reconciled.publicationState,
       ...(reconciled.metadataVerifiedAt ? { metadataVerifiedAt: reconciled.metadataVerifiedAt } : {}),
+      // AL-16: persist what was actually published, so a later read of the record can be audited.
+      ...(reconciled.publishedMetadata ? { publishedMetadata: reconciled.publishedMetadata } : {}),
       ...(params.amount ? { amount: params.amount } : {}),
       ...(params.childIds ? { childIds: params.childIds } : {}),
       rail: 'direct',
+      ...(confirmed
+        ? {}
+        : {
+            result: resultPatch({
+              message: `Outcome not proven: ${settlement.data.reason ?? 'chain status unknown after submit'}. Reconcile with POST /api/operations/${params.operationId}/reconcile; do not re-send.`,
+              intent,
+              reconciliation: {
+                required: true,
+                autoRetryBlocked: true,
+                reason: settlement.data.reason ?? 'chain status unknown after submit',
+                observed: 'NOT_OBSERVED',
+                lastCheckedAt: new Date().toISOString(),
+              },
+            }),
+          }),
       ...(settlement.data.reason
         ? {
             error: {
               code: ErrorCodes.TX_SUBMIT_FAILED,
               message: settlement.data.reason,
-              retryable: finalState === 'UNKNOWN',
+              retryable: false,
             },
           }
         : {}),
@@ -491,22 +617,17 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         return;
       }
       const payload = parsed.data;
-      const agent = payload.agentId
-        ? hdAgent(store.getAgent(payload.agentId), keys.data.orgId, payload.agentId)
-        : provisionPerMissionHdKey(keys.data.orgId);
-      if (!agent.ok) {
-        send(res, agent);
-        return;
-      }
-      if (payload.policy.recipients.includes(agent.data.address)) {
-        send(res, errCode(ErrorCodes.POLICY_VIOLATION, 'The agent cannot be one of its own recipients'));
-        return;
-      }
+      // AL-09: the publication policy is verified here, before the transaction is assembled
+      // and before any key exists, so a forbidden request never reaches the builder.
       const publication = ctx.checkPublication(payload.details);
       if (!publication.ok) {
         send(res, publication);
         return;
       }
+      // AL-09: NO key derivation before idempotency is consulted. Deriving here made every
+      // replay of the same operationId allocate another HD mission key (orphan rows in
+      // `agents`) even when the request could never produce a transaction. Derivation now
+      // happens inside the idempotent body, so a replay returns the stored operation instead.
 
       const agentLabel = readAgentLabel(req);
       await withOperation(
@@ -526,6 +647,25 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
           },
         },
         async () => {
+          // Keys and mutable preconditions, now that this operationId is known to be new.
+          const agent = payload.agentId
+            ? hdAgent(store.getAgent(payload.agentId), keys.data.orgId, payload.agentId)
+            : provisionPerMissionHdKey(keys.data.orgId);
+          if (!agent.ok) {
+            await failOp(payload.operationId, agent.error);
+            send(res, agent);
+            return;
+          }
+          if (payload.policy.recipients.includes(agent.data.address)) {
+            const violation = errCode<never>(
+              ErrorCodes.POLICY_VIOLATION,
+              'The agent cannot be one of its own recipients',
+            );
+            if (!violation.ok) await failOp(payload.operationId, violation.error);
+            send(res, violation);
+            return;
+          }
+
           const [ownerUtxos, sponsorUtxos, tip] = await Promise.all([
             chain.listAddressUtxos(treasury.address),
             chain.listAddressUtxos(sponsor.address),
@@ -706,6 +846,7 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             sponsorAddress: keys.data.sponsor.address,
             missionId: mission.id,
             amount: payload.amount,
+            recipient: payload.recipient,
             ...(payload.details ? { details: payload.details } : {}),
           });
           if (!result.ok) {
@@ -760,32 +901,16 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         send(res, errCode(ErrorCodes.FORBIDDEN, 'Mission is not assigned to this agent'));
         return;
       }
-      const childAgentPkhs: Record<string, string> = {};
-      for (let i = 0; i < payload.children.length; i += 1) {
-        const child = payload.children[i]!;
-        const childAgent = child.agentId
-          ? hdAgent(store.getAgent(child.agentId), orgId, child.agentId)
-          : provisionPerMissionHdKey(orgId);
-        if (!childAgent.ok) {
-          send(res, childAgent);
-          return;
-        }
-        if (child.policy.recipients.includes(childAgent.data.address)) {
-          send(
-            res,
-            errCode(
-              ErrorCodes.POLICY_VIOLATION,
-              `Mission agent '${child.agentId ?? `#${i + 1}`}' cannot be its own recipient`,
-            ),
-          );
-          return;
-        }
-        if (child.agentId) {
-          childAgentPkhs[child.agentId] = childAgent.data.keyHash;
-        }
-        childAgentPkhs[`__idx:${i}`] = childAgent.data.keyHash;
+      // AL-16/AL-17: one single publication policy, verified before the transaction is built.
+      // Delegate used to skip this check entirely, so a delegation could carry public CIP-20
+      // metadata while the policy forbade it and the operation stayed NOT_REQUESTED.
+      const publication = ctx.checkPublication(payload.details);
+      if (!publication.ok) {
+        send(res, publication);
+        return;
       }
 
+      // AL-09: child keys are derived inside the idempotent body (see CreateRoot), never here.
       const agentLabel = readAgentLabel(req);
       await withOperation(
         res,
@@ -796,11 +921,40 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
           missionId: mission.id,
           orgId,
           ...(agentLabel ? { agentLabel } : {}),
+          // AL-16: the same frozen `details` object reaches the operation record, the builder
+          // and the reconciliation, so what was published and what was registered agree.
+          ...(payload.details ? { details: payload.details } : {}),
           payload: { missionId: mission.id, ...payload },
           sponsorAddress: keys.data.sponsor.address,
           onReplay: async (op) => send(res, ok(op)),
         },
         async () => {
+          const childAgentPkhs: Record<string, string> = {};
+          for (let i = 0; i < payload.children.length; i += 1) {
+            const child = payload.children[i]!;
+            const childAgent = child.agentId
+              ? hdAgent(store.getAgent(child.agentId), orgId, child.agentId)
+              : provisionPerMissionHdKey(orgId);
+            if (!childAgent.ok) {
+              await failOp(payload.operationId, childAgent.error);
+              send(res, childAgent);
+              return;
+            }
+            if (child.policy.recipients.includes(childAgent.data.address)) {
+              const violation = errCode<never>(
+                ErrorCodes.POLICY_VIOLATION,
+                `Mission agent '${child.agentId ?? `#${i + 1}`}' cannot be its own recipient`,
+              );
+              if (!violation.ok) await failOp(payload.operationId, violation.error);
+              send(res, violation);
+              return;
+            }
+            if (child.agentId) {
+              childAgentPkhs[child.agentId] = childAgent.data.keyHash;
+            }
+            childAgentPkhs[`__idx:${i}`] = childAgent.data.keyHash;
+          }
+
           const [sponsorUtxos, tip] = await Promise.all([
             chain.listAddressUtxos(keys.data.sponsor.address),
             chain.chainTip(),
@@ -830,6 +984,9 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             sponsorAddress: keys.data.sponsor.address,
             missionId: mission.id,
             ...(built.data.childIds ? { childIds: built.data.childIds } : {}),
+            // AL-16: the same `details` the policy approved and the builder used, so the
+            // record and the reconciliation describe the metadata the transaction carries.
+            ...(payload.details ? { details: payload.details } : {}),
           });
           if (!result.ok) {
             send(res, result);
@@ -929,99 +1086,13 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
           onReplay: async (op) => send(res, ok(op)),
         },
         async () => {
-          const descendants = await store.listActiveDescendants(mission.id);
-          for (const desc of descendants) {
-            const descLive = await liveMission(desc.id);
-            if (!descLive.ok) {
-              if (
-                descLive.error.code === ErrorCodes.MISSION_NOT_ACTIVE ||
-                descLive.error.code === ErrorCodes.MISSION_NOT_FOUND
-              ) {
-                await store.upsertMission({
-                  ...desc,
-                  status: 'CLOSED',
-                  reserved: '0',
-                  spendable: '0',
-                  observedAt: new Date().toISOString(),
-                });
-                store.revokeMissionCredentials(orgId, desc.id);
-                continue;
-              }
-              await failOp(payload.operationId, descLive.error);
-              send(res, descLive);
-              return;
-            }
-
-            const descOpId = `${payload.operationId}:cascade:${desc.id.slice(0, 8)}`;
-            await store.createOperationIdempotent(
-              `client:${orgId}`,
-              ctx.makeInitialOperation(
-                descOpId,
-                'CLOSE',
-                desc.id,
-                orgId,
-                undefined,
-                agentLabel,
-              ),
-              requestHash({ missionId: desc.id, parentOperationId: payload.operationId }),
-            );
-
-            const descSponsorUtxos = await chain.listAddressUtxos(keys.data.sponsor.address);
-            const descBuilt = await buildMeshCloseTx({
-              meshProvider,
-              mission: {
-                ...descLive.data.mission,
-                utxo: descLive.data.utxo.ref,
-                reserved: descLive.data.utxo.lovelace,
-              },
-              missionDatum: descLive.data.datum,
-              missionUtxo: descLive.data.utxo,
-              sponsorAddress: keys.data.sponsor.address,
-              sponsorUtxos: descSponsorUtxos,
-              operationId: descOpId,
-            });
-            if (!descBuilt.ok) {
-              await failOp(descOpId, descBuilt.error);
-              await failOp(payload.operationId, descBuilt.error);
-              send(res, descBuilt);
-              return;
-            }
-
-            const descResult = await signSubmitRecord({
-              operationId: descOpId,
-              kind: 'CLOSE',
-              orgId,
-              txHex: descBuilt.data.txHex,
-              signers: [keys.data.treasury.signer, keys.data.sponsor.signer],
-              sponsorAddress: keys.data.sponsor.address,
-              missionId: desc.id,
-              amount: descLive.data.utxo.lovelace,
-            });
-            if (!descResult.ok) {
-              await failOp(payload.operationId, descResult.error);
-              send(res, descResult);
-              return;
-            }
-            if (!descResult.data.confirmed) {
-              const failure = errCode(
-                ErrorCodes.TX_STATUS_UNKNOWN,
-                `Cascade close of descendant '${desc.id}' was not confirmed (${descResult.data.operation.paymentState})`,
-              );
-              if (!failure.ok) {
-                await failOp(payload.operationId, failure.error);
-              }
-              send(res, failure);
-              return;
-            }
-            await store.upsertMission({
-              ...descLive.data.mission,
-              status: 'CLOSED',
-              reserved: '0',
-              spendable: '0',
-              observedAt: new Date().toISOString(),
-            });
-            store.revokeMissionCredentials(orgId, desc.id);
-          }
+          // Decision of 12/12/2026 (audit §9; F05, DB-12, E2E-07, ADR-002 §2.4): a Close affects
+          // ONLY this mission. The contract takes exactly one mission input per transition
+          // (on-chain/lib/mission/accounting.ak:76-93), so the removed cascade was a sequence of
+          // independent transactions that could stop half-way and that marked descendants CLOSED
+          // when liveMission answered MISSION_NOT_FOUND / MISSION_NOT_ACTIVE -- missing data, not
+          // proof of burn or of returned funds (AL-04 effect / AL-10). Descendants keep their
+          // ACTIVE status, balance, mission token and credential.
 
           const sponsorUtxos = await chain.listAddressUtxos(keys.data.sponsor.address);
           const built = await buildMeshCloseTx({
@@ -1054,6 +1125,9 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
             sponsorAddress: keys.data.sponsor.address,
             missionId: mission.id,
             amount: utxo.lovelace,
+            // ADR-003 §2.3: the destination is the datum's `owner_return_address`, read from
+            // the live UTxO. No request field can redirect it; recorded here for auditing.
+            recipient: datum.ownerReturnAddress,
             ...(payload.details ? { details: payload.details } : {}),
           });
           if (!result.ok) {

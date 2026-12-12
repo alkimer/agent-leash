@@ -1,7 +1,15 @@
-# Pendientes v1 — Agent-Leash (estado al 11/12/2026)
+# Pendientes v1 — Agent-Leash (estado al 11/12/2026, revisado el 12/12/2026)
 
 Lo que falta después de implementar el modelo custodio (ADR-001: D1–D7) en preprod.
-Referencias: [ADR-001](docs/adr/ADR-001-modelo-custodio.md) · [spec/owners.md](spec/owners.md) · [spec/mission.md](spec/mission.md)
+Referencias: [ADR-001](docs/adr/ADR-001-modelo-custodio.md) ·
+[ADR-002](docs/adr/ADR-002-tokens-por-mision.md) ·
+[ADR-003](docs/adr/ADR-003-autocierre-de-mision.md) ·
+[spec/clients.md](spec/clients.md) · [spec/mission.md](spec/mission.md)
+
+> **Nota del 12/12/2026.** Algunos escenarios de este documento son anteriores a ADR-002 y
+> ADR-003. Ante una discrepancia manda el ADR: el cierre es individual (no recorre
+> descendientes) y el `TOKEN_MISSION` puede cerrar **su propia** misión, sin poder alterar el
+> destino del remanente.
 
 ## Estado de partida
 
@@ -52,7 +60,14 @@ Referencias: [ADR-001](docs/adr/ADR-001-modelo-custodio.md) · [spec/owners.md](
     - Si una operación queda `UNKNOWN` (timeout ambiguo), no hay un proceso que la resuelva después.
     - Una misión gastada fuera de la API (por ejemplo, cerrada con el CLI) sigue `ACTIVE` en la base. Hace falta un job que relea el script address y actualice las misiones.
 11. **Misiones vencidas.** No se cierran solas; el dinero queda bloqueado hasta un Close manual.
-12. **x402 / purchase.** Deshabilitado en preprod: el motor real no lo implementa.
+12. **x402 / purchase — NO OPERATIVO (AL-22).** `purchase` devuelve `X402_DISABLED` con la
+    bandera en cualquiera de sus dos valores, porque no hay facilitador verificado, y el motor
+    real no lo implementa. Para esta entrega la herramienta queda **oculta/deshabilitada** y no
+    se anuncia como capacidad. No se afirma integración x402 en README, UI ni pitch. El
+    catálogo de proveedores (`api/providers.ts`) y el servicio hermano `test-services`
+    **no equivalen a un marketplace**: son un registro y seis endpoints GET de prueba. El PAY
+    directo con metadata es un mecanismo distinto de una compra 402 con entrega idempotente.
+    Completar el spike con un facilitador antes de implementar otro rail.
 13. **Close soberano.** No se soporta. Solo existe el Close pagado por el Sponsor, y se quitó el botón.
 14. **Recargas.** Si al Sponsor le tocan menos de 8 tADA, recibe un solo UTxO y no alcanza para fee + collateral (necesita ≥ 5 tADA de collateral + otro UTxO). Definir un mínimo de recarga o un mínimo para el Sponsor.
 15. **Precio de las recargas.** El cálculo en USD sigue simulado en la API (`topup_sim_usd_cents_per_ada`, `topup_markup_bps`). No hay cobro real ni facturación.
@@ -60,13 +75,20 @@ Referencias: [ADR-001](docs/adr/ADR-001-modelo-custodio.md) · [spec/owners.md](
 
 ## 🟡 Seguridad / acceso
 
-17. **La web sin login solo funciona con el proxy de Vite** (`./dev.sh`), que agrega el token admin del lado del servidor. Si el frontend se publica compilado, hace falta un proxy equivalente y autenticación real.
+17. **Autenticación de la consola (AL-01, resuelto en el proxy el 12/12/2026).** El proxy de
+    Vite **ya no agrega** el token admin: ningún visitante anónimo obtiene privilegios de
+    escritura. Queda pendiente del frente Frontend que el dashboard ofrezca dónde presentar una
+    credencial propia, porque hoy no envía ninguna cabecera `Authorization`; mientras tanto, en
+    `preprod` el panel local no puede escribir. La consola alojada va detrás de Basic Auth sobre
+    TLS (ver `docs/deploy-vps.md`).
 18. **Token admin** autogenerado en `data/private/preprod/admin-api-token`. Sin rotación ni vencimiento.
 19. **Tokens de owner y agente** sin vencimiento. Solo existe rotación manual.
 
 ## 🟣 Despliegue (VPS)
 
-- **Web pública abierta con acceso admin** (`agentleash.neurentia.tech`, decisión del 11/12/2026): cualquiera con la URL puede mover los tADA. Ver `docs/deploy-vps.md`.
+- **Acceso a la web pública: cerrado el 12/12/2026** (revierte la decisión del 11/12). nginx ya
+  no inyecta el token admin; la consola exige autenticación independiente y los evaluadores
+  reciben credenciales acotadas por un canal privado. Ver `docs/deploy-vps.md`.
 - **MCP remoto en conectores de claude.ai:** necesita OAuth; hoy solo funciona con clientes que envían el header (Claude Code, SDK).
 - **Hooks de certbot de `haproxy`** en el VPS fallan (haproxy no instalado), heredados del servidor; revisar con el proyecto `medios`.
 - **Dos instancias con las mismas semillas** (Mac y VPS): operar solo desde el VPS.
@@ -84,7 +106,10 @@ Referencias: [ADR-001](docs/adr/ADR-001-modelo-custodio.md) · [spec/owners.md](
 
 ## 📄 Documentación
 
-25. **`docs/instalacion-local.md`.** Usa `API_PORT` / `API_HOST`, pero el server lee `PORT` / `HOST`.
+25. ~~**`docs/instalacion-local.md` usa `API_PORT` / `API_HOST`.**~~ **Resuelto (12/12/2026).**
+    La guía usa `HOST` / `PORT`, las mismas claves que leen el servidor, `dev.sh` y el proxy de
+    Vite. `.env.example` las documenta y conserva `API_HOST` / `API_PORT` solo como alias
+    histórico que `dev.sh` acepta con aviso.
 26. **Guías desactualizadas.** `docs/guia-preprod-paso-a-paso.md` y `docs/manual-test-step-by-step.md` todavía describen la wallet CIP-30 y los owners simulados.
 27. **Documento en Claude Docs** "Agent-Leash — Owners, wallets y credenciales (ADR-001 Fase 1)". Describe la Fase 1 (claves simuladas); actualizarlo con claves reales, motor real, inventario y Distributor. Queda pendiente la copia en markdown dentro de `docs/`.
 28. **Handoff.** Actualizar `docs/estados/` con este estado.

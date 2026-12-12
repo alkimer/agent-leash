@@ -12,12 +12,37 @@
 # failure. The end-to-end CI smoke test uses this so a green run proves the
 # devnet actually came up and the seam ran — never a vacuous skip.
 #
+# AL-20 / RT-06. In strict mode this script additionally proves the PROTOCOL's own
+# journey ran, not just the GiftCard scaffold example:
+#   * it exports the explicit network profile CHAIN_MODE=yaci (decision 4: the
+#     three labels are `memory` | `yaci` | `preprod`, an unknown value fails
+#     closed) instead of letting a bare INDEXER_URL decide;
+#   * it asks T22 (off-chain/tests/e2e/mission-yaci.test.ts) to drop a run
+#     manifest and REFUSES to exit 0 unless that manifest shows the whole
+#     CreateRoot → Pay → Delegate → Pay → Close → Close journey confirmed on
+#     this devnet. A skip in the real phase is a failure, never a silent pass.
+#
 # Invoked via `sh scripts/devnet-test.sh` (no exec bit; see the interface
 # contract). Yaci DevKit supports Linux x64 and macOS arm64 (not Windows).
 set -eu
 
 API_URL="http://localhost:8080/api/v1/"
 LOG=".yaci-devnet.log"
+# Where T22 writes its run manifest (read back below to prove it really ran).
+MISSION_MANIFEST="$(pwd)/.mission-yaci-run.json"
+
+# Genesis of the throwaway devnet. The epoch length is NOT cosmetic: a node can
+# only convert slots to POSIX time up to the end of the current epoch, and
+# `off-chain/src/chain/mesh-builder.ts` builds every mission transaction with a
+# 900-slot validity window. Yaci DevKit's default 600-slot epochs make that
+# window cross the forecast horizon, and the node answers
+#   "Uncomputable slot arithmetic; transaction's validity bounds go beyond the
+#    foreseeable end of the current era: PastHorizon ..."
+# so NO mission transaction can ever be evaluated. A 86400-slot epoch (24 h at
+# 1 s slots) leaves the 900-slot window far inside the horizon.
+EPOCH_LENGTH="${YACI_EPOCH_LENGTH:-86400}"
+SLOT_LENGTH="${YACI_SLOT_LENGTH:-1}"
+BLOCK_TIME="${YACI_BLOCK_TIME:-1}"
 # Written by the npm `yaci-devkit` wrapper; a later `yaci-devkit` run kills the
 # PID it names.
 YACI_PIDFILE="$HOME/.yaci-cli/yaci-cli.pid"
@@ -113,11 +138,15 @@ echo "Starting ephemeral Yaci devnet (logs: $LOG) ..."
 # stop_devnet can stop all of it at once. `setsid` does this on Linux; job
 # control does it elsewhere (macOS), but dash turns job control off when
 # there is no terminal, as in CI.
+DEVKIT_ARGS="--enable-yaci-store --epoch-length $EPOCH_LENGTH --slot-length $SLOT_LENGTH --block-time $BLOCK_TIME"
+echo "  genesis: epoch-length=$EPOCH_LENGTH slot-length=$SLOT_LENGTH block-time=$BLOCK_TIME"
 if command -v setsid >/dev/null 2>&1; then
-  nohup setsid yaci-devkit up --enable-yaci-store >"$LOG" 2>&1 &
+  # shellcheck disable=SC2086 # word splitting is intended for the flag list
+  nohup setsid yaci-devkit up $DEVKIT_ARGS >"$LOG" 2>&1 &
 else
   set -m 2>/dev/null
-  nohup yaci-devkit up --enable-yaci-store >"$LOG" 2>&1 &
+  # shellcheck disable=SC2086 # word splitting is intended for the flag list
+  nohup yaci-devkit up $DEVKIT_ARGS >"$LOG" 2>&1 &
   set +m
 fi
 DEVNET_PID=$!
@@ -134,6 +163,7 @@ const deadline = Date.now() + 150000;
 let firstHeight;
 let chainReady = false;
 let lastFaucet = 'no response';
+let faucetAttempt = 0;
 const probe = async () => {
   try {
     if (!chainReady) {
@@ -164,11 +194,28 @@ const probe = async () => {
         body: JSON.stringify({ address: probeAddress, adaAmount: 2 }),
         signal: AbortSignal.timeout(20000),
       });
-      if (res.ok) process.exit(0);
-      lastFaucet = 'HTTP ' + res.status + ' ' + (await res.text());
+      const body = await res.text();
+      // AL-20 point 4: the faucet failed intermittently in two audit runs with
+      // the cause never isolated, so EVERY attempt is printed with its status and
+      // body. It also answers HTTP 200 with {"status": false} on some failures,
+      // which a bare res.ok reads as success.
+      let acknowledged = res.ok;
+      try {
+        const parsed = JSON.parse(body);
+        if (typeof parsed.status === 'boolean') acknowledged = res.ok && parsed.status;
+      } catch { /* not JSON: the status code is all we have */ }
+      faucetAttempt += 1;
+      console.log('  faucet attempt ' + faucetAttempt + ': HTTP ' + res.status +
+        ' ' + body.slice(0, 200).replace(/\s+/g, ' '));
+      if (acknowledged) process.exit(0);
+      lastFaucet = 'HTTP ' + res.status + ' ' + body.slice(0, 300);
     }
   } catch (err) {
-    if (chainReady) lastFaucet = String(err);
+    if (chainReady) {
+      faucetAttempt += 1;
+      lastFaucet = String(err);
+      console.log('  faucet attempt ' + faucetAttempt + ' threw: ' + lastFaucet);
+    }
   }
   if (Date.now() > deadline) {
     console.error(chainReady
@@ -185,12 +232,62 @@ probe();
 # standalone smoke test.
 INDEXER_URL="$API_URL" node integration.test.mjs
 
-# Run any off-chain or fullstack component's suite against this devnet too. Its
-# integration tests pick up INDEXER_URL and self-skip when no devnet is set.
+# Run any off-chain or fullstack component's suite against this devnet too.
+#
+# CHAIN_MODE=yaci is the EXPLICIT network profile (decision 4). The integration
+# and E2E suites gate on that label, not on a bare INDEXER_URL — that was the
+# AL-20 defect, where a .env pointing at Demeter/preprod silently enabled tests
+# named after the Yaci devnet.
+rm -f "$MISSION_MANIFEST"
+ran_mission_e2e=0
 for component in off-chain protocol; do
   if [ -f "../$component/Justfile" ]; then
-    echo "Running $component integration tests against the devnet ..."
-    INDEXER_URL="$API_URL" YACI_ADMIN_URL="http://localhost:10000" \
+    echo "Running $component integration + E2E tests against the devnet (CHAIN_MODE=yaci) ..."
+    CHAIN_MODE=yaci \
+    INDEXER_URL="$API_URL" \
+    YACI_ADMIN_URL="http://localhost:10000" \
+    MISSION_E2E_MANIFEST="$MISSION_MANIFEST" \
       just -f "../$component/Justfile" test
+    ran_mission_e2e=1
   fi
 done
+
+# The protocol's own journey must have run. A green GiftCard smoke test is NOT a
+# substitute: it exercises the scaffold example, not the `mission` validator.
+if [ -n "${CARDANO_INIT_REQUIRE_DEVNET:-}" ]; then
+  if [ "$ran_mission_e2e" -eq 0 ]; then
+    echo "✗ No off-chain component to run the mission E2E against, but CARDANO_INIT_REQUIRE_DEVNET is set."
+    exit 1
+  fi
+  if [ ! -f "$MISSION_MANIFEST" ]; then
+    echo "✗ The mission E2E (T22) left no run manifest at $MISSION_MANIFEST."
+    echo "  Under CARDANO_INIT_REQUIRE_DEVNET the protocol journey must actually run on this"
+    echo "  devnet; a skipped or absent T22 is a failure, not a pass."
+    exit 1
+  fi
+  node -e "
+    const fs = require('node:fs');
+    const m = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+    const expected = ['CreateRoot', 'Pay(root)', 'Delegate', 'Pay(child)', 'Close(root)', 'Close(child)'];
+    const steps = (m.steps ?? []).map((s) => s.step);
+    const problems = [];
+    if (m.skipped !== false) problems.push('the manifest does not report skipped=false');
+    if (m.network?.profile !== 'yaci') problems.push('profile is ' + m.network?.profile + ', not yaci');
+    for (const step of expected) {
+      const hit = (m.steps ?? []).find((s) => s.step === step);
+      if (!hit) problems.push('missing confirmed step ' + step);
+      else if (!/^[0-9a-f]{64}\$/.test(hit.txHash ?? '')) problems.push(step + ' has no tx hash');
+    }
+    if (!(m.rejections ?? []).length) problems.push('no out-of-policy rejection was exercised');
+    if (problems.length) {
+      console.error('✗ The mission E2E manifest does not prove the journey ran:');
+      for (const p of problems) console.error('  - ' + p);
+      process.exit(1);
+    }
+    console.log('✓ T22 mission journey confirmed on the Yaci devnet (profile=' + m.network.profile +
+      ', magic=' + m.network.protocolMagic + '):');
+    for (const s of m.steps) console.log('    ' + s.step + ' tx=' + s.txHash + ' fee=' + s.feeLovelace);
+    for (const r of m.rejections) console.log('    rejected ' + r.case + ' at: ' + r.layer);
+    console.log('    total fees: ' + m.totalFeeLovelace + ' lovelace');
+  " "$MISSION_MANIFEST" || exit 1
+fi

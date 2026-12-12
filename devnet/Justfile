@@ -8,9 +8,12 @@
 # Blockfrost-compatible API at http://localhost:8080/api/v1/). Two entry points:
 #
 #   just test   SELF-CONTAINED: starts a throwaway devnet, runs the integration
-#               test against it, then tears it down — all in one command, no
-#               `just dev` needed first. If yaci-devkit isn't installed it skips
-#               and passes, so CI without it stays green.
+#               test AND the protocol's own E2E journey (T22) against it, then
+#               tears it down — all in one command, no `just dev` needed first.
+#               If yaci-devkit isn't installed it skips and passes, so CI without
+#               it stays green. With CARDANO_INIT_REQUIRE_DEVNET=1 every skip
+#               becomes a failure and T22 must leave a run manifest proving the
+#               mission journey confirmed on this devnet (AL-20 / RT-06).
 #   just dev    start a PERSISTENT devnet (for iterating with off-chain
 #               create/redeem) and write its connection details into ../.env
 #               (INDEXER_URL / INDEXER_PORT / YACI_ADMIN_URL). Off-chain
@@ -46,6 +49,7 @@ dev:
 # can't restart the node, then its components, which run from ~/.yaci-cli.
 # A no-op when nothing is running.
 clean:
+    @rm -f .yaci-devnet.log .mission-yaci-run.json
     @pid_file="$HOME/.yaci-cli/yaci-cli.pid"; if [ -f "$pid_file" ]; then pid="$(cat "$pid_file")"; if ps -p "$pid" -o comm= 2>/dev/null | grep -q yaci-cli; then kill "$pid"; fi; rm -f "$pid_file"; fi
     @pkill -f "$HOME/.yaci-cli/" 2>/dev/null || true
     @node scripts/set-env.mjs --clear

@@ -237,6 +237,20 @@ describe('Clients, credentials and mission-token scoping — ADR-001 + ADR-002',
     expect(rootRes.json.data.mission.agentId).toBeUndefined();
     expect(rootToken).toMatch(/^al_msn_/);
 
+    // Payload reused to prove a TOKEN_MISSION cannot create root missions of its own.
+    const rootPayloadForScope = {
+      operationId: randomUUID(),
+      name: 'No permitido',
+      amount: '10000000',
+      policy: {
+        maxPayment: '1000000',
+        recipients: [RECIPIENT],
+        expiryMs: futureExpiry,
+        mayDelegate: false,
+        maxDepth: 0,
+      },
+    };
+
     // 2. whoami identifies client vs mission
     const whoClient = await call('GET', '/api/auth/whoami', { token: clientToken });
     expect(whoClient.json.data).toMatchObject({ kind: 'client', orgId: 'acme-adr2' });
@@ -251,14 +265,13 @@ describe('Clients, credentials and mission-token scoping — ADR-001 + ADR-002',
     // 3. TOKEN_MISSION cannot call client/admin routes
     expect((await call('GET', '/api/orgs', { token: rootToken })).status).toBe(403);
     expect((await call('GET', '/api/client/wallets', { token: rootToken })).status).toBe(403);
-    expect(
-      (
-        await call('POST', `/api/missions/${rootId}/close`, {
-          token: rootToken,
-          body: { operationId: randomUUID() },
-        })
-      ).status,
-    ).toBe(403);
+    expect((await call('POST', '/api/missions/root', { token: rootToken, body: rootPayloadForScope })).status).toBe(403);
+    expect((await call('POST', `/api/missions/${rootId}/token`, { token: rootToken })).status).toBe(403);
+    expect((await call('POST', `/api/missions/${rootId}/token/revoke`, { token: rootToken })).status).toBe(403);
+    // ADR-003 §2.1: closing is NOT a client/admin-only route — a TOKEN_MISSION may close its own
+    // mission (self-close is deliberate: the agent ends its own mission without a human). The
+    // positive case runs in step 7, after delegation; a close of someone else's mission is
+    // refused there and in tests/security/authorization.test.ts (ADR-003 §4).
 
     // 4. Delegate 2 sub-missions WITHOUT agentId -> each gets its own derived key and its own TOKEN_MISSION
     const delRes = await call('POST', `/api/missions/${rootId}/delegate`, {
@@ -300,6 +313,7 @@ describe('Clients, credentials and mission-token scoping — ADR-001 + ADR-002',
     expect(child2.missionToken).toMatch(/^al_msn_/);
     expect(child1.missionToken).not.toBe(child2.missionToken);
     expect(child1.missionToken).not.toBe(rootToken);
+    const child2Token: string = child2.missionToken;
 
     // Parent token can READ child missions, but CANNOT pay on child mission
     expect((await call('GET', `/api/missions/${child1.missionId}`, { token: rootToken })).status).toBe(200);
@@ -344,6 +358,98 @@ describe('Clients, credentials and mission-token scoping — ADR-001 + ADR-002',
     expect(revoked.status).toBe(200);
     expect(revoked.json.data.revokedCount).toBe(1);
     expect((await call('GET', `/api/missions/${child1.missionId}`, { token: rotatedToken })).status).toBe(401);
+
+    // 7. Close policy (ADR-003 §2.1-§2.4). A TOKEN_MISSION closes ONLY its own mission.
+    // 7.a a mission of ANOTHER organization -> 403
+    const other = await call('POST', '/api/orgs', { body: { orgId: 'otra-adr3', name: 'Otra ADR3' } });
+    expect(other.status, other.text).toBe(201);
+    const otherToken: string = other.json.data.clientCredential.token;
+    chain.seedAddressUtxo(other.json.data.org.treasuryAddress, '100000000');
+    for (let i = 0; i < 3; i += 1) chain.seedAddressUtxo(other.json.data.org.sponsorAddress, '10000000');
+    const otherRoot = await call('POST', '/api/missions/root', {
+      token: otherToken,
+      body: {
+        operationId: randomUUID(),
+        name: 'Misión ajena',
+        amount: '20000000',
+        policy: {
+          maxPayment: '5000000',
+          recipients: [RECIPIENT],
+          expiryMs: futureExpiry,
+          mayDelegate: false,
+          maxDepth: 0,
+        },
+      },
+    });
+    expect(otherRoot.status, otherRoot.text).toBe(201);
+    const otherMissionId: string = otherRoot.json.data.mission.id;
+    const closeForeign = await call('POST', `/api/missions/${otherMissionId}/close`, {
+      token: child2Token,
+      body: { operationId: randomUUID() },
+    });
+    expect(closeForeign.status, closeForeign.text).toBe(403);
+    // ...and the other client cannot close ours either.
+    expect(
+      (
+        await call('POST', `/api/missions/${child2.missionId}/close`, {
+          token: otherToken,
+          body: { operationId: randomUUID() },
+        })
+      ).status,
+    ).toBe(403);
+
+    // 7.b its parent -> 403   7.c a sibling -> 403   7.d its own child/another of the same org -> 403
+    for (const target of [rootId, child1.missionId]) {
+      const denied = await call('POST', `/api/missions/${target}/close`, {
+        token: child2Token,
+        body: { operationId: randomUUID() },
+      });
+      expect(denied.status, `close ${target}: ${denied.text}`).toBe(403);
+    }
+    const closeOwnChild = await call('POST', `/api/missions/${child1.missionId}/close`, {
+      token: rootToken,
+      body: { operationId: randomUUID() },
+    });
+    expect(closeOwnChild.status, closeOwnChild.text).toBe(403);
+
+    // 7.e the agent cannot redirect the remainder: the schema is strict and the fee-payer mode
+    // that would spend the client's Treasury is reserved to client/admin (ADR-003 §2.3).
+    const closeWithDestination = await call('POST', `/api/missions/${child2.missionId}/close`, {
+      token: child2Token,
+      body: { operationId: randomUUID(), ownerAddress: RECIPIENT },
+    });
+    expect(closeWithDestination.status).toBe(400);
+    expect(closeWithDestination.json.error?.code).toBe('VALIDATION_ERROR');
+    const closeSovereign = await call('POST', `/api/missions/${child2.missionId}/close`, {
+      token: child2Token,
+      body: { operationId: randomUUID(), mode: 'sovereign' },
+    });
+    expect(closeSovereign.status).toBe(403);
+
+    // 7.f self-close IS allowed, and the remainder returns to the client Treasury.
+    const selfClose = await call('POST', `/api/missions/${child2.missionId}/close`, {
+      token: child2Token,
+      body: { operationId: randomUUID() },
+    });
+    expect(selfClose.status, selfClose.text).toBe(200);
+    expect(selfClose.json.data.paymentState).toBe('CONFIRMED');
+
+    // 7.g ADR-003 §2.2: closing one mission does not walk the tree.
+    const rootAfter = await call('GET', `/api/missions/${rootId}`, { token: clientToken });
+    expect(rootAfter.json.data.status).toBe('ACTIVE');
+    const child1After = await call('GET', `/api/missions/${child1.missionId}`, { token: clientToken });
+    expect(child1After.json.data.status).toBe('ACTIVE');
+
+    // 7.h ADR-003 §2.4: the token of the closed mission is revoked; it can no longer pay.
+    expect((await call('GET', `/api/missions/${child2.missionId}`, { token: child2Token })).status).toBe(401);
+    expect(
+      (
+        await call('POST', `/api/missions/${child2.missionId}/pay`, {
+          token: child2Token,
+          body: { operationId: randomUUID(), recipient: RECIPIENT, amount: '1000000' },
+        })
+      ).status,
+    ).toBe(401);
   });
 
   it('requires a token when API_AUTH_TOKEN is configured', async () => {

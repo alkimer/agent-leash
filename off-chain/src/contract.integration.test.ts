@@ -18,28 +18,89 @@ import { resolveNetwork } from "./node.js";
 // Otherwise it skips, so `just test` stays green with no devnet. This file ends
 // in `.test.ts`, so it is excluded from the library build (tsconfig) and never
 // reaches the importable package — only the unit-tested `contract.ts` does.
+//
+// ── Network profile (decision 4 of the 12/12 brief, finding AL-20) ──────────
+// The gate is the EXPLICIT profile `CHAIN_MODE` ∈ { memory | yaci | preprod },
+// NOT the mere presence of `INDEXER_URL`. Before this change any non-empty
+// `INDEXER_URL` enabled the suite, so a `.env` pointing at Demeter/preprod ran
+// what the test name calls a Yaci devnet round-trip — which is why the audit had
+// to work around it with `INDEXER_URL= npm test`. An unknown profile fails
+// closed; it never degrades to `memory` in silence.
 
 for (const path of ["../.env", ".env.local", ".env"]) {
   if (existsSync(path)) loadDotenv({ path, override: false });
 }
 
+const NETWORK_PROFILES = ["memory", "yaci", "preprod"] as const;
+type NetworkProfile = (typeof NETWORK_PROFILES)[number];
+
+/**
+ * Resolve the explicit network profile. Absent/blank means the documented
+ * default (`memory`); any other unrecognised value is a hard failure.
+ */
+function resolveNetworkProfile(
+  raw: string | undefined,
+): { ok: true; profile: NetworkProfile } | { ok: false; reason: string } {
+  const value = (raw ?? "").trim();
+  if (value === "") return { ok: true, profile: "memory" };
+  if ((NETWORK_PROFILES as readonly string[]).includes(value)) {
+    return { ok: true, profile: value as NetworkProfile };
+  }
+  return {
+    ok: false,
+    reason:
+      `CHAIN_MODE='${value}' is not a known network profile. ` +
+      `Valid values: ${NETWORK_PROFILES.join(" | ")}` +
+      (value === "devnet" ? " (the legacy label 'devnet' is now 'yaci')." : "."),
+  };
+}
+
+const profileResult = resolveNetworkProfile(process.env.CHAIN_MODE);
+const profile = profileResult.ok ? profileResult.profile : null;
 const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
 const adminUrl = (process.env.YACI_ADMIN_URL ?? "http://localhost:10000").trim();
-const canRun = indexerUrl !== "" && hasBundledBlueprint();
 
-// When set (by the end-to-end CI smoke test), a skip is a failure — but only
-// once a devnet is actually live (INDEXER_URL set). The top-level `just test`
-// also runs this suite standalone with no devnet (blank INDEXER_URL) before the
-// devnet phase; that skip is expected and must stay green. So strict mode fails
-// only when the devnet is up yet the round-trip still can't run (e.g. the
-// on-chain blueprint wasn't bundled) — a real, actionable breakage.
+// When set (by the end-to-end CI smoke test), a skip in the real phase is a
+// failure. The top-level `just test` also runs this suite standalone with no
+// devnet (profile `memory`) before the devnet phase; that skip is expected and
+// must stay green. Strict mode fails only on the `yaci` profile, where the
+// round-trip is mandatory.
 const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
 
-if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
+if (!profileResult.ok) {
   describe("GiftCard round-trip on a Yaci devnet", () => {
-    it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
+    it("fails closed on an unknown network profile", () => {
+      throw new Error(profileResult.reason);
+    });
+  });
+}
+
+const blockers: string[] = [];
+if (profile === "yaci") {
+  if (indexerUrl === "") {
+    blockers.push("INDEXER_URL is empty, so there is no Yaci devnet to talk to.");
+  }
+  if (!hasBundledBlueprint()) {
+    blockers.push("no bundled blueprint — build the on-chain component first (`just build`).");
+  }
+}
+
+// `yaci` is the only profile this round-trip runs on: `memory` has no node and
+// `preprod` would spend tADA.
+const canRun = profile === "yaci" && blockers.length === 0;
+
+if (requireDevnet && profile === "yaci" && blockers.length > 0) {
+  describe("GiftCard round-trip on a Yaci devnet", () => {
+    it("must run under CARDANO_INIT_REQUIRE_DEVNET (profile=yaci)", () => {
+      throw new Error(`Devnet required but the round-trip cannot run: ${blockers.join(" ")}`);
+    });
+  });
+}
+if (requireDevnet && profile === "preprod") {
+  describe("GiftCard round-trip on a Yaci devnet", () => {
+    it("refuses to spend tADA on preprod", () => {
       throw new Error(
-        "Devnet is live but no bundled blueprint — build the on-chain component first.",
+        "CHAIN_MODE=preprod: this round-trip only runs on the yaci profile (it would spend tADA).",
       );
     });
   });
@@ -85,6 +146,94 @@ async function confirmed(
   throw new Error(`tx ${txHash} was not confirmed on the devnet in time`);
 }
 
+
+type FaucetAttempt = {
+  address: string;
+  ada: string;
+  attempt: number;
+  httpStatus: number | null;
+  /** The faucet's own body or exception text — never signing material. */
+  response: string;
+  indexedUtxos?: number;
+};
+
+const faucetLog: FaucetAttempt[] = [];
+
+/**
+ * Top up `address` with `ada` ADA from the devnet faucet, retrying on failure,
+ * and return only once at least `expectUtxos` UTxOs are visible to the indexer.
+ * Every attempt (and the faucet's answer) is recorded for diagnosis.
+ */
+async function topup(
+  provider: YaciProvider,
+  address: string,
+  ada: string,
+  expectUtxos: number,
+  attempts = 4,
+): Promise<void> {
+  let lastFailure = "no attempt made";
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const record: FaucetAttempt = {
+      address,
+      ada,
+      attempt,
+      httpStatus: null,
+      response: "",
+    };
+    try {
+      const res = await fetch(
+        `${adminUrl.replace(/\/+$/, "")}/local-cluster/api/addresses/topup`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ address, adaAmount: Number(ada) }),
+          signal: AbortSignal.timeout(60_000),
+        },
+      );
+      record.httpStatus = res.status;
+      const text = await res.text();
+      record.response = text.slice(0, 400);
+      let acknowledged = res.ok;
+      try {
+        const parsed = JSON.parse(text) as { status?: unknown };
+        if (typeof parsed.status === "boolean") acknowledged = res.ok && parsed.status;
+      } catch {
+        // Not JSON: the HTTP status is all we have.
+      }
+      if (!acknowledged) {
+        lastFailure = `faucet top-up of ${ada} ADA to ${address} failed: HTTP ${res.status} ${record.response}`;
+        faucetLog.push(record);
+        await wait(3_000);
+        continue;
+      }
+    } catch (err) {
+      record.response = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      lastFailure = `faucet top-up of ${ada} ADA to ${address} threw: ${record.response}`;
+      faucetLog.push(record);
+      await wait(3_000);
+      continue;
+    }
+
+    const deadline = Date.now() + 90_000;
+    while (Date.now() < deadline) {
+      const utxos = await provider.fetchAddressUTxOs(address);
+      if (utxos.length >= expectUtxos) {
+        record.indexedUtxos = utxos.length;
+        faucetLog.push(record);
+        return;
+      }
+      await wait(1_500);
+    }
+    const seen = (await provider.fetchAddressUTxOs(address)).length;
+    record.indexedUtxos = seen;
+    faucetLog.push(record);
+    lastFailure =
+      `faucet accepted ${ada} ADA for ${address} (HTTP ${record.httpStatus}) but the indexer ` +
+      `still reports ${seen} UTxO(s) after 90s (expected >= ${expectUtxos})`;
+  }
+  throw new Error(`${lastFailure}\nFaucet attempt log: ${JSON.stringify(faucetLog, null, 2)}`);
+}
+
 (canRun ? describe : describe.skip)("GiftCard round-trip on a Yaci devnet", () => {
   it("mints + locks a gift card, then redeems it", async () => {
     const provider = new YaciProvider(indexerUrl, adminUrl);
@@ -103,14 +252,16 @@ async function confirmed(
     const address = await wallet.getChangeAddress();
 
     // Fund from the faucet: a small UTxO usable as collateral + a large one to
-    // spend. NOTE: Yaci's topup amount is in ADA, not lovelace. Wait until both
-    // UTxOs are indexed before building a transaction.
-    await provider.addressTopup(address, "10"); // 10 ADA (collateral)
-    await provider.addressTopup(address, "10000"); // 10,000 ADA (funds)
-    await poll(
-      () => provider.fetchAddressUTxOs(address),
-      (utxos) => utxos.length >= 2,
-    );
+    // spend. NOTE: Yaci's topup amount is in ADA, not lovelace.
+    //
+    // AL-20 point 4: two audit runs saw these two top-ups fail intermittently
+    // with the cause never isolated. `topup()` now records every attempt with its
+    // HTTP status and body, treats a `{"status": false}` body as a failure (the
+    // faucet answers HTTP 200 on some of them), retries, and only returns once
+    // the funds are INDEXED — building against un-indexed funds is exactly how a
+    // flaky run fails. No signing material is ever logged.
+    await topup(provider, address, "10", 1); // 10 ADA (collateral)
+    await topup(provider, address, "10000", 2); // 10,000 ADA (funds)
 
     const network = await resolveNetwork(
       {

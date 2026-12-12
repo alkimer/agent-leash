@@ -1,6 +1,6 @@
 # C09 — CLI, Security Playground, Benchmark y Harness
 
-> Hereda las reglas de [`AGENTS.md`](../../AGENTS.md). Herramientas reproducibles de prueba, demostración y evidencia.
+> Hereda las reglas de [`AGENTS.md`](../../../AGENTS.md). Herramientas reproducibles de prueba, demostración y evidencia.
 
 ## Responsabilidad y alcance (P0)
 - **Propiedad:** `off-chain/src/cli/` (escenario demo reproducible, mutadores de seguridad para tests negativos, harness de concurrencia y benchmark).

@@ -5,10 +5,10 @@
     "networkId": 0,
     "protocolMagic": 42
   },
-  "scriptHash": "00000000000000000000000000000000000000000000000000000000",
-  "policyId": "00000000000000000000000000000000000000000000000000000000",
-  "scriptAddress": "",
-  "blueprintHash": "",
+  "scriptHash": "0dcd746e9d74226b90183715d6db6c9b5fb5e68ef5841e80bb15d6e1",
+  "policyId": "0dcd746e9d74226b90183715d6db6c9b5fb5e68ef5841e80bb15d6e1",
+  "scriptAddress": "addr_test1wqxu6arwn46zy6usrqm3t4kmdjd4ld0x3m6cg85qhv2adcge4xw3t",
+  "blueprintHash": "eea25dbd13e4c1d2f98edf51d10118a7dd34fd530ab621b600b1b9079c7c39c0",
   "operationalCaps": {
     "maxRootAmountLovelace": "1000000000",
     "maxFeeLovelace": "5000000",

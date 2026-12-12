@@ -1,16 +1,29 @@
 /**
  * C06 — MCP Server for Agent-Leash (stdio and Streamable HTTP).
  *
- * Shared tools (available to both TOKEN_CLIENTE and TOKEN_MISSION):
+ * The tool catalogue mirrors the REST authorization matrix one-for-one (`src/api/access.ts`,
+ * §9 of the audit of 12/12/2026): a tool is only registered when the token kind is allowed to
+ * perform that action over REST, so MCP can never advertise a capability the API refuses
+ * (AL-24).
+ *
+ * Shared tools (TOKEN_CLIENTE and TOKEN_MISSION):
  *   get_mission, get_exposure, delegate_budget, pay, close_mission,
  *   get_operation, list_operations, list_providers.
  *
+ * `close_mission` is shared on purpose: ADR-003 §2.1 (which amends ADR-002 §2.1/§2.4) grants the
+ * mission's own token the ability to close THAT mission — agent autonomy. The REST layer resolves
+ * the target mission against the token identity, so the same tool cannot touch a parent, a child,
+ * a sibling or another organization's mission (ADR-003 §4).
+ *
  * Role-specific tools:
  *  - TOKEN_CLIENTE (`al_cli_…`, tokenKind='client'):
- *      create_mission, list_missions, revoke_mission_token,
- *      rotate_mission_token, get_balance, consolidate_treasury.
+ *      create_mission, list_missions, revoke_mission_token, rotate_mission_token, get_balance.
  *  - TOKEN_MISSION (`al_msn_…`, tokenKind='mission', or open local dev):
- *      get_missions, purchase_service (scoped to that mission and its descendants).
+ *      get_missions (its own mission and descendants).
+ *
+ * Deliberately NOT exposed (decision 6 of 12/12/2026):
+ *  - `purchase_service` (x402) and `consolidate_treasury`: both are disabled until they have a
+ *    complete proof, so they must not look operative to an agent or a client.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -40,6 +53,10 @@ export interface CreateMcpServerOptions {
   orgId?: string;
   missionId?: string;
   agentLabel?: string;
+  /**
+   * Accepted for compatibility and ignored: the x402 purchase tool is not registered while the
+   * gateway stays disabled (decision 6 of 12/12/2026).
+   */
   x402Enabled?: boolean;
 }
 
@@ -80,8 +97,6 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
   const orgId = options.orgId ?? process.env.AGENT_LEASH_ORG_ID;
   const defaultMissionId = options.missionId ?? process.env.AGENT_LEASH_MISSION_ID;
   const agentLabel = options.agentLabel ?? process.env.AGENT_LEASH_AGENT_LABEL;
-  const x402Enabled =
-    options.x402Enabled ?? process.env.X402_ENABLED === 'true';
   const tokenKind: McpTokenKind =
     options.tokenKind ?? (token?.startsWith('al_cli_') ? 'client' : 'mission');
 
@@ -183,9 +198,13 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
     },
   );
 
+  // ADR-003 §2.1-§2.3 (amends ADR-002 §2.1/§2.4): a TOKEN_MISSION may close ITS OWN mission —
+  // that is the agent's autonomy — and nothing else. The scope of a close is exactly one mission
+  // (§2.2) and the remainder always returns to the client Treasury (`owner_return_address`); the
+  // agent decides *when* its mission ends, never *where* the money goes.
   server.tool(
     'close_mission',
-    'Close a mission on-chain, return remaining ADA to the client Treasury, and revoke its TOKEN_MISSION. A mission token can only close its own mission.',
+    'Close ONE mission on-chain: the remaining ADA returns to the client Treasury (owner_return_address, fixed by the protocol — you cannot redirect it) and that mission TOKEN_MISSION is revoked. Scope is exactly this mission: child missions you delegated stay ACTIVE with their own budget and token, and the client closes them individually. A TOKEN_MISSION may only close its own mission.',
     {
       missionId: MissionIdSchema.optional(),
       operationId: OperationIdSchema.optional(),
@@ -346,17 +365,8 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
       },
     );
 
-    server.tool(
-      'consolidate_treasury',
-      'Merge fragmented ADA-only UTxOs in the client Treasury into a single UTxO (Sponsor pays the tx fee; Treasury ADA is preserved 100%). No-op if <= 1 UTxO.',
-      {
-        maxInputs: z.number().int().min(2).max(80).optional(),
-      },
-      async ({ maxInputs }) => {
-        const result = await api.consolidateTreasury(maxInputs);
-        return formatToolResult(result);
-      },
-    );
+    // `consolidate_treasury` stays unregistered on purpose (decision 6 of 12/12/2026): Treasury
+    // consolidation is disabled until it has a complete proof.
 
     return server;
   }
@@ -377,37 +387,8 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
     },
   );
 
-  server.tool(
-    'purchase_service',
-    'Purchase an x402-protected service from an active mission (available only when X402_ENABLED=true and G1x is verified).',
-    {
-      missionId: MissionIdSchema,
-      operationId: OperationIdSchema,
-      serviceId: z.literal('hello'),
-      maxAmount: PositiveLovelaceSchema,
-      input: z.object({ name: z.string().trim().min(1).max(80) }).strict(),
-    },
-    async () => {
-      if (!x402Enabled) {
-        return formatToolResult({
-          ok: false,
-          error: createApiError(
-            ErrorCodes.X402_DISABLED,
-            'X402_UNAVAILABLE: x402 service gateway is disabled in this environment',
-            false,
-          ),
-        });
-      }
-      return formatToolResult({
-        ok: false,
-        error: createApiError(
-          ErrorCodes.X402_DISABLED,
-          'X402_UNAVAILABLE: C05 x402 gateway is not yet wired to a verified facilitator',
-          false,
-        ),
-      });
-    },
-  );
+  // `purchase_service` (x402) stays unregistered on purpose (decision 6 of 12/12/2026): the x402
+  // gateway has no verified facilitator, so it must not be advertised as an available capability.
 
   return server;
 }

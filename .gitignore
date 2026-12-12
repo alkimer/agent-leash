@@ -38,3 +38,12 @@ logs/
 # Snapshots of the local DB + seeds (db-snapshot.sh): never commit
 agent-leash-snapshot-*.tar.gz
 *.bak-*
+
+# Devnet runtime logs (devnet/scripts/devnet-test.sh)
+.yaci-devnet.log
+
+# Agent scratch reproductions: inputs for the T18 regressions, never part of the delivery
+off-chain/scratch-repro/
+
+# Yaci DevKit CLI history (local tool artifact)
+yaci-cli.history

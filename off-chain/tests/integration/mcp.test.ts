@@ -118,8 +118,15 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
     expect(names).toContain('delegate_budget');
     expect(names).toContain('pay');
     expect(names).toContain('get_operation');
-    expect(names).toContain('purchase_service');
 
+    // ADR-003 §2.1 (amends ADR-002 §2.1/§2.4): the mission toolset includes `close_mission`,
+    // bound by REST to the caller's own mission (self-close = agent autonomy).
+    expect(names).toContain('close_mission');
+    // Decision 6 of 12/12/2026: `purchase_service` (x402) and `consolidate_treasury` stay hidden
+    // while they are disabled, so they cannot look operative to an agent.
+    expect(names).not.toContain('purchase_service');
+    expect(names).not.toContain('consolidate_treasury');
+    expect(names).not.toContain('create_mission');
     expect(names).not.toContain('create_root');
     expect(names).not.toContain('close');
     expect(names).not.toContain('sign_arbitrary_tx');
@@ -208,7 +215,7 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
     expect(opParsed.data.details?.description).toBe('Compra de datos satelitales');
   });
 
-  it('returns structured isError on cap violation and X402_UNAVAILABLE on purchase_service', async () => {
+  it('returns structured isError on cap violation and does not expose the disabled x402 purchase tool', async () => {
     const badPay = await mcpClient.callTool({
       name: 'pay',
       arguments: {
@@ -227,6 +234,9 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
       expect(badParsed.error.code).toBe('MAX_PAYMENT_EXCEEDED');
     }
 
+    // Decision 6 of 12/12/2026: x402 is out of scope for this delivery, so the tool is not
+    // registered at all — calling it is a protocol error ("not found"), not a business answer
+    // that could be mistaken for a feature waiting to be enabled.
     const x402Res = await mcpClient.callTool({
       name: 'purchase_service',
       arguments: {
@@ -238,13 +248,9 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
       },
     });
     expect(x402Res.isError).toBe(true);
-    const x402Parsed = parseToolJson<unknown>(
-      x402Res as { content: Array<{ type: string; text?: string }> },
-    );
-    expect(x402Parsed.ok).toBe(false);
-    if (!x402Parsed.ok) {
-      expect(x402Parsed.error.code).toBe('X402_DISABLED');
-    }
+    const x402Text = (x402Res as { content: Array<{ type: string; text?: string }> }).content[0]
+      ?.text;
+    expect(x402Text).toMatch(/purchase_service not found/);
   });
 
   it('supports end-to-end TOKEN_CLIENTE -> create_mission -> TOKEN_MISSION -> pay/delegate_budget over stdio', async () => {
@@ -419,14 +425,25 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
         expect(paid.data.paymentState).toBe('CONFIRMED');
         expect(paid.data.agentLabel).toBe('mcp-worker-1');
 
-        // Mission token cannot close a different mission
+        // Close policy — ADR-003 §2.1/§2.2 (amends ADR-002 §2.1 and §2.4), team clarification of
+        // 12/12/2026: self-close by the mission's own TOKEN_MISSION is deliberate (the agent ends
+        // its own mission and releases the remainder without a human), the scope of a close is
+        // exactly ONE mission, and the remainder always returns to `owner_return_address`.
+        // Mandatory adversarial cases live in tests/security/authorization.test.ts (ADR-003 §4).
+
+        // A mission token cannot close a mission that is not its own (here, its own child).
         const forbiddenCloseRes = await missionMcp.callTool({
           name: 'close_mission',
           arguments: { missionId: childId },
         });
         expect(forbiddenCloseRes.isError).toBe(true);
+        const forbiddenParsed = parseToolJson<unknown>(
+          forbiddenCloseRes as { content: Array<{ type: string; text?: string }> },
+        );
+        expect(forbiddenParsed.ok).toBe(false);
+        if (!forbiddenParsed.ok) expect(forbiddenParsed.error.code).toBe('FORBIDDEN');
 
-        // Mission token CAN close its own mission
+        // Mission token CAN close its own mission (ADR-003 §2.1).
         const closeOwnRes = await missionMcp.callTool({
           name: 'close_mission',
           arguments: { missionId: created.data.mission.id },
@@ -438,6 +455,31 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
         if (closedOwn.ok) {
           expect(closedOwn.data.paymentState).toBe('CONFIRMED');
         }
+
+        // ADR-003 §2.2: the close did not walk the tree — the delegated child stays ACTIVE with
+        // its own budget and token, and the client can still read it.
+        const childAfterClose = await fetch(`${baseUrl}/api/missions/${childId}`, {
+          headers: { Authorization: `Bearer ${clientToken}` },
+        });
+        const childAfterCloseJson = (await childAfterClose.json()) as {
+          ok: boolean;
+          data: MissionView;
+        };
+        expect(childAfterClose.status).toBe(200);
+        expect(childAfterCloseJson.data.status).toBe('ACTIVE');
+
+        // ADR-003 §2.4: the closed mission's token is revoked and can no longer pay (T04 keeps
+        // the *active* mission credential able to pay; a closed one must not).
+        const payAfterClose = await missionMcp.callTool({
+          name: 'pay',
+          arguments: {
+            missionId: created.data.mission.id,
+            operationId: randomUUID(),
+            recipient: TEST_ACTORS.V.address,
+            amount: '1000000',
+          },
+        });
+        expect(payAfterClose.isError).toBe(true);
       } finally {
         await missionMcp.close();
       }

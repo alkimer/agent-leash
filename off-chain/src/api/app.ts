@@ -31,9 +31,11 @@ import {
   buildPayTx,
   buildTopUpTx,
   decodeMissionDatum,
+  decodeTxEnvelope,
   encodeEnterpriseTestnetAddress,
   extractCip20Metadata,
   loadBlueprint,
+  reconcileOperation,
   signAsAgent,
   signAsOwnerDemo,
   signAsSponsor,
@@ -63,6 +65,7 @@ import {
   type Address,
   type ApiError,
   type ChainPort,
+  type ConfirmedTx,
   type ClientWalletsView,
   type KeyHash,
   type MissionStatus,
@@ -71,7 +74,9 @@ import {
   type NetworkManifest,
   type Operation,
   type OperationDetails,
+  type OperationIntent,
   type OperationKind,
+  type OperationResult,
   type PublicationState,
   type Result,
   type WalletBalanceView,
@@ -644,14 +649,25 @@ export function createApp(deps: ApiDependencies): Express {
     return ok(undefined);
   };
 
+  /**
+   * Reconcile fee and CIP-20 publication of a transaction against the ledger (AL-17).
+   *
+   * Two rules this function must never break:
+   *   - An unknown fee is not zero. `builtFee` is optional precisely because the real engine
+   *     cannot measure it before confirmation; when neither the confirmed fee nor an estimate
+   *     exists, `confirmedFeeLovelace` comes back undefined and callers persist nothing.
+   *   - Missing data is not a discrepancy. `PENDING` (no confirmation yet) and `NOT_CONFIRMED`
+   *     (confirmed, but the provider returned no metadata at all) are distinct from `MISMATCH`,
+   *     which requires having read metadata that differs from what was expected.
+   */
   const reconcileOperationMetadata = async (params: {
     txHash: string;
-    builtFee: string;
+    builtFee?: string;
     operationId: string;
     kind: OperationKind;
     details?: OperationDetails;
   }): Promise<{
-    confirmedFeeLovelace: string;
+    confirmedFeeLovelace?: string;
     publicationState: PublicationState;
     metadataVerifiedAt?: string;
     publishedMetadata?: Cip20Metadata;
@@ -661,14 +677,14 @@ export function createApp(deps: ApiDependencies): Express {
 
     if (params.details?.publishOnChain !== true) {
       return {
-        confirmedFeeLovelace,
+        ...(confirmedFeeLovelace ? { confirmedFeeLovelace } : {}),
         publicationState: 'NOT_REQUESTED',
       };
     }
 
     if (!confirmedTx) {
       return {
-        confirmedFeeLovelace,
+        ...(confirmedFeeLovelace ? { confirmedFeeLovelace } : {}),
         publicationState: 'PENDING',
       };
     }
@@ -689,19 +705,231 @@ export function createApp(deps: ApiDependencies): Express {
       actualMsg.every((line, idx) => line === expectedMsg[idx]);
 
     if (matched && publishedMetadata) {
+      // VERIFIED only from observed evidence: the confirmed transaction carries exactly
+      // the expected lines.
       return {
-        confirmedFeeLovelace,
+        ...(confirmedFeeLovelace ? { confirmedFeeLovelace } : {}),
         publicationState: 'VERIFIED',
         metadataVerifiedAt: new Date().toISOString(),
         publishedMetadata,
       };
     }
 
+    // The provider hides its own errors behind an empty answer (AL-17), so "no metadata at
+    // all" must not be reported as a discrepancy: it is data we do not have. Only metadata
+    // we could actually read, and which differs, is a MISMATCH.
+    if (!publishedMetadata?.['674']?.msg) {
+      return {
+        ...(confirmedFeeLovelace ? { confirmedFeeLovelace } : {}),
+        publicationState: 'NOT_CONFIRMED',
+      };
+    }
+
     return {
-      confirmedFeeLovelace,
+      ...(confirmedFeeLovelace ? { confirmedFeeLovelace } : {}),
       publicationState: 'MISMATCH',
-      ...(publishedMetadata ? { publishedMetadata } : {}),
+      publishedMetadata,
     };
+  };
+
+  // ---------------------------------------------------------------- AL-06 submission journal
+  //
+  // A transaction has three unknowns that must never be confused: what we meant to send, what
+  // the node received, and what the ledger kept. `submitWithJournal` records the first one
+  // (normalized intent + deterministic hash, state SIGNED) BEFORE transmitting, so a process
+  // that dies between submit and bookkeeping leaves a recoverable trace instead of an
+  // operation stuck in CREATED with money already moved.
+  //
+  // It also refuses to invent certainty:
+  //   - a transport error on submit does NOT prove the node ignored the transaction;
+  //   - a 404 from the indexer after polling does NOT prove rejection.
+  // Both end as UNKNOWN with `autoRetryBlocked`, pending operator reconciliation.
+
+  /**
+   * `OperationStatePatch.result` is still typed `{ message: string }` in `storage/repository.ts`
+   * (owned by the Ops-infra front). The column holds JSON and the repository stringifies
+   * whatever it receives, so the richer `OperationResult` travels through this narrow cast.
+   * Requested in the hand-off notes: widen the port to `OperationResult`.
+   */
+  const resultPatch = (result: OperationResult): { message: string } =>
+    result as { message: string };
+
+  /** Hash of a signed transaction, computed locally before submitting. Never logs the body. */
+  const deterministicTxHash = (signedTxCbor: string): string | null => {
+    const envelope = decodeTxEnvelope(signedTxCbor);
+    return envelope ? envelope.txHash : null;
+  };
+
+  /** Read the chain status of a hash without ever throwing: unreachable is UNKNOWN, not absent. */
+  const observeTxStatus = async (txHash: string): Promise<'CONFIRMED' | 'PENDING' | 'NOT_OBSERVED' | 'UNKNOWN'> => {
+    try {
+      const status = await deps.chain.transactionStatus(txHash);
+      if (status === 'CONFIRMED') return 'CONFIRMED';
+      if (status === 'PENDING') return 'PENDING';
+      if (status === 'NOT_FOUND') return 'NOT_OBSERVED';
+      return 'UNKNOWN';
+    } catch {
+      return 'UNKNOWN';
+    }
+  };
+
+  type JournalIntent = {
+    operationId: string;
+    kind: OperationKind;
+    missionId?: string;
+    recipient?: Address;
+    amount?: string;
+  };
+
+  const buildIntent = (intent: JournalIntent, txHash: string | null): OperationIntent => ({
+    kind: intent.kind,
+    ...(intent.missionId ? { missionId: intent.missionId } : {}),
+    ...(intent.recipient ? { recipient: intent.recipient } : {}),
+    ...(intent.amount ? { amount: intent.amount } : {}),
+    ...(txHash ? { txHash } : {}),
+    recordedAt: new Date().toISOString(),
+  });
+
+  /** Flag an operation as pending operator reconciliation, preserving the original intent. */
+  const markPendingReconciliation = async (
+    intent: JournalIntent,
+    operationIntent: OperationIntent,
+    reason: string,
+    observed: 'NOT_OBSERVED' | 'PENDING' | 'CONFIRMED',
+  ): Promise<void> => {
+    await deps.store.updateOperationState(intent.operationId, {
+      result: resultPatch({
+        message: `Outcome not proven: ${reason}. Reconcile with POST /api/operations/${intent.operationId}/reconcile; do not re-send.`,
+        intent: operationIntent,
+        reconciliation: {
+          required: true,
+          autoRetryBlocked: true,
+          reason,
+          observed,
+          lastCheckedAt: new Date().toISOString(),
+        },
+      }),
+    });
+  };
+
+  type JournaledSettlement = {
+    status: 'CONFIRMED' | 'UNKNOWN';
+    txHash: string;
+    confirmedTx?: ConfirmedTx | null;
+    reason?: string;
+  };
+
+  const submitWithJournal = async (
+    signedTxCbor: string,
+    intent: JournalIntent,
+  ): Promise<Result<JournaledSettlement>> => {
+    const plannedHash = deterministicTxHash(signedTxCbor);
+    const operationIntent = buildIntent(intent, plannedHash);
+
+    // Persist intent + hash BEFORE transmitting (state SIGNED already exists in shared/types).
+    await deps.store.updateOperationState(intent.operationId, {
+      paymentState: 'SIGNED',
+      ...(plannedHash ? { txHash: plannedHash } : {}),
+      ...(intent.missionId ? { missionId: intent.missionId } : {}),
+      result: resultPatch({
+        message: 'Signed transaction recorded before submission (AL-06).',
+        intent: operationIntent,
+      }),
+    });
+
+    const settlement = await submitAndConfirm(deps.chain, signedTxCbor);
+
+    if (!settlement.ok) {
+      // Evaluation runs before submit, so an eval failure proves nothing was transmitted.
+      // Without a hash there is nothing an operator could reconcile either: report the error.
+      if (settlement.error.code === ErrorCodes.TX_EVAL_FAILED || !plannedHash) {
+        return settlement;
+      }
+      const observed = await observeTxStatus(plannedHash);
+      if (observed === 'CONFIRMED') {
+        const confirmedTx = await deps.chain.getConfirmedTx(plannedHash);
+        return ok({ status: 'CONFIRMED', txHash: plannedHash, confirmedTx });
+      }
+      const reason = `submission failed with ${settlement.error.code} after the transaction was signed; the node may still have received it (observed: ${observed})`;
+      await markPendingReconciliation(
+        intent,
+        operationIntent,
+        reason,
+        observed === 'UNKNOWN' ? 'NOT_OBSERVED' : observed,
+      );
+      return ok({ status: 'UNKNOWN', txHash: plannedHash, reason });
+    }
+
+    if (settlement.data.status === 'CONFIRMED') {
+      return ok({
+        status: 'CONFIRMED',
+        txHash: settlement.data.txHash,
+        confirmedTx: settlement.data.confirmedTx ?? null,
+      });
+    }
+
+    // REJECTED here only comes from the indexer answering 404 until the poll budget ran out.
+    // That is silence, not a verdict (AL-06), so it stays UNKNOWN and blocks auto retries.
+    const reason =
+      settlement.data.status === 'REJECTED'
+        ? `the indexer did not show the transaction while polling (${settlement.data.reason ?? 'no reason given'}); absence of data is not a rejection`
+        : (settlement.data.reason ?? 'chain status unknown after submit');
+    await markPendingReconciliation(intent, operationIntent, reason, 'NOT_OBSERVED');
+    return ok({ status: 'UNKNOWN', txHash: settlement.data.txHash, reason });
+  };
+
+  // ---------------------------------------------------------------- AL-10 / ADR-003 §2.4
+  //
+  // Evidence required before declaring a mission CLOSED and revoking its credential:
+  // the mission token was burned and the whole balance reached the protocol beneficiary
+  // (`owner_return_address` of the datum). Missing data leaves the mission in `UNKNOWN`.
+  type CloseEvidence =
+    | { proven: true; returnedLovelace: string }
+    | { proven: false; reason: string };
+
+  const verifyCloseSettled = async (params: {
+    mission: MissionView;
+    txHash: string;
+    confirmedTx?: ConfirmedTx | null;
+  }): Promise<CloseEvidence> => {
+    const confirmedTx = params.confirmedTx ?? (await deps.chain.getConfirmedTx(params.txHash));
+    if (!confirmedTx) {
+      return {
+        proven: false,
+        reason: 'the close transaction could not be read back, so neither the burn nor the return is proven',
+      };
+    }
+
+    // 1. The mission UTxO must no longer be spendable.
+    if (params.mission.utxo) {
+      const stillLive = await deps.chain.getUtxo(params.mission.utxo);
+      if (stillLive) {
+        return { proven: false, reason: 'the mission UTxO is still unspent on chain' };
+      }
+    }
+
+    // 2. The mission token must not survive in any output of the close transaction.
+    const missionUnit = `${policyId}${params.mission.id}`;
+    const tokenSurvives = confirmedTx.outputs.some(
+      (out) => BigInt(out.assets[missionUnit] ?? '0') > 0n,
+    );
+    if (tokenSurvives) {
+      return { proven: false, reason: 'an output still carries the mission token: it was not burned' };
+    }
+
+    // 3. The whole mission balance must have reached the datum beneficiary.
+    const returned = confirmedTx.outputs
+      .filter((out) => out.address === params.mission.ownerReturnAddress)
+      .reduce((acc, out) => acc + BigInt(out.lovelace), 0n);
+    const expected = BigInt(params.mission.reserved);
+    if (returned < expected) {
+      return {
+        proven: false,
+        reason: `only ${returned.toString()} of ${expected.toString()} lovelace was observed at the protocol beneficiary`,
+      };
+    }
+
+    return { proven: true, returnedLovelace: returned.toString() };
   };
 
   // ADR-001 D4/D5: on a real network every chain-writing route is served by the real engine
@@ -786,6 +1014,41 @@ export function createApp(deps: ApiDependencies): Express {
       });
     }
   }
+
+  /**
+   * AL-02 / shared contract 1 — deny in the service layer, not only in the middleware.
+   *
+   * The access middleware already resolves one policy per (principal, org, resource, action)
+   * and denies by default. These checks repeat the two decisions that must hold before any
+   * account is selected, any key is derived and anything is signed, so that a middleware
+   * regression — or a new route someone forgets to declare — still fails closed.
+   */
+  const denyAnonymous = (res: Response): ApiError | null => {
+    const principal = getPrincipal(res);
+    if (principal.kind === 'anonymous') {
+      return createApiError(
+        ErrorCodes.UNAUTHORIZED,
+        'Authentication is required for state-changing operations',
+      );
+    }
+    return null;
+  };
+
+  /** A scoped principal may only act inside the organization its credential belongs to. */
+  const denyForeignOrg = (res: Response, orgId: string | undefined): ApiError | null => {
+    const principal = getPrincipal(res);
+    if (
+      orgId &&
+      (principal.kind === 'client' || principal.kind === 'mission' || principal.kind === 'agent') &&
+      principal.orgId !== orgId
+    ) {
+      return createApiError(
+        ErrorCodes.FORBIDDEN,
+        `Credential of organization '${principal.orgId}' cannot operate on organization '${orgId}'`,
+      );
+    }
+    return null;
+  };
 
   const resolveOrProvisionAgent = (agentId: string, orgId?: string) => {
     const existing = deps.registry.getActor(agentId);
@@ -1006,6 +1269,11 @@ export function createApp(deps: ApiDependencies): Express {
 
   app.post('/api/missions/root', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const anon = denyAnonymous(res);
+      if (anon) {
+        sendError(res, anon);
+        return;
+      }
       const defaultOwner = resolveOwner();
       const rawBody =
         typeof req.body === 'object' && req.body !== null
@@ -1035,6 +1303,11 @@ export function createApp(deps: ApiDependencies): Express {
         undefined,
         queryString(req.query.orgId) ?? queryString(req.header('x-org-id')),
       );
+      const foreignOrg = denyForeignOrg(res, orgId);
+      if (foreignOrg) {
+        sendError(res, foreignOrg);
+        return;
+      }
       const sponsor = await resolveOrgSponsor(orgId, payload.ownerAddress);
       const owner = resolveOwner(payload.ownerAddress);
       if (!owner) {
@@ -1044,26 +1317,9 @@ export function createApp(deps: ApiDependencies): Express {
         );
         return;
       }
-      const assignedAgentId = payload.agentId ?? `msn-${randomBytes(6).toString('hex')}`;
-      const agent = resolveOrProvisionAgent(assignedAgentId, orgId);
-      if (!agent || agent.role !== 'agent') {
-        sendResult(
-          res,
-          errCode(
-            ErrorCodes.UNKNOWN_AGENT,
-            `Agent '${assignedAgentId}' is not registered`,
-          ),
-        );
-        return;
-      }
-      if (payload.policy.recipients.includes(agent.address)) {
-        sendResult(
-          res,
-          errCode(ErrorCodes.POLICY_VIOLATION, 'The mission agent cannot be one of its own recipients'),
-        );
-        return;
-      }
-
+      // AL-09: no key is provisioned before idempotency is consulted. Provisioning here made a
+      // replay of the same operationId add another agent row each time. It now happens inside
+      // the locked body, after `createOperationIdempotent` proved this operationId is new.
       const policyCheck = checkOnChainPublicationPolicy(payload.details);
       if (!policyCheck.ok) {
         sendResult(res, policyCheck);
@@ -1112,6 +1368,34 @@ export function createApp(deps: ApiDependencies): Express {
       }
 
       try {
+        // Keys and key-dependent preconditions, now that this operationId is known to be new.
+        const assignedAgentId = payload.agentId ?? `msn-${randomBytes(6).toString('hex')}`;
+        const agent = resolveOrProvisionAgent(assignedAgentId, orgId);
+        if (!agent || agent.role !== 'agent') {
+          const apiError = createApiError(
+            ErrorCodes.UNKNOWN_AGENT,
+            `Agent '${assignedAgentId}' is not registered`,
+          );
+          await deps.store.updateOperationState(payload.operationId, {
+            paymentState: 'FAILED',
+            error: apiError,
+          });
+          sendError(res, apiError);
+          return;
+        }
+        if (payload.policy.recipients.includes(agent.address)) {
+          const apiError = createApiError(
+            ErrorCodes.POLICY_VIOLATION,
+            'The mission agent cannot be one of its own recipients',
+          );
+          await deps.store.updateOperationState(payload.operationId, {
+            paymentState: 'FAILED',
+            error: apiError,
+          });
+          sendError(res, apiError);
+          return;
+        }
+
         const [ownerUtxos, sponsorUtxos, tip] = await Promise.all([
           deps.chain.listAddressUtxos(payload.ownerAddress),
           deps.chain.listAddressUtxos(sponsor.address),
@@ -1176,7 +1460,12 @@ export function createApp(deps: ApiDependencies): Express {
           return;
         }
 
-        const settlement = await submitAndConfirm(deps.chain, sponsorSigned.data.txCbor);
+        const settlement = await submitWithJournal(sponsorSigned.data.txCbor, {
+          operationId: payload.operationId,
+          kind: 'CREATE_ROOT',
+          missionId: built.data.missionId,
+          amount: payload.amount,
+        });
         if (!settlement.ok) {
           await deps.store.updateOperationState(payload.operationId, {
             paymentState: 'FAILED',
@@ -1209,26 +1498,25 @@ export function createApp(deps: ApiDependencies): Express {
             network: deps.network,
             txHash: settlement.data.txHash,
             costType: 'NETWORK_FEE',
-            amount: reconciled.confirmedFeeLovelace,
+            amount: reconciled.confirmedFeeLovelace ?? built.data.fee,
             operationId: payload.operationId,
             missionId: built.data.missionId,
             sponsorAddress: sponsor.address,
           });
         }
 
-        const finalState =
-          settlement.data.status === 'CONFIRMED'
-            ? 'CONFIRMED'
-            : settlement.data.status === 'REJECTED'
-              ? 'REJECTED'
-              : 'UNKNOWN';
+        // Only an observed confirmation is a success. Everything else is UNKNOWN and pending
+        // reconciliation: submitWithJournal never reports REJECTED from missing data (AL-06).
+        const finalState = settlement.data.status === 'CONFIRMED' ? 'CONFIRMED' : 'UNKNOWN';
 
         const updatedOp = await deps.store.updateOperationState(payload.operationId, {
           paymentState: finalState,
           missionId: built.data.missionId,
           txHash: settlement.data.txHash,
           fee: built.data.fee,
-          confirmedFeeLovelace: reconciled.confirmedFeeLovelace,
+          ...(reconciled.confirmedFeeLovelace
+            ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+            : {}),
           publicationState: reconciled.publicationState,
           ...(reconciled.metadataVerifiedAt
             ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
@@ -1264,7 +1552,17 @@ export function createApp(deps: ApiDependencies): Express {
               })
             : null;
 
-        sendResult(res, ok({ operation: updatedOp.data, mission, ...(issued ?? {}) }), 201);
+        // AL-30: do not hand back a mission object for a creation that was never proven.
+        // Nothing was persisted, so the only truthful answer is the operation and its state.
+        sendResult(
+          res,
+          ok({
+            operation: updatedOp.data,
+            mission: settlement.data.status === 'CONFIRMED' ? mission : null,
+            ...(issued ?? {}),
+          }),
+          201,
+        );
       } finally {
         deps.store.releaseLocksForOperation(payload.operationId);
       }
@@ -1277,6 +1575,11 @@ export function createApp(deps: ApiDependencies): Express {
     '/api/missions/:id/delegate',
     async (req: Request, res: Response, next: NextFunction) => {
       try {
+        const anon = denyAnonymous(res);
+        if (anon) {
+          sendError(res, anon);
+          return;
+        }
         const missionId = paramString(req.params.id);
         const parsed = DelegateRequestSchema.safeParse(req.body);
         if (!parsed.success) {
@@ -1305,6 +1608,11 @@ export function createApp(deps: ApiDependencies): Express {
           parentMission.sponsorAddress,
           queryString(req.query.orgId) ?? queryString(req.header('x-org-id')),
         );
+        const foreignOrg = denyForeignOrg(res, orgId);
+        if (foreignOrg) {
+          sendError(res, foreignOrg);
+          return;
+        }
         const sponsor = await resolveOrgSponsorForMission(orgId, parentMission);
 
         const parentAgent = deps.registry.getActorByKeyHash(parentMission.agentPkh);
@@ -1319,37 +1627,7 @@ export function createApp(deps: ApiDependencies): Express {
           return;
         }
 
-        const childAgentPkhs: Record<string, KeyHash> = {};
-        for (let i = 0; i < payload.children.length; i += 1) {
-          const child = payload.children[i]!;
-          const childAgentId = child.agentId ?? `msn-${randomBytes(6).toString('hex')}`;
-          const childActor = resolveOrProvisionAgent(childAgentId, orgId);
-          if (!childActor || childActor.role !== 'agent') {
-            sendResult(
-              res,
-              errCode(
-                ErrorCodes.UNKNOWN_AGENT,
-                `Child agent '${childAgentId}' is not registered`,
-              ),
-            );
-            return;
-          }
-          if (child.policy.recipients.includes(childActor.address)) {
-            sendResult(
-              res,
-              errCode(
-                ErrorCodes.POLICY_VIOLATION,
-                `Child agent '${child.agentId ?? `#${i + 1}`}' cannot be its own recipient`,
-              ),
-            );
-            return;
-          }
-          if (child.agentId) {
-            childAgentPkhs[child.agentId] = childActor.keyHash;
-          }
-          childAgentPkhs[`__idx:${i}`] = childActor.keyHash;
-        }
-
+        // AL-09: child keys are provisioned inside the locked body, after idempotency.
         const policyCheck = checkOnChainPublicationPolicy(payload.details);
         if (!policyCheck.ok) {
           sendResult(res, policyCheck);
@@ -1413,6 +1691,41 @@ export function createApp(deps: ApiDependencies): Express {
         }
 
         try {
+          const childAgentPkhs: Record<string, KeyHash> = {};
+          for (let i = 0; i < payload.children.length; i += 1) {
+            const child = payload.children[i]!;
+            const childAgentId = child.agentId ?? `msn-${randomBytes(6).toString('hex')}`;
+            const childActor = resolveOrProvisionAgent(childAgentId, orgId);
+            if (!childActor || childActor.role !== 'agent') {
+              const apiError = createApiError(
+                ErrorCodes.UNKNOWN_AGENT,
+                `Child agent '${childAgentId}' is not registered`,
+              );
+              await deps.store.updateOperationState(payload.operationId, {
+                paymentState: 'FAILED',
+                error: apiError,
+              });
+              sendError(res, apiError);
+              return;
+            }
+            if (child.policy.recipients.includes(childActor.address)) {
+              const apiError = createApiError(
+                ErrorCodes.POLICY_VIOLATION,
+                `Child agent '${child.agentId ?? `#${i + 1}`}' cannot be its own recipient`,
+              );
+              await deps.store.updateOperationState(payload.operationId, {
+                paymentState: 'FAILED',
+                error: apiError,
+              });
+              sendError(res, apiError);
+              return;
+            }
+            if (child.agentId) {
+              childAgentPkhs[child.agentId] = childActor.keyHash;
+            }
+            childAgentPkhs[`__idx:${i}`] = childActor.keyHash;
+          }
+
           const parentUtxo = parentMission.utxo
             ? await deps.chain.getUtxo(parentMission.utxo)
             : null;
@@ -1491,7 +1804,11 @@ export function createApp(deps: ApiDependencies): Express {
             return;
           }
 
-          const settlement = await submitAndConfirm(deps.chain, sponsorSigned.data.txCbor);
+          const settlement = await submitWithJournal(sponsorSigned.data.txCbor, {
+            operationId: payload.operationId,
+            kind: 'DELEGATE',
+            missionId,
+          });
           if (!settlement.ok) {
             await deps.store.updateOperationState(payload.operationId, {
               paymentState: 'FAILED',
@@ -1553,19 +1870,16 @@ export function createApp(deps: ApiDependencies): Express {
               network: deps.network,
               txHash: settlement.data.txHash,
               costType: 'NETWORK_FEE',
-              amount: reconciled.confirmedFeeLovelace,
+              amount: reconciled.confirmedFeeLovelace ?? built.data.fee,
               operationId: payload.operationId,
               missionId,
               sponsorAddress: sponsor.address,
             });
           }
 
-          const finalState =
-            settlement.data.status === 'CONFIRMED'
-              ? 'CONFIRMED'
-              : settlement.data.status === 'REJECTED'
-                ? 'REJECTED'
-                : 'UNKNOWN';
+          // Only an observed confirmation is a success. Everything else is UNKNOWN and pending
+          // reconciliation: submitWithJournal never reports REJECTED from missing data (AL-06).
+          const finalState = settlement.data.status === 'CONFIRMED' ? 'CONFIRMED' : 'UNKNOWN';
 
           const updatedOp = await deps.store.updateOperationState(payload.operationId, {
             paymentState: finalState,
@@ -1573,7 +1887,9 @@ export function createApp(deps: ApiDependencies): Express {
             childIds: built.data.childIds,
             txHash: settlement.data.txHash,
             fee: built.data.fee,
-            confirmedFeeLovelace: reconciled.confirmedFeeLovelace,
+            ...(reconciled.confirmedFeeLovelace
+              ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+              : {}),
             publicationState: reconciled.publicationState,
             ...(reconciled.metadataVerifiedAt
               ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
@@ -1634,6 +1950,11 @@ export function createApp(deps: ApiDependencies): Express {
 
   app.post('/api/missions/:id/pay', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const anon = denyAnonymous(res);
+      if (anon) {
+        sendError(res, anon);
+        return;
+      }
       const missionId = paramString(req.params.id);
       const parsed = PayRequestSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -1659,6 +1980,11 @@ export function createApp(deps: ApiDependencies): Express {
         mission.sponsorAddress,
         queryString(req.query.orgId) ?? queryString(req.header('x-org-id')),
       );
+      const foreignOrg = denyForeignOrg(res, orgId);
+      if (foreignOrg) {
+        sendError(res, foreignOrg);
+        return;
+      }
       const sponsor = await resolveOrgSponsorForMission(orgId, mission);
 
       const agent = deps.registry.getActorByKeyHash(mission.agentPkh);
@@ -1807,7 +2133,13 @@ export function createApp(deps: ApiDependencies): Express {
           return;
         }
 
-        const settlement = await submitAndConfirm(deps.chain, sponsorSigned.data.txCbor);
+        const settlement = await submitWithJournal(sponsorSigned.data.txCbor, {
+          operationId: payload.operationId,
+          kind: 'PAY',
+          missionId,
+          recipient: payload.recipient,
+          amount: payload.amount,
+        });
         if (!settlement.ok) {
           await deps.store.updateOperationState(payload.operationId, {
             paymentState: 'FAILED',
@@ -1853,26 +2185,25 @@ export function createApp(deps: ApiDependencies): Express {
             network: deps.network,
             txHash: settlement.data.txHash,
             costType: 'NETWORK_FEE',
-            amount: reconciled.confirmedFeeLovelace,
+            amount: reconciled.confirmedFeeLovelace ?? built.data.fee,
             operationId: payload.operationId,
             missionId,
             sponsorAddress: sponsor.address,
           });
         }
 
-        const finalState =
-          settlement.data.status === 'CONFIRMED'
-            ? 'CONFIRMED'
-            : settlement.data.status === 'REJECTED'
-              ? 'REJECTED'
-              : 'UNKNOWN';
+        // Only an observed confirmation is a success. Everything else is UNKNOWN and pending
+        // reconciliation: submitWithJournal never reports REJECTED from missing data (AL-06).
+        const finalState = settlement.data.status === 'CONFIRMED' ? 'CONFIRMED' : 'UNKNOWN';
 
         const updatedOp = await deps.store.updateOperationState(payload.operationId, {
           paymentState: finalState,
           missionId,
           txHash: settlement.data.txHash,
           fee: built.data.fee,
-          confirmedFeeLovelace: reconciled.confirmedFeeLovelace,
+          ...(reconciled.confirmedFeeLovelace
+            ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+            : {}),
           publicationState: reconciled.publicationState,
           ...(reconciled.metadataVerifiedAt
             ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
@@ -1904,6 +2235,11 @@ export function createApp(deps: ApiDependencies): Express {
 
   app.post('/api/missions/:id/close', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const anon = denyAnonymous(res);
+      if (anon) {
+        sendError(res, anon);
+        return;
+      }
       const missionId = paramString(req.params.id);
       const parsed = CloseRequestSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -1930,6 +2266,11 @@ export function createApp(deps: ApiDependencies): Express {
         mission.sponsorAddress,
         queryString(req.query.orgId) ?? queryString(req.header('x-org-id')),
       );
+      const foreignOrg = denyForeignOrg(res, orgId);
+      if (foreignOrg) {
+        sendError(res, foreignOrg);
+        return;
+      }
       const sponsor =
         closeMode === 'sponsored'
           ? await resolveOrgSponsorForMission(orgId, mission)
@@ -2014,111 +2355,11 @@ export function createApp(deps: ApiDependencies): Express {
       }
 
       try {
-        const descendants = await deps.store.listActiveDescendants(missionId);
-        for (const desc of descendants) {
-          const descUtxo = desc.utxo ? await deps.chain.getUtxo(desc.utxo) : null;
-          if (!descUtxo) {
-            await deps.store.upsertMission({
-              ...desc,
-              reserved: '0',
-              spendable: '0',
-              utxo: null,
-              status: 'CLOSED',
-              observedAt: new Date().toISOString(),
-            });
-            deps.store.revokeMissionCredentials(orgId, desc.id);
-            continue;
-          }
-
-          const descOpId = `${payload.operationId}:cascade:${desc.id.slice(0, 8)}`;
-          const [descFeePayerUtxos, descTip] = await Promise.all([
-            closeMode === 'sovereign'
-              ? deps.chain.listAddressUtxos(desc.ownerReturnAddress)
-              : deps.chain.listAddressUtxos(sponsor!.address),
-            deps.chain.chainTip(),
-          ]);
-
-          const descBuilt = buildCloseTx({
-            mission: desc,
-            missionUtxo: descUtxo,
-            mode: closeMode,
-            ...(closeMode === 'sovereign'
-              ? { ownerUtxos: descFeePayerUtxos }
-              : { sponsorPkh: sponsor!.keyHash, sponsorUtxos: descFeePayerUtxos }),
-            currentSlot: descTip.slot,
-            policyId,
-            feeLovelace: getRuntimeSetting('sim_fee_lovelace', '250000'),
-            operationId: descOpId,
-          });
-          if (!descBuilt.ok) {
-            await deps.store.updateOperationState(payload.operationId, {
-              paymentState: 'FAILED',
-              error: descBuilt.error,
-            });
-            sendResult(res, descBuilt);
-            return;
-          }
-
-          const descOwnerSigned = signAsOwnerDemo(descBuilt.data.txCbor, owner.actorId, deps.registry);
-          if (!descOwnerSigned.ok) {
-            await deps.store.updateOperationState(payload.operationId, {
-              paymentState: 'FAILED',
-              error: descOwnerSigned.error,
-            });
-            sendResult(res, descOwnerSigned);
-            return;
-          }
-
-          let descFinalTxCbor = descOwnerSigned.data.txCbor;
-          if (closeMode === 'sponsored' && sponsor) {
-            const descSponsorSigned = signAsSponsor(
-              descOwnerSigned.data.txCbor,
-              sponsor.actorId,
-              deps.registry,
-            );
-            if (!descSponsorSigned.ok) {
-              await deps.store.updateOperationState(payload.operationId, {
-                paymentState: 'FAILED',
-                error: descSponsorSigned.error,
-              });
-              sendResult(res, descSponsorSigned);
-              return;
-            }
-            descFinalTxCbor = descSponsorSigned.data.txCbor;
-          }
-
-          const descSettlement = await submitAndConfirm(deps.chain, descFinalTxCbor);
-          if (!descSettlement.ok) {
-            await deps.store.updateOperationState(payload.operationId, {
-              paymentState: 'FAILED',
-              error: descSettlement.error,
-            });
-            sendResult(res, descSettlement);
-            return;
-          }
-
-          if (descSettlement.data.status === 'CONFIRMED') {
-            await deps.store.upsertMission({
-              ...desc,
-              reserved: '0',
-              spendable: '0',
-              utxo: null,
-              status: 'CLOSED',
-              observedAt: new Date().toISOString(),
-            });
-            deps.store.revokeMissionCredentials(orgId, desc.id);
-            await deps.store.recordFee({
-              orgId,
-              network: deps.network,
-              txHash: descSettlement.data.txHash,
-              costType: closeMode === 'sovereign' ? 'SOVEREIGN_FEE' : 'NETWORK_FEE',
-              amount: descBuilt.data.fee,
-              operationId: descOpId,
-              missionId: desc.id,
-              sponsorAddress: closeMode === 'sovereign' ? desc.ownerReturnAddress : sponsor?.address,
-            });
-          }
-        }
+        // Decision of 12/12/2026 (audit §9; F05, DB-12, E2E-07, ADR-002 §2.4): closing a mission
+        // affects ONLY that mission. Its descendants keep status ACTIVE, balance, mission token
+        // and credential. The cascade walk that used to live here was removed (AL-04 effect /
+        // AL-10): it was a chain of non-atomic transactions and it marked descendants CLOSED when
+        // their UTxO could not be read, which is absence of data, not proof of burn or return.
 
         const missionUtxo = mission.utxo ? await deps.chain.getUtxo(mission.utxo) : null;
         if (!missionUtxo) {
@@ -2202,7 +2443,14 @@ export function createApp(deps: ApiDependencies): Express {
           finalTxCbor = sponsorSigned.data.txCbor;
         }
 
-        const settlement = await submitAndConfirm(deps.chain, finalTxCbor);
+        const settlement = await submitWithJournal(finalTxCbor, {
+          operationId: payload.operationId,
+          kind: 'CLOSE',
+          missionId,
+          // The remainder always goes to the datum beneficiary; no request field can change it.
+          recipient: mission.ownerReturnAddress,
+          amount: mission.reserved,
+        });
         if (!settlement.ok) {
           await deps.store.updateOperationState(payload.operationId, {
             paymentState: 'FAILED',
@@ -2221,42 +2469,79 @@ export function createApp(deps: ApiDependencies): Express {
         });
 
         const observedAt = new Date().toISOString();
+        // ADR-003 §2.4 / AL-10: CLOSED and the revocation of the mission credential require
+        // evidence — the token burned and the balance back at the datum beneficiary. A confirmed
+        // transaction we cannot read back is not evidence, so the mission waits in UNKNOWN and
+        // keeps its credential until an operator reconciles it.
+        let closeEvidence: CloseEvidence = {
+          proven: false,
+          reason: 'close transaction not confirmed',
+        };
         if (settlement.data.status === 'CONFIRMED') {
-          await deps.store.upsertMission({
-            ...mission,
-            reserved: '0',
-            spendable: '0',
-            utxo: null,
-            status: 'CLOSED',
-            observedAt,
-          });
-          deps.store.revokeMissionCredentials(orgId, mission.id);
-          await deps.store.recordFee({
-            orgId,
-            network: deps.network,
+          closeEvidence = await verifyCloseSettled({
+            mission,
             txHash: settlement.data.txHash,
-            costType: closeMode === 'sovereign' ? 'SOVEREIGN_FEE' : 'NETWORK_FEE',
-            amount: reconciled.confirmedFeeLovelace,
-            operationId: payload.operationId,
-            missionId,
-            sponsorAddress:
-              closeMode === 'sovereign' ? mission.ownerReturnAddress : sponsor?.address,
+            confirmedTx: settlement.data.confirmedTx ?? null,
           });
+          if (closeEvidence.proven) {
+            await deps.store.upsertMission({
+              ...mission,
+              reserved: '0',
+              spendable: '0',
+              utxo: null,
+              status: 'CLOSED',
+              observedAt,
+            });
+            deps.store.revokeMissionCredentials(orgId, mission.id);
+            await deps.store.recordFee({
+              orgId,
+              network: deps.network,
+              txHash: settlement.data.txHash,
+              costType: closeMode === 'sovereign' ? 'SOVEREIGN_FEE' : 'NETWORK_FEE',
+              amount: reconciled.confirmedFeeLovelace ?? built.data.fee,
+              operationId: payload.operationId,
+              missionId,
+              sponsorAddress:
+                closeMode === 'sovereign' ? mission.ownerReturnAddress : sponsor?.address,
+            });
+          } else {
+            await deps.store.upsertMission({
+              ...mission,
+              status: 'UNKNOWN',
+              observedAt,
+            });
+          }
         }
 
+        // Only an observed confirmation *with proven burn and return* is a success. Anything
+        // else is UNKNOWN and pending reconciliation (AL-06, AL-10, ADR-003 §2.4).
+        const closeIntentFields = {
+          operationId: payload.operationId,
+          kind: 'CLOSE' as const,
+          missionId,
+          // The remainder always goes to the datum beneficiary; no request field can change it.
+          recipient: mission.ownerReturnAddress,
+          amount: mission.reserved,
+        };
         const finalState =
-          settlement.data.status === 'CONFIRMED'
-            ? 'CONFIRMED'
-            : settlement.data.status === 'REJECTED'
-              ? 'REJECTED'
-              : 'UNKNOWN';
+          settlement.data.status === 'CONFIRMED' && closeEvidence.proven ? 'CONFIRMED' : 'UNKNOWN';
+        if (settlement.data.status === 'CONFIRMED' && !closeEvidence.proven) {
+          await markPendingReconciliation(
+            closeIntentFields,
+            buildIntent(closeIntentFields, settlement.data.txHash),
+            closeEvidence.reason,
+            'CONFIRMED',
+          );
+        }
 
         const updatedOp = await deps.store.updateOperationState(payload.operationId, {
           paymentState: finalState,
           missionId,
           txHash: settlement.data.txHash,
           fee: built.data.fee,
-          confirmedFeeLovelace: reconciled.confirmedFeeLovelace,
+          ...(reconciled.confirmedFeeLovelace
+            ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+            : {}),
           publicationState: reconciled.publicationState,
           ...(reconciled.metadataVerifiedAt
             ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
@@ -2314,7 +2599,14 @@ export function createApp(deps: ApiDependencies): Express {
 
   app.get('/api/operations', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const orgId = queryString(req.query.orgId);
+      // A private route must not take the organization from the query string: for a scoped
+      // credential the organization is the one the credential belongs to, full stop. The
+      // query may still narrow a listing for an admin.
+      const scoped = getPrincipal(res);
+      const orgId =
+        scoped.kind === 'client' || scoped.kind === 'mission' || scoped.kind === 'agent'
+          ? scoped.orgId
+          : queryString(req.query.orgId);
       const missionId = queryString(req.query.missionId);
       const filter: { orgId?: string; missionId?: string } = {};
       if (orgId) filter.orgId = orgId;
@@ -2375,9 +2667,246 @@ export function createApp(deps: ApiDependencies): Express {
     },
   );
 
+  /**
+   * AL-06 — operator-driven reconciliation of an operation whose outcome was never proven.
+   *
+   * This is the call site `chain/settlement.ts:reconcileOperation` never had. It reads the
+   * ledger for the hash the operation already carries and resolves the operation with
+   * evidence only. It never builds, signs or submits anything, so it cannot pay twice.
+   *
+   * Rules:
+   *   - CONFIRMED on chain  -> CONFIRMED, projection re-synced from the confirmed outputs.
+   *   - still pending       -> stays UNKNOWN, reconciliation still required.
+   *   - not found           -> stays UNKNOWN. A 404 is absence of data, not a rejection, so
+   *                            only an authenticated operator may declare it failed, by
+   *                            sending `{ "resolve": "REJECTED" }` explicitly.
+   *   - already CONFIRMED   -> returned unchanged (idempotent, no writes).
+   */
+  app.post(
+    '/api/operations/:operationId/reconcile',
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const operationId = paramString(req.params.operationId);
+        const principal = getPrincipal(res);
+        const op = await deps.store.getOperation(operationId);
+        if (!op) {
+          sendResult(
+            res,
+            errCode(ErrorCodes.VALIDATION_ERROR, `Operation '${operationId}' not found`),
+          );
+          return;
+        }
+        if (
+          (principal.kind === 'client' || principal.kind === 'mission' || principal.kind === 'agent') &&
+          op.orgId !== principal.orgId
+        ) {
+          sendResult(
+            res,
+            errCode(ErrorCodes.VALIDATION_ERROR, `Operation '${operationId}' not found`),
+          );
+          return;
+        }
+
+        const parsedBody = z
+          .object({ resolve: z.literal('REJECTED').optional() })
+          .strict()
+          .safeParse(typeof req.body === 'object' && req.body ? req.body : {});
+        if (!parsedBody.success) {
+          sendResult(
+            res,
+            errCode(
+              ErrorCodes.VALIDATION_ERROR,
+              parsedBody.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
+            ),
+          );
+          return;
+        }
+
+        // Already settled: answer with the stored operation, writing nothing.
+        if (op.paymentState === 'CONFIRMED' || op.paymentState === 'REJECTED') {
+          sendResult(res, ok(op));
+          return;
+        }
+
+        if (!op.txHash) {
+          sendResult(
+            res,
+            errCode(
+              ErrorCodes.VALIDATION_ERROR,
+              `Operation '${operationId}' has no transaction hash to reconcile; nothing was transmitted under it`,
+            ),
+          );
+          return;
+        }
+
+        const reconciliation = await reconcileOperation(deps.chain, op);
+        if (!reconciliation.ok) {
+          sendResult(res, reconciliation);
+          return;
+        }
+
+        const observedAt = new Date().toISOString();
+
+        if (reconciliation.data.paymentState === 'CONFIRMED') {
+          const confirmedTx =
+            reconciliation.data.confirmedTx ?? (await deps.chain.getConfirmedTx(op.txHash));
+          const reconciled = await reconcileOperationMetadata({
+            txHash: op.txHash,
+            builtFee: op.fee ?? '0',
+            operationId,
+            kind: op.kind,
+            ...(op.details ? { details: op.details } : {}),
+          });
+
+          // Re-sync the mission projection from what the ledger kept, never from what we sent.
+          if (confirmedTx) {
+            if (op.kind === 'CLOSE' && op.missionId) {
+              const mission = await deps.store.getMission(op.missionId);
+              if (mission) {
+                const evidence = await verifyCloseSettled({
+                  mission,
+                  txHash: op.txHash,
+                  confirmedTx,
+                });
+                if (evidence.proven) {
+                  await deps.store.upsertMission({
+                    ...mission,
+                    reserved: '0',
+                    spendable: '0',
+                    utxo: null,
+                    status: 'CLOSED',
+                    observedAt,
+                  });
+                  if (op.orgId) deps.store.revokeMissionCredentials(op.orgId, mission.id);
+                } else {
+                  // Confirmed, but burn/return not provable: keep the credential, stay pending.
+                  const updated = await deps.store.updateOperationState(operationId, {
+                    paymentState: 'UNKNOWN',
+                    result: resultPatch({
+                      message: `Close transaction is confirmed but its effect is not proven: ${evidence.reason}.`,
+                      reconciliation: {
+                        required: true,
+                        autoRetryBlocked: true,
+                        reason: evidence.reason,
+                        observed: 'CONFIRMED',
+                        lastCheckedAt: observedAt,
+                      },
+                    }),
+                  });
+                  sendResult(res, updated);
+                  return;
+                }
+              }
+            } else {
+              for (const out of confirmedTx.outputs) {
+                if (out.address !== scriptAddress || !out.inlineDatumCbor) continue;
+                const view = extractMissionViewFromOutput(
+                  out as unknown as BuiltTx['outputs'][number],
+                  undefined,
+                  observedAt,
+                );
+                if (!view) continue;
+                const known = await deps.store.getMission(view.id);
+                await deps.store.upsertMission({
+                  ...view,
+                  ...(known?.name ? { name: known.name } : {}),
+                  ...(known?.agentId ? { agentId: known.agentId } : {}),
+                });
+              }
+            }
+          }
+
+          const updated = await deps.store.updateOperationState(operationId, {
+            paymentState: 'CONFIRMED',
+            txHash: op.txHash,
+            ...(reconciled.confirmedFeeLovelace
+            ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+            : {}),
+            publicationState: reconciled.publicationState,
+            ...(reconciled.metadataVerifiedAt
+              ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
+              : {}),
+            ...(reconciled.publishedMetadata
+              ? { publishedMetadata: reconciled.publishedMetadata }
+              : {}),
+            result: resultPatch({
+              message: `Reconciled from the ledger at ${observedAt}: transaction confirmed, no new transaction was sent.`,
+              ...(op.result?.intent ? { intent: op.result.intent } : {}),
+            }),
+          });
+          sendResult(res, updated);
+          return;
+        }
+
+        // `reconcileOperation` maps a 404 to REJECTED; we do not. Absence of data never
+        // settles an operation by itself (AL-06): only an explicit operator decision does.
+        const notFound = reconciliation.data.paymentState === 'REJECTED';
+        if (notFound && parsedBody.data.resolve === 'REJECTED') {
+          if (principal.kind !== 'admin' && principal.kind !== 'client') {
+            sendResult(
+              res,
+              errCode(
+                ErrorCodes.FORBIDDEN,
+                'Only an authenticated operator (admin or owning client) may declare an operation rejected',
+              ),
+            );
+            return;
+          }
+          const updated = await deps.store.updateOperationState(operationId, {
+            paymentState: 'REJECTED',
+            result: resultPatch({
+              message: `Declared rejected by an authorized operator at ${observedAt} after the ledger kept showing no transaction.`,
+              ...(op.result?.intent ? { intent: op.result.intent } : {}),
+            }),
+          });
+          sendResult(res, updated);
+          return;
+        }
+
+        const reason = notFound
+          ? 'the ledger still shows no transaction under this hash; that is absence of data, not a rejection'
+          : (reconciliation.data.reason ?? 'the transaction is still pending');
+        const updated = await deps.store.updateOperationState(operationId, {
+          paymentState: 'UNKNOWN',
+          txHash: op.txHash,
+          result: resultPatch({
+            message: `Still unresolved at ${observedAt}: ${reason}. No new transaction was sent.`,
+            ...(op.result?.intent ? { intent: op.result.intent } : {}),
+            reconciliation: {
+              required: true,
+              autoRetryBlocked: true,
+              reason,
+              observed: notFound ? 'NOT_OBSERVED' : 'PENDING',
+              lastCheckedAt: observedAt,
+            },
+          }),
+        });
+        sendResult(res, updated);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
   app.get('/api/client/wallets', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const orgId = queryString(req.query.orgId) ?? defaultOrgId;
+      // A private route never resolves a missing organization to a default one. For a scoped
+      // credential the organization IS the credential's organization; an admin must name it.
+      const principal = getPrincipal(res);
+      const orgId =
+        principal.kind === 'client' || principal.kind === 'mission' || principal.kind === 'agent'
+          ? principal.orgId
+          : queryString(req.query.orgId);
+      if (!orgId) {
+        sendResult(
+          res,
+          errCode(
+            ErrorCodes.VALIDATION_ERROR,
+            'orgId is required (query ?orgId= or x-org-id); this route has no default client',
+          ),
+        );
+        return;
+      }
       const clientTreasury = await deps.store.getClientTreasury(orgId, deps.network);
 
       let treasuryAddress: Address;
@@ -2563,6 +3092,11 @@ export function createApp(deps: ApiDependencies): Express {
 
   app.post('/api/admin/test-topups', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const anon = denyAnonymous(res);
+      if (anon) {
+        sendError(res, anon);
+        return;
+      }
       if (!testTopupsEnabled) {
         sendResult(res, errCode(ErrorCodes.FORBIDDEN, 'Test top-ups are disabled'));
         return;

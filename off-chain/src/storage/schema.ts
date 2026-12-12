@@ -69,13 +69,18 @@ CREATE INDEX IF NOT EXISTS idx_operations_mission_id ON operations(mission_id);
 CREATE INDEX IF NOT EXISTS idx_operations_payment_state ON operations(payment_state);
 CREATE INDEX IF NOT EXISTS idx_operations_created_at ON operations(created_at);
 
+-- AL-08: leases (expires_at) so a crash/restart cannot leave an eternal lock, and 'kind' so the
+-- reclaim pass knows the real scope of each lock ('utxo' | 'sponsor' | 'org').
 CREATE TABLE IF NOT EXISTS utxo_locks (
   lock_key TEXT PRIMARY KEY,
   operation_id TEXT NOT NULL,
-  locked_at TEXT NOT NULL
+  locked_at TEXT NOT NULL,
+  expires_at TEXT,
+  kind TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_utxo_locks_operation_id ON utxo_locks(operation_id);
+CREATE INDEX IF NOT EXISTS idx_utxo_locks_expires_at ON utxo_locks(expires_at);
 
 CREATE TABLE IF NOT EXISTS organizations (
   org_id TEXT PRIMARY KEY,
@@ -202,9 +207,12 @@ CREATE INDEX IF NOT EXISTS idx_api_credentials_org ON api_credentials(org_id, ki
 -- 007_custodial_key_roots: BIP-39 mnemonics of the custodial HD roots (treasury, sponsor, agent,
 -- distributor), one per (network, root_ref). Every account is derived from its root with
 -- m/1852'/1815'/<account>'/0/0.
--- CRUCIAL PENDING IMPROVEMENT (ADR-001 §3): the mnemonics are stored here in plaintext as an MVP
--- decision. Before handling real value they must move to a KMS/HSM (or at least be encrypted at
--- rest with a key outside the database), with offline encrypted backups.
+-- AL-03: 'mnemonic' holds either a plaintext mnemonic (legacy rows) or the AES-256-GCM envelope
+-- produced by storage/key-roots-crypto.ts ('alkv1.<iv>.<tag>.<ciphertext>') whose key lives OUTSIDE
+-- this database (KEY_ROOT_SECRET_FILE / KEY_ROOT_SECRET). Migration is idempotent and in place:
+-- a row is already encrypted iff it starts with that prefix.
+-- STILL PENDING for real value (ADR-001 §3): KMS/HSM custody of the key, encrypted offline backups,
+-- rotation and incident response.
 CREATE TABLE IF NOT EXISTS key_roots (
   network TEXT NOT NULL,
   root_ref TEXT NOT NULL,
@@ -282,6 +290,7 @@ const HOUSE_WALLETS_MIGRATION_VERSION = '008_house_wallets';
 const CLIENT_MISSION_TOKENS_MIGRATION_VERSION = '009_client_and_mission_tokens';
 const PROVIDERS_MIGRATION_VERSION = '010_providers';
 const PROVIDERS_X402_MIGRATION_VERSION = '011_providers_x402_fields';
+const LOCK_LEASES_MIGRATION_VERSION = '012_lock_leases';
 
 function addMissingColumns(
   db: SqliteDatabase,
@@ -351,6 +360,13 @@ export const DEFAULT_RUNTIME_CONFIG: ReadonlyArray<{
     envVar: 'SPONSOR_MAX_FEE_LOVELACE',
     defaultValue: '5000000',
     description: 'Operational safety cap per transaction for Sponsor Wallet fees',
+  },
+  {
+    key: 'sponsor_min_operable_lovelace',
+    envVar: 'SPONSOR_MIN_OPERABLE_LOVELACE',
+    defaultValue: '8000000',
+    description:
+      'AL-11: minimum lovelace a Sponsor needs to be operable (5 tADA collateral UTxO + a second UTxO for the fee). Below this a top-up leaves a single UTxO and no transaction can be built',
   },
   {
     key: 'sponsor_low_liquidity_lovelace',
@@ -461,6 +477,14 @@ export function applySchema(db: SqliteDatabase): void {
     { name: 'category', ddl: 'category TEXT' },
   ]);
 
+  // 012_lock_leases (AL-08): add the lease/scope columns to pre-existing databases. Additive and
+  // idempotent; existing rows keep expires_at = NULL and are treated as leaseless legacy locks.
+  addMissingColumns(db, 'utxo_locks', [
+    { name: 'expires_at', ddl: 'expires_at TEXT' },
+    { name: 'kind', ddl: 'kind TEXT' },
+  ]);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_utxo_locks_expires_at ON utxo_locks(expires_at)`);
+
   const insertMigration = db.prepare(
     `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
   );
@@ -475,6 +499,7 @@ export function applySchema(db: SqliteDatabase): void {
   insertMigration.run(CLIENT_MISSION_TOKENS_MIGRATION_VERSION, now);
   insertMigration.run(PROVIDERS_MIGRATION_VERSION, now);
   insertMigration.run(PROVIDERS_X402_MIGRATION_VERSION, now);
+  insertMigration.run(LOCK_LEASES_MIGRATION_VERSION, now);
 
   const insertConfig = db.prepare(
     `INSERT OR IGNORE INTO runtime_config (key, value, description, updated_at) VALUES (?, ?, ?, ?)`,
@@ -486,17 +511,40 @@ export function applySchema(db: SqliteDatabase): void {
 }
 
 /**
+ * AL-03 — tighten (never loosen) the permissions of a file that holds custody secrets.
+ * Applied to the database and its WAL/SHM siblings: anything readable by group or others
+ * becomes 0600. Missing files and unsupported platforms are ignored.
+ */
+export function enforceSecretFilePermissions(filePath: string): void {
+  for (const candidate of [filePath, `${filePath}-wal`, `${filePath}-shm`]) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const mode = fs.statSync(candidate).mode & 0o777;
+      if ((mode & 0o177) !== 0) {
+        fs.chmodSync(candidate, 0o600);
+      }
+    } catch {
+      // Permissions are a hardening measure: never block startup on them.
+    }
+  }
+}
+
+/**
  * Open a SQLite database (':memory:' or filesystem path) and initialize schema + pragmas.
+ * A database created here holds custody secrets, so its directory is 0700 and the file 0600.
  */
 export function initDatabase(dbPath: string = ':memory:'): SqliteDatabase {
   if (dbPath !== ':memory:') {
     const dir = path.dirname(dbPath);
     if (dir && dir !== '.') {
-      fs.mkdirSync(dir, { recursive: true });
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
   }
 
   const db = new Database(dbPath);
   applySchema(db);
+  if (dbPath !== ':memory:') {
+    enforceSecretFilePermissions(dbPath);
+  }
   return db;
 }

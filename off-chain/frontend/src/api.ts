@@ -227,6 +227,15 @@ export const api = {
     return request<ExposureResponse>(`/api/exposure${qs}`);
   },
 
+  /**
+   * Read-only status of a single operation (AL-30): recovers `paymentState`,
+   * `txHash` and amounts for an order whose response was UNKNOWN or lost,
+   * without ever repeating the write.
+   */
+  getOperation(operationId: string): Promise<Operation> {
+    return request<Operation>(`/api/operations/${encodeURIComponent(operationId)}`);
+  },
+
   getOperations(missionId?: MissionId, orgId?: string): Promise<Operation[]> {
     const params = new URLSearchParams();
     if (missionId) params.set('missionId', missionId);

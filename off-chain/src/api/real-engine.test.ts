@@ -145,6 +145,70 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
     expect(pay.json.error?.code).toBe('MISSION_NOT_FOUND');
   });
 
+  /**
+   * AL-09 regression. Reproduction recorded by the audit: with empty wallets, the same
+   * CreateRoot (10 tADA, no `agentId`, valid recipient, absolute expiry) repeated under an
+   * identical operationId used to allocate a brand-new HD mission key on every attempt, so
+   * `listAgents(orgId)` went 1 -> 2 -> 3 rows without a single transaction being sent.
+   *
+   * Correct order: authorize the principal, normalize the payload, consult idempotency, and
+   * only then derive keys and check mutable preconditions.
+   */
+  it('AL-09: replaying the same CreateRoot UUID never allocates another mission key', async () => {
+    const recipient = keyring.account('treasury', 7).address;
+    const body = {
+      operationId: randomUUID(),
+      amount: '10000000',
+      policy: {
+        maxPayment: '1000000',
+        recipients: [recipient],
+        expiryMs: Date.now() + 3_600_000,
+        mayDelegate: false,
+        maxDepth: 0,
+      },
+    };
+
+    const agentsBefore = store.listAgents('fravega').length;
+
+    const first = await call('POST', '/api/missions/root?orgId=fravega', {
+      token: ADMIN,
+      body,
+    });
+    const agentsAfterFirst = store.listAgents('fravega').length;
+
+    const second = await call('POST', '/api/missions/root?orgId=fravega', {
+      token: ADMIN,
+      body,
+    });
+    const agentsAfterSecond = store.listAgents('fravega').length;
+
+    const third = await call('POST', '/api/missions/root?orgId=fravega', {
+      token: ADMIN,
+      body,
+    });
+    const agentsAfterThird = store.listAgents('fravega').length;
+
+    // The wallets are empty, so no attempt can produce a transaction.
+    expect(first.json.ok).toBe(false);
+    expect(first.json.error?.code).toBe('INSUFFICIENT_FUNDS');
+
+    // The first attempt may allocate at most one key; the replays must allocate none.
+    expect(agentsAfterFirst).toBeLessThanOrEqual(agentsBefore + 1);
+    expect(agentsAfterSecond).toBe(agentsAfterFirst);
+    expect(agentsAfterThird).toBe(agentsAfterFirst);
+
+    // And the replays answer with the stored operation, not with a new attempt.
+    for (const replay of [second, third]) {
+      expect(replay.status).toBeLessThan(500);
+      const op = (replay.json.data as { operation?: { operationId: string; paymentState: string } })
+        ?.operation;
+      if (op) {
+        expect(op.operationId).toBe(body.operationId);
+        expect(['FAILED', 'CREATED', 'UNKNOWN']).toContain(op.paymentState);
+      }
+    }
+  });
+
   it('splits top-ups 90/10 by default and fails cleanly with an empty distributor', async () => {
     const dist = await call('GET', '/api/admin/distributor', { token: ADMIN });
     expect(dist.json.data.address).toBe(keyring.distributor().address);

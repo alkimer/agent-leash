@@ -117,6 +117,8 @@ function statusFor(code: string): number {
   switch (code) {
     case ErrorCodes.VALIDATION_ERROR:
       return 400;
+    case ErrorCodes.UNAUTHORIZED:
+      return 401;
     case ErrorCodes.FORBIDDEN:
     case ErrorCodes.ORG_ARCHIVED:
       return 403;
@@ -213,10 +215,42 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
     return org ? ok(org) : errCode(ErrorCodes.ORG_NOT_FOUND, `Client '${orgId}' not found`);
   };
 
+  /**
+   * Second, independent authorization check at the service layer (AL-01/AL-02): the route table
+   * in `access.ts` already refused every other principal, but these handlers hand out credentials
+   * and client data, so they never rely on a single middleware. `anonymous` is always refused and
+   * a client principal only ever reaches its own organization.
+   */
+  const authorize = (
+    res: Response,
+    allowed: ReadonlyArray<'admin' | 'client'>,
+    orgId?: string,
+  ): boolean => {
+    const principal = getPrincipal(res);
+    if (principal.kind === 'admin') return allowed.includes('admin');
+    if (principal.kind === 'client' && allowed.includes('client')) {
+      return orgId === undefined || orgId === principal.orgId;
+    }
+    return false;
+  };
+
+  const refuse = (res: Response): void => {
+    const principal = getPrincipal(res);
+    if (principal.kind === 'anonymous') {
+      send(res, errCode(ErrorCodes.UNAUTHORIZED, 'Authentication required'));
+      return;
+    }
+    send(res, errCode(ErrorCodes.FORBIDDEN, 'This credential cannot perform this operation'));
+  };
+
   // ---------------------------------------------------------------- list
   app.get('/api/orgs', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const principal = getPrincipal(res);
+      if (!authorize(res, ['admin', 'client'])) {
+        refuse(res);
+        return;
+      }
       const includeArchived = req.query.includeArchived === 'true';
       let orgs = store.listOrganizations({ includeArchived: isAdmin(principal) && includeArchived });
       if (principal.kind === 'client') orgs = orgs.filter((o) => o.orgId === principal.orgId);
@@ -231,6 +265,10 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
   // ---------------------------------------------------------------- create
   app.post('/api/orgs', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      if (!authorize(res, ['admin'])) {
+        refuse(res);
+        return;
+      }
       const parsed = CreateOrgSchema.safeParse(req.body);
       if (!parsed.success) {
         send(res, errCode(ErrorCodes.VALIDATION_ERROR, zodMessage(parsed.error)));
@@ -302,6 +340,10 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
   app.post('/api/orgs/:orgId/archive', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const orgId = String(req.params.orgId);
+      if (!authorize(res, ['admin'], orgId)) {
+        refuse(res);
+        return;
+      }
       const parsed = ArchiveOrgSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         send(res, errCode(ErrorCodes.VALIDATION_ERROR, zodMessage(parsed.error)));
@@ -369,6 +411,11 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
     async (req: Request, res: Response, next: NextFunction) => {
       try {
         const orgId = String(req.params.orgId);
+        // Issuing a TOKEN_CLIENTE grants authority over the whole Treasury: operators only.
+        if (!authorize(res, ['admin'], orgId)) {
+          refuse(res);
+          return;
+        }
         const found = loadOrg(orgId);
         if (!found.ok) {
           send(res, found);
@@ -410,6 +457,10 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
   app.post('/api/orgs/:orgId/agents', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const orgId = String(req.params.orgId);
+      if (!authorize(res, ['admin', 'client'], orgId)) {
+        refuse(res);
+        return;
+      }
       const parsed = CreateAgentSchema.safeParse(req.body);
       if (!parsed.success) {
         send(res, errCode(ErrorCodes.VALIDATION_ERROR, zodMessage(parsed.error)));
@@ -505,6 +556,10 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
       try {
         const orgId = String(req.params.orgId);
         const agentId = String(req.params.agentId);
+        if (!authorize(res, ['admin'], orgId)) {
+          refuse(res);
+          return;
+        }
         const found = loadOrg(orgId);
         if (!found.ok) {
           send(res, found);
@@ -552,6 +607,10 @@ export function registerOrgRoutes(app: Express, ctx: OrgRoutesContext): void {
   app.get('/api/orgs/:orgId/debug', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const orgId = String(req.params.orgId);
+      if (!authorize(res, ['admin', 'client'], orgId)) {
+        refuse(res);
+        return;
+      }
       const found = loadOrg(orgId);
       if (!found.ok) {
         send(res, found);

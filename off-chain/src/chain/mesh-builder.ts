@@ -6,6 +6,7 @@
  */
 
 import {
+  getUtxoMinLovelace,
   MeshTxBuilder,
   type Asset,
   type IEvaluator,
@@ -30,13 +31,24 @@ import {
   type Result,
   type RootRequest,
 } from '../shared/index.js';
-import { buildCip20Metadata, CIP20_LABEL, type Cip20ExtraDetails } from './cip20.js';
-import type { MissionDatum } from './codec.js';
+import {
+  buildCip20Metadata,
+  CIP20_LABEL,
+  CIP20_MAX_LINE_BYTES,
+  enforceUtf8ByteLimit,
+  type Cip20ExtraDetails,
+} from './cip20.js';
+import {
+  assertWithinOperationalCaps,
+  effectiveOperationalCaps,
+  getAppliedMissionScript,
+  type MissionDatum,
+  type OperationalCaps,
+} from './codec.js';
 import {
   deriveOnChainChildMissionId,
   deriveOnChainRootMissionId,
   extractPaymentKeyHash,
-  getAppliedMissionScript,
   plutusBurnMissionRedeemer,
   plutusCloseSpendRedeemer,
   plutusCreateRootMintRedeemer,
@@ -48,7 +60,6 @@ import {
 } from './mesh-codec.js';
 import { DemeterBlockfrostProvider } from './provider.js';
 
-const DEFAULT_VALIDITY_WINDOW_SLOTS = 900; // ~15 minutes on Cardano
 
 function toMeshAssets(lovelace: Lovelace, assets: Record<string, Lovelace>): Asset[] {
   const result: Asset[] = [{ unit: 'lovelace', quantity: lovelace }];
@@ -156,9 +167,17 @@ export class DemeterMeshProvider implements IFetcher, IEvaluator, ISubmitter {
     throw new Error('fetchTxInfo not implemented in DemeterMeshProvider');
   }
 
+  /**
+   * Resolve transaction outputs for serialization. This is deliberately the *historical*
+   * read: MeshTxBuilder needs the value and datum of inputs the caller already validated
+   * as live. Liveness is decided by `getUnspentOutput` / `getOutputState`, never here (AL-07).
+   */
   async fetchUTxOs(hash: string, index?: number): Promise<UTxO[]> {
     if (index !== undefined) {
-      const utxo = await this.blockfrost.getUtxo({ txHash: hash, outputIndex: index });
+      const utxo = await this.blockfrost.getHistoricalOutput({
+        txHash: hash,
+        outputIndex: index,
+      });
       return utxo ? [chainUtxoToMeshUtxo(utxo)] : [];
     }
     // MeshJS 2.x (CachedFetcher) asks for every output of a tx by hash alone.
@@ -201,26 +220,84 @@ export interface MeshBuiltTx {
   datum?: MissionDatum;
 }
 
-function selectAdaUtxo(utxos: ChainUtxo[], minLovelace: bigint): ChainUtxo | null {
-  const adaOnly = utxos.filter((u) => Object.keys(u.assets).length === 0);
-  const candidates = (adaOnly.length > 0 ? adaOnly : utxos)
-    .filter((u) => BigInt(u.lovelace) >= minLovelace)
-    .sort((a, b) =>
-      BigInt(b.lovelace) > BigInt(a.lovelace) ? 1 : BigInt(b.lovelace) < BigInt(a.lovelace) ? -1 : 0,
-    );
-  return candidates[0] ?? null;
+/**
+ * ADA-only lovelace the sponsor must hold, across disjoint inputs, to fund a Plutus
+ * transaction fee plus the change output it leaves behind.
+ */
+const SPONSOR_FEE_FUNDING_LOVELACE = 3_500_000n;
+
+/** ADA-only lovelace needed to pay a plain (no-script) consolidation transfer fee. */
+const CONSOLIDATION_FEE_FUNDING_LOVELACE = 2_000_000n;
+
+/** Lovelace reserved above the transfer total to cover the fee of a plain ADA transfer. */
+const TRANSFER_FEE_RESERVE_LOVELACE = 1_000_000n;
+
+/**
+ * Fallback min-UTxO for a mission output (script address + mission token + inline datum)
+ * when the SDK cannot serialize the output. Measured with `getUtxoMinLovelace` at
+ * `coinsPerUtxoByte=4310`: 1_189_560 lovelace for a minimal datum, so 1.5 tADA is a
+ * conservative floor.
+ */
+export const MIN_UTXO_MISSION_OUTPUT_FALLBACK_LOVELACE = 1_500_000n;
+
+/**
+ * Fallback min-UTxO for a plain ADA-only output to a vkey address. Measured with
+ * `getUtxoMinLovelace` at `coinsPerUtxoByte=4310`: 849_070 lovelace.
+ */
+export const MIN_UTXO_ADA_ONLY_FALLBACK_LOVELACE = 849_070n;
+
+/**
+ * Default network validity window. The effective upper bound is always the *minimum* of
+ * this window and every expiry involved in the transaction (AL-15).
+ */
+const DEFAULT_VALIDITY_WINDOW_SLOTS = 900; // ~15 minutes on Cardano
+
+/**
+ * Slack subtracted from the tip for the lower validity bound, absorbing the drift between
+ * the indexer tip and the slot the block producer will use.
+ */
+const VALIDITY_LOWER_BOUND_SLACK_SLOTS = 60;
+
+/**
+ * Fee assumed when selecting collateral, before `MeshTxBuilder` computes the real fee.
+ * The real fee and the real collateral are re-checked against the caps after `complete()`.
+ */
+const ESTIMATED_PLUTUS_FEE_LOVELACE = 1_200_000n;
+
+/** Cardano `collateralPercentage` protocol parameter on preprod/mainnet. */
+const DEFAULT_COLLATERAL_PERCENT = 150;
+
+/** Minimum change a sponsor funding selection may leave behind (ADA-only vkey output). */
+const MIN_SPONSOR_CHANGE_LOVELACE = 1_200_000n;
+
+/**
+ * Collateral a transaction must expose for `feeLovelace`, i.e.
+ * `ceil(fee * collateralPercentage / 100)`.
+ */
+export function requiredCollateralLovelace(
+  feeLovelace: bigint,
+  collateralPercent: number = DEFAULT_COLLATERAL_PERCENT,
+): bigint {
+  const percent = BigInt(Math.max(Math.ceil(collateralPercent), 100));
+  return (feeLovelace * percent + 99n) / 100n;
 }
 
-function selectAdaUtxos(
+const isAdaOnly = (u: ChainUtxo): boolean => Object.keys(u.assets).length === 0;
+const refKey = (u: ChainUtxo): string => `${u.ref.txHash.toLowerCase()}#${u.ref.outputIndex}`;
+const byLovelaceDesc = (a: ChainUtxo, b: ChainUtxo): number =>
+  BigInt(b.lovelace) > BigInt(a.lovelace) ? 1 : BigInt(b.lovelace) < BigInt(a.lovelace) ? -1 : 0;
+const byLovelaceAsc = (a: ChainUtxo, b: ChainUtxo): number => -byLovelaceDesc(a, b);
+
+/**
+ * Select owner inputs covering `requiredLovelace`. ADA-only in every branch: an input
+ * carrying native tokens would force an extra token output the validator does not expect.
+ */
+export function selectAdaUtxos(
   utxos: ChainUtxo[],
   requiredLovelace: bigint,
-  minChangeLovelace = 1_200_000n,
+  minChangeLovelace = MIN_SPONSOR_CHANGE_LOVELACE,
 ): { selected: ChainUtxo[]; total: bigint } | null {
-  const adaOnly = utxos
-    .filter((u) => Object.keys(u.assets).length === 0)
-    .sort((a, b) =>
-      BigInt(b.lovelace) > BigInt(a.lovelace) ? 1 : BigInt(b.lovelace) < BigInt(a.lovelace) ? -1 : 0,
-    );
+  const adaOnly = [...utxos].filter(isAdaOnly).sort(byLovelaceDesc);
   const selected: ChainUtxo[] = [];
   let total = 0n;
   for (const u of adaOnly) {
@@ -234,50 +311,270 @@ function selectAdaUtxos(
   return null;
 }
 
-function selectCollateralUtxo(utxos: ChainUtxo[]): ChainUtxo | null {
-  // Pick the smallest ADA-only UTxO >= 5 tADA so larger UTxOs remain available for fee funding.
-  const adaOnly = utxos
-    .filter((u) => Object.keys(u.assets).length === 0 && BigInt(u.lovelace) >= 5_000_000n)
-    .sort((a, b) =>
-      BigInt(a.lovelace) > BigInt(b.lovelace) ? 1 : BigInt(a.lovelace) < BigInt(b.lovelace) ? -1 : 0,
-    );
-  return adaOnly[0] ?? selectAdaUtxo(utxos, 3_000_000n);
+export interface SponsorInputSelection {
+  /** The collateral input. Never appears in `funding`. */
+  collateral: ChainUtxo;
+  /** Fee-funding inputs, disjoint from `collateral`. */
+  funding: ChainUtxo[];
+  totalFunding: bigint;
+  /** Collateral the chosen fee estimate requires. */
+  requiredCollateral: bigint;
 }
 
-function selectSponsorFundingUtxo(
-  utxos: ChainUtxo[],
-  collateral: ChainUtxo | null,
-  minLovelace: bigint,
-): ChainUtxo | null {
-  // Pick the largest non-collateral ADA-only UTxO to avoid failing on small leftover change UTxOs.
-  const nonCollateral = utxos
-    .filter(
-      (u) =>
-        Object.keys(u.assets).length === 0 &&
-        BigInt(u.lovelace) >= minLovelace &&
-        (u.ref.txHash !== collateral?.ref.txHash ||
-          u.ref.outputIndex !== collateral?.ref.outputIndex),
-    )
-    .sort((a, b) =>
-      BigInt(b.lovelace) > BigInt(a.lovelace) ? 1 : BigInt(b.lovelace) < BigInt(a.lovelace) ? -1 : 0,
-    );
-  return nonCollateral[0] ?? selectAdaUtxo(utxos, minLovelace);
+export interface SelectSponsorInputsParams {
+  utxos: ChainUtxo[];
+  /** Lovelace the funding inputs must cover (fee plus any min-UTxO the builder adds). */
+  minFundingLovelace: bigint;
+  /** Fee used to size the collateral; defaults to `ESTIMATED_PLUTUS_FEE_LOVELACE`. */
+  estimatedFeeLovelace?: bigint;
+  collateralPercent?: number;
+  /** Operational cap on total collateral (lovelace). */
+  maxCollateralLovelace?: bigint;
+  maxFundingInputs?: number;
 }
 
-function computeValidityWindow(
+/**
+ * Strict, disjoint sponsor input selection (AL-14).
+ *
+ * Every branch requires ADA-only UTxOs and the collateral is removed from the candidate
+ * set before funding is chosen, so no path can reuse it or admit a token-bearing input.
+ * Insufficient liquidity is a clear error, never a fallback that violates the
+ * precondition. The collateral size comes from the protocol percentage applied to the fee
+ * estimate, not from a fixed guarantee amount.
+ */
+export function selectSponsorInputs(
+  params: SelectSponsorInputsParams,
+): Result<SponsorInputSelection> {
+  const estimatedFee = params.estimatedFeeLovelace ?? ESTIMATED_PLUTUS_FEE_LOVELACE;
+  const requiredCollateral = requiredCollateralLovelace(
+    estimatedFee,
+    params.collateralPercent ?? DEFAULT_COLLATERAL_PERCENT,
+  );
+
+  if (
+    params.maxCollateralLovelace !== undefined &&
+    requiredCollateral > params.maxCollateralLovelace
+  ) {
+    return errCode(
+      ErrorCodes.VALIDATION_ERROR,
+      `Collateral required for a ${estimatedFee} lovelace fee is ${requiredCollateral} lovelace, above the ${params.maxCollateralLovelace} lovelace cap`,
+    );
+  }
+
+  const adaOnly = params.utxos.filter(isAdaOnly);
+  const withTokens = params.utxos.length - adaOnly.length;
+  if (adaOnly.length === 0) {
+    return errCode(
+      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
+      `Sponsor has no ADA-only UTxO (${withTokens} token-bearing UTxO(s) are not eligible for fee or collateral)`,
+    );
+  }
+
+  // Smallest ADA-only UTxO that covers the collateral, so the larger ones stay for fees.
+  const collateral = [...adaOnly]
+    .filter((u) => BigInt(u.lovelace) >= requiredCollateral)
+    .sort(byLovelaceAsc)[0];
+  if (!collateral) {
+    return errCode(
+      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
+      `Sponsor has no ADA-only UTxO of at least ${requiredCollateral} lovelace for collateral`,
+    );
+  }
+
+  const collateralKey = refKey(collateral);
+  const fundingCandidates = adaOnly
+    .filter((u) => refKey(u) !== collateralKey)
+    .sort(byLovelaceDesc);
+
+  const maxInputs = Math.max(params.maxFundingInputs ?? 5, 1);
+  const funding: ChainUtxo[] = [];
+  let totalFunding = 0n;
+  for (const u of fundingCandidates) {
+    if (funding.length >= maxInputs) {
+      break;
+    }
+    funding.push(u);
+    totalFunding += BigInt(u.lovelace);
+    if (totalFunding >= params.minFundingLovelace) {
+      break;
+    }
+  }
+
+  if (funding.length === 0 || totalFunding < params.minFundingLovelace) {
+    return errCode(
+      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
+      `Sponsor needs ${params.minFundingLovelace} lovelace of ADA-only UTxOs for fees on top of the ${collateral.lovelace} lovelace collateral, but only ${totalFunding} lovelace is available across ${fundingCandidates.length} candidate(s)`,
+    );
+  }
+
+  // Defensive: funding and collateral must be disjoint on every path.
+  if (funding.some((u) => refKey(u) === collateralKey)) {
+    return errCode(
+      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
+      'Internal selection error: collateral input was also chosen for fee funding',
+    );
+  }
+
+  return ok({ collateral, funding, totalFunding, requiredCollateral });
+}
+
+/**
+ * Validity window whose upper bound is the minimum of the network window and *every*
+ * expiry the transaction must satisfy (AL-15).
+ *
+ * `on-chain/lib/mission/policy.ak` requires `valid_until(range, expiry)` for the parent
+ * *and* for each child, so a parent expiring in an hour must not widen the window past a
+ * child expiring in five minutes. A bound that is already in the past is rejected.
+ */
+export function computeValidityWindow(
   currentSlot: number,
-  expiryMs: number,
+  expiryMsValues: number | readonly number[],
 ): Result<{ invalidBefore: number; invalidHereafter: number }> {
-  const expirySlot = preprodMsToSlot(expiryMs);
-  const invalidBefore = Math.max(0, currentSlot - 60);
-  const invalidHereafter = Math.min(currentSlot + DEFAULT_VALIDITY_WINDOW_SLOTS, expirySlot);
+  const expiries = Array.isArray(expiryMsValues)
+    ? [...expiryMsValues]
+    : [expiryMsValues as number];
+
+  if (expiries.length === 0) {
+    return errCode(
+      ErrorCodes.VALIDATION_ERROR,
+      'computeValidityWindow requires at least one expiry',
+    );
+  }
+  for (const expiryMs of expiries) {
+    if (!Number.isFinite(expiryMs) || expiryMs <= 0) {
+      return errCode(
+        ErrorCodes.VALIDATION_ERROR,
+        `Invalid expiryMs value: ${String(expiryMs)}`,
+      );
+    }
+  }
+
+  const expirySlots = expiries.map((ms) => preprodMsToSlot(ms));
+  const tightestExpirySlot = expirySlots.reduce((min, s) => (s < min ? s : min), expirySlots[0]!);
+
+  const invalidBefore = Math.max(0, currentSlot - VALIDITY_LOWER_BOUND_SLACK_SLOTS);
+  const invalidHereafter = Math.min(
+    currentSlot + DEFAULT_VALIDITY_WINDOW_SLOTS,
+    tightestExpirySlot,
+  );
+
+  // Strictly in the future with respect to the tip, and after the lower bound.
+  if (tightestExpirySlot <= currentSlot) {
+    return errCode(
+      ErrorCodes.MISSION_EXPIRED,
+      `Tightest expiry slot (${tightestExpirySlot}) is not after the current slot (${currentSlot})`,
+    );
+  }
   if (invalidHereafter <= invalidBefore) {
     return errCode(
       ErrorCodes.MISSION_EXPIRED,
-      `Mission expiry slot (${expirySlot}) is not after current slot (${currentSlot})`,
+      `Validity upper bound (${invalidHereafter}) is not after the lower bound (${invalidBefore})`,
     );
   }
   return ok({ invalidBefore, invalidHereafter });
+}
+
+/**
+ * Protocol min-UTxO for a concrete output (address + value + inline datum), computed with
+ * the SDK instead of a single fixed threshold (AL-15). `fallback` is used only when the
+ * SDK cannot serialize the output (e.g. a simulated placeholder address).
+ */
+export function minUtxoLovelaceForOutput(
+  output: { address: Address; lovelace: Lovelace; assets?: Record<string, Lovelace>; inlineDatumCbor?: string },
+  fallback: bigint,
+): bigint {
+  try {
+    const amount: Asset[] = [
+      { unit: 'lovelace', quantity: output.lovelace },
+      ...Object.entries(output.assets ?? {}).map(([unit, quantity]) => ({ unit, quantity })),
+    ];
+    const min = getUtxoMinLovelace({
+      address: output.address,
+      amount,
+      ...(output.inlineDatumCbor ? { plutusData: output.inlineDatumCbor } : {}),
+    });
+    return min > 0n ? min : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface TxCapGuardInput {
+  feeLovelace: Lovelace;
+  collateralLovelace: Lovelace;
+  rootAmountLovelace?: Lovelace;
+  childCount?: number;
+  recipientCount?: number;
+  depth?: number;
+}
+
+/**
+ * Last gate before a built transaction is returned to the caller (AL-12).
+ *
+ * A builder that produced a fee or a collateral above the effective cap, or a collateral
+ * that does not cover the protocol percentage of its own fee, fails here, so the CBOR
+ * never reaches a signer.
+ */
+export function assertBuiltTxWithinCaps(
+  input: TxCapGuardInput,
+  caps: OperationalCaps,
+  collateralPercent: number = DEFAULT_COLLATERAL_PERCENT,
+): Result<true> {
+  const capCheck = assertWithinOperationalCaps(
+    {
+      feeLovelace: input.feeLovelace,
+      collateralLovelace: input.collateralLovelace,
+      ...(input.rootAmountLovelace !== undefined
+        ? { rootAmountLovelace: input.rootAmountLovelace }
+        : {}),
+      ...(input.childCount !== undefined ? { childCount: input.childCount } : {}),
+      ...(input.recipientCount !== undefined ? { recipientCount: input.recipientCount } : {}),
+      ...(input.depth !== undefined ? { depth: input.depth } : {}),
+    },
+    caps,
+  );
+  if (!capCheck.ok) {
+    return capCheck;
+  }
+
+  const fee = BigInt(input.feeLovelace);
+  const collateral = BigInt(input.collateralLovelace);
+  const needed = requiredCollateralLovelace(fee, collateralPercent);
+  if (collateral < needed) {
+    return errCode(
+      ErrorCodes.VALIDATION_ERROR,
+      `Collateral ${collateral} lovelace does not cover ${collateralPercent}% of the ${fee} lovelace fee (${needed} lovelace required)`,
+    );
+  }
+  return ok(true);
+}
+
+/** Fee and total collateral of a completed `MeshTxBuilder`, read from its built body. */
+function builtTxFeeAndCollateral(tx: MeshTxBuilder): {
+  feeLovelace: Lovelace;
+  collateralLovelace: Lovelace;
+} {
+  const body = tx.meshTxBuilderBody;
+  const feeLovelace = /^[0-9]+$/.test(String(body.fee ?? '0')) ? String(body.fee) : '0';
+  const collateralLovelace = (body.collaterals ?? [])
+    .reduce(
+      (acc, c) =>
+        acc +
+        BigInt(
+          (c.txIn.amount ?? []).find((a: Asset) => a.unit === 'lovelace')?.quantity ?? '0',
+        ),
+      0n,
+    )
+    .toString();
+  return { feeLovelace, collateralLovelace };
+}
+
+/** Add every sponsor fee-funding input (disjoint from the collateral) to `tx`. */
+function addSponsorFunding(tx: MeshTxBuilder, funding: readonly ChainUtxo[]): MeshTxBuilder {
+  for (const u of funding) {
+    tx.txIn(u.ref.txHash, u.ref.outputIndex, toMeshAssets(u.lovelace, u.assets), u.address);
+  }
+  return tx;
 }
 
 function createBuilder(meshProvider: DemeterMeshProvider): MeshTxBuilder {
@@ -299,6 +596,8 @@ export interface MeshCreateRootParams {
   sponsorUtxos: ChainUtxo[];
   currentSlot: number;
   blueprintPath?: string;
+  /** Effective operational caps; defaults to `config/<network>.json` (AL-12). */
+  caps?: OperationalCaps;
 }
 
 /**
@@ -323,15 +622,28 @@ export async function buildMeshCreateRootTx(
   }
   const seedUtxo = ownerSelection.selected[0]!;
 
-  const collateral = selectCollateralUtxo(params.sponsorUtxos);
-  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, collateral, 3_500_000n);
-
-  if (!collateral || !sponsorFunding) {
-    return errCode(
-      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
-      'Sponsor needs funded ADA UTxO(s) for fee and collateral',
-    );
+  const caps = params.caps ?? effectiveOperationalCaps();
+  const rootCap = assertWithinOperationalCaps(
+    {
+      rootAmountLovelace: params.request.amount,
+      recipientCount: params.request.policy.recipients.length,
+      depth: 0,
+    },
+    caps,
+  );
+  if (!rootCap.ok) {
+    return rootCap;
   }
+
+  const sponsorSelection = selectSponsorInputs({
+    utxos: params.sponsorUtxos,
+    minFundingLovelace: SPONSOR_FEE_FUNDING_LOVELACE,
+    maxCollateralLovelace: BigInt(caps.maxCollateralLovelace),
+  });
+  if (!sponsorSelection.ok) {
+    return sponsorSelection;
+  }
+  const { collateral, funding: sponsorFunding } = sponsorSelection.data;
 
   const expiryMs = params.request.policy.expiryMs;
   const window = computeValidityWindow(params.currentSlot, expiryMs);
@@ -369,13 +681,7 @@ export async function buildMeshCreateRootTx(
       ownerUtxo.address,
     );
   }
-  tx.txIn(
-      sponsorFunding.ref.txHash,
-      sponsorFunding.ref.outputIndex,
-      toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
-      sponsorFunding.address,
-    )
-    .txInCollateral(
+  addSponsorFunding(tx, sponsorFunding).txInCollateral(
       collateral.ref.txHash,
       collateral.ref.outputIndex,
       toMeshAssets(collateral.lovelace, collateral.assets),
@@ -414,6 +720,13 @@ export async function buildMeshCreateRootTx(
     .changeAddress(params.sponsorAddress);
 
   const txHex = await tx.complete();
+  const guard = assertBuiltTxWithinCaps(
+    { ...builtTxFeeAndCollateral(tx), rootAmountLovelace: params.request.amount },
+    caps,
+  );
+  if (!guard.ok) {
+    return guard;
+  }
   return ok({ txHex, missionId, datum });
 }
 
@@ -427,6 +740,8 @@ export interface MeshPayParams {
   sponsorUtxos: ChainUtxo[];
   currentSlot: number;
   blueprintPath?: string;
+  /** Effective operational caps; defaults to `config/<network>.json` (AL-12). */
+  caps?: OperationalCaps;
 }
 
 /**
@@ -437,15 +752,16 @@ export async function buildMeshPayTx(params: MeshPayParams): Promise<Result<Mesh
   const script = getAppliedMissionScript(params.blueprintPath);
   const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
 
-  const collateral = selectCollateralUtxo(params.sponsorUtxos);
-  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, collateral, 3_500_000n);
-
-  if (!collateral || !sponsorFunding) {
-    return errCode(
-      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
-      'Sponsor needs funded ADA UTxO(s) for fee and collateral',
-    );
+  const caps = params.caps ?? effectiveOperationalCaps();
+  const sponsorSelection = selectSponsorInputs({
+    utxos: params.sponsorUtxos,
+    minFundingLovelace: SPONSOR_FEE_FUNDING_LOVELACE,
+    maxCollateralLovelace: BigInt(caps.maxCollateralLovelace),
+  });
+  if (!sponsorSelection.ok) {
+    return sponsorSelection;
   }
+  const { collateral, funding: sponsorFunding } = sponsorSelection.data;
 
   const expiryMs = Number(params.missionDatum.policy.expiryMs);
   const window = computeValidityWindow(params.currentSlot, expiryMs);
@@ -455,15 +771,37 @@ export async function buildMeshPayTx(params: MeshPayParams): Promise<Result<Mesh
 
   const payAmount = BigInt(params.request.amount);
   const remaining = BigInt(params.missionUtxo.lovelace) - payAmount;
-  if (remaining < 1_500_000n) {
+
+  // min-UTxO of the *actual* continuation output, from protocol params (AL-15).
+  const minContinuation = minUtxoLovelaceForOutput(
+    {
+      address: script.scriptAddress,
+      lovelace: remaining > 0n ? remaining.toString() : '0',
+      assets: { [`${script.policyId}${params.mission.id}`]: '1' },
+      inlineDatumCbor: params.missionUtxo.inlineDatumCbor,
+    },
+    MIN_UTXO_MISSION_OUTPUT_FALLBACK_LOVELACE,
+  );
+  if (remaining < minContinuation) {
     return errCode(
       ErrorCodes.INSUFFICIENT_FUNDS,
-      `Remaining mission lovelace (${remaining.toString()}) below min-UTxO`,
+      `Remaining mission lovelace (${remaining.toString()}) is below the protocol min-UTxO for the continuation output (${minContinuation.toString()})`,
     );
   }
 
-  const tx = createBuilder(params.meshProvider)
-    .spendingPlutusScriptV3()
+  const minRecipientOutput = minUtxoLovelaceForOutput(
+    { address: params.request.recipient, lovelace: payAmount.toString() },
+    MIN_UTXO_ADA_ONLY_FALLBACK_LOVELACE,
+  );
+  if (payAmount < minRecipientOutput) {
+    return errCode(
+      ErrorCodes.INVALID_AMOUNT,
+      `Payment ${payAmount.toString()} is below the protocol min-UTxO for the recipient output (${minRecipientOutput.toString()})`,
+    );
+  }
+
+  const tx = createBuilder(params.meshProvider);
+  tx.spendingPlutusScriptV3()
     .txIn(
       params.missionUtxo.ref.txHash,
       params.missionUtxo.ref.outputIndex,
@@ -472,13 +810,8 @@ export async function buildMeshPayTx(params: MeshPayParams): Promise<Result<Mesh
     )
     .txInInlineDatumPresent()
     .txInRedeemerValue(plutusPayRedeemer(params.request.recipient, params.request.amount), 'Mesh')
-    .txInScript(script.scriptCbor)
-    .txIn(
-      sponsorFunding.ref.txHash,
-      sponsorFunding.ref.outputIndex,
-      toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
-      sponsorFunding.address,
-    )
+    .txInScript(script.scriptCbor);
+  addSponsorFunding(tx, sponsorFunding)
     .txInCollateral(
       collateral.ref.txHash,
       collateral.ref.outputIndex,
@@ -510,6 +843,10 @@ export async function buildMeshPayTx(params: MeshPayParams): Promise<Result<Mesh
     .changeAddress(params.sponsorAddress);
 
   const txHex = await tx.complete();
+  const guard = assertBuiltTxWithinCaps(builtTxFeeAndCollateral(tx), caps);
+  if (!guard.ok) {
+    return guard;
+  }
   return ok({ txHex, missionId: params.mission.id, datum: params.missionDatum });
 }
 
@@ -524,6 +861,8 @@ export interface MeshDelegateParams {
   sponsorUtxos: ChainUtxo[];
   currentSlot: number;
   blueprintPath?: string;
+  /** Effective operational caps; defaults to `config/<network>.json` (AL-12). */
+  caps?: OperationalCaps;
 }
 
 /**
@@ -537,18 +876,32 @@ export async function buildMeshDelegateTx(
   const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
   const childCount = params.request.children.length;
 
-  const collateral = selectCollateralUtxo(params.sponsorUtxos);
-  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, collateral, 3_500_000n);
-
-  if (!collateral || !sponsorFunding) {
-    return errCode(
-      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
-      'Sponsor needs funded ADA UTxO(s) for fee and collateral',
-    );
+  const caps = params.caps ?? effectiveOperationalCaps();
+  const delegateCap = assertWithinOperationalCaps(
+    { childCount, depth: params.parentDatum.depth + 1 },
+    caps,
+  );
+  if (!delegateCap.ok) {
+    return delegateCap;
   }
 
+  const sponsorSelection = selectSponsorInputs({
+    utxos: params.sponsorUtxos,
+    minFundingLovelace: SPONSOR_FEE_FUNDING_LOVELACE,
+    maxCollateralLovelace: BigInt(caps.maxCollateralLovelace),
+  });
+  if (!sponsorSelection.ok) {
+    return sponsorSelection;
+  }
+  const { collateral, funding: sponsorFunding } = sponsorSelection.data;
+
+  // The on-chain validator enforces `valid_until(range, expiry)` for the parent *and* for
+  // every child, so the upper bound is the tightest of all of them (AL-15).
   const parentExpiryMs = Number(params.parentDatum.policy.expiryMs);
-  const window = computeValidityWindow(params.currentSlot, parentExpiryMs);
+  const window = computeValidityWindow(params.currentSlot, [
+    parentExpiryMs,
+    ...params.request.children.map((c) => Number(c.policy.expiryMs)),
+  ]);
   if (!window.ok) {
     return window;
   }
@@ -558,15 +911,24 @@ export async function buildMeshDelegateTx(
     totalChildLovelace += BigInt(child.amount);
   }
   const parentRemaining = BigInt(params.parentUtxo.lovelace) - totalChildLovelace;
-  if (parentRemaining < 1_500_000n) {
+  const minParentContinuation = minUtxoLovelaceForOutput(
+    {
+      address: script.scriptAddress,
+      lovelace: parentRemaining > 0n ? parentRemaining.toString() : '0',
+      assets: { [`${script.policyId}${params.parentMission.id}`]: '1' },
+      inlineDatumCbor: params.parentUtxo.inlineDatumCbor,
+    },
+    MIN_UTXO_MISSION_OUTPUT_FALLBACK_LOVELACE,
+  );
+  if (parentRemaining < minParentContinuation) {
     return errCode(
       ErrorCodes.INSUFFICIENT_FUNDS,
-      `Parent remaining lovelace (${parentRemaining.toString()}) below min-UTxO`,
+      `Parent remaining lovelace (${parentRemaining.toString()}) is below the protocol min-UTxO for its continuation output (${minParentContinuation.toString()})`,
     );
   }
 
-  const tx = createBuilder(params.meshProvider)
-    .spendingPlutusScriptV3()
+  const tx = createBuilder(params.meshProvider);
+  tx.spendingPlutusScriptV3()
     .txIn(
       params.parentUtxo.ref.txHash,
       params.parentUtxo.ref.outputIndex,
@@ -575,13 +937,8 @@ export async function buildMeshDelegateTx(
     )
     .txInInlineDatumPresent()
     .txInRedeemerValue(plutusDelegateSpendRedeemer(childCount), 'Mesh')
-    .txInScript(script.scriptCbor)
-    .txIn(
-      sponsorFunding.ref.txHash,
-      sponsorFunding.ref.outputIndex,
-      toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
-      sponsorFunding.address,
-    )
+    .txInScript(script.scriptCbor);
+  addSponsorFunding(tx, sponsorFunding)
     .txInCollateral(
       collateral.ref.txHash,
       collateral.ref.outputIndex,
@@ -659,6 +1016,13 @@ export async function buildMeshDelegateTx(
     .changeAddress(params.sponsorAddress);
 
   const txHex = await tx.complete();
+  const guard = assertBuiltTxWithinCaps(
+    { ...builtTxFeeAndCollateral(tx), childCount },
+    caps,
+  );
+  if (!guard.ok) {
+    return guard;
+  }
   return ok({ txHex, missionId: params.parentMission.id, childIds });
 }
 
@@ -674,6 +1038,8 @@ export interface MeshCloseParams {
   publishOnChain?: boolean;
   extraDetails?: Cip20ExtraDetails;
   blueprintPath?: string;
+  /** Effective operational caps; defaults to `config/<network>.json` (AL-12). */
+  caps?: OperationalCaps;
 }
 
 /**
@@ -685,18 +1051,19 @@ export async function buildMeshCloseTx(params: MeshCloseParams): Promise<Result<
   const script = getAppliedMissionScript(params.blueprintPath);
   const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
 
-  const collateral = selectCollateralUtxo(params.sponsorUtxos);
-  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, collateral, 3_500_000n);
-
-  if (!collateral || !sponsorFunding) {
-    return errCode(
-      ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
-      'Sponsor needs funded ADA UTxO(s) for fee and collateral',
-    );
+  const caps = params.caps ?? effectiveOperationalCaps();
+  const sponsorSelection = selectSponsorInputs({
+    utxos: params.sponsorUtxos,
+    minFundingLovelace: SPONSOR_FEE_FUNDING_LOVELACE,
+    maxCollateralLovelace: BigInt(caps.maxCollateralLovelace),
+  });
+  if (!sponsorSelection.ok) {
+    return sponsorSelection;
   }
+  const { collateral, funding: sponsorFunding } = sponsorSelection.data;
 
-  const tx = createBuilder(params.meshProvider)
-    .spendingPlutusScriptV3()
+  const tx = createBuilder(params.meshProvider);
+  tx.spendingPlutusScriptV3()
     .txIn(
       params.missionUtxo.ref.txHash,
       params.missionUtxo.ref.outputIndex,
@@ -709,13 +1076,8 @@ export async function buildMeshCloseTx(params: MeshCloseParams): Promise<Result<
     .mintPlutusScriptV3()
     .mint('-1', script.policyId, params.mission.id)
     .mintingScript(script.scriptCbor)
-    .mintRedeemerValue(plutusBurnMissionRedeemer(params.missionUtxo.ref), 'Mesh')
-    .txIn(
-      sponsorFunding.ref.txHash,
-      sponsorFunding.ref.outputIndex,
-      toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
-      sponsorFunding.address,
-    )
+    .mintRedeemerValue(plutusBurnMissionRedeemer(params.missionUtxo.ref), 'Mesh');
+  addSponsorFunding(tx, sponsorFunding)
     .txInCollateral(
       collateral.ref.txHash,
       collateral.ref.outputIndex,
@@ -742,6 +1104,10 @@ export async function buildMeshCloseTx(params: MeshCloseParams): Promise<Result<
     .changeAddress(params.sponsorAddress);
 
   const txHex = await tx.complete();
+  const guard = assertBuiltTxWithinCaps(builtTxFeeAndCollateral(tx), caps);
+  if (!guard.ok) {
+    return guard;
+  }
   return ok({ txHex, missionId: params.mission.id });
 }
 
@@ -767,7 +1133,7 @@ export async function buildMeshTransferTx(params: MeshTransferParams): Promise<R
   const available = params.fromUtxos
     .filter((u) => Object.keys(u.assets).length === 0)
     .reduce((acc, u) => acc + BigInt(u.lovelace), 0n);
-  if (available < total + 1_000_000n) {
+  if (available < total + TRANSFER_FEE_RESERVE_LOVELACE) {
     return errCode(
       ErrorCodes.INSUFFICIENT_FUNDS,
       `Source ${params.fromAddress} holds ${available} lovelace; needs ${total} plus fees`,
@@ -780,7 +1146,11 @@ export async function buildMeshTransferTx(params: MeshTransferParams): Promise<R
     tx.txOut(out.address, [{ unit: 'lovelace', quantity: out.lovelace }]);
   }
   if (params.messageLines && params.messageLines.length > 0) {
-    tx.metadataValue(CIP20_LABEL, { msg: params.messageLines.map((l) => l.slice(0, 64)) });
+    // CIP-20 limits each line to 64 UTF-8 *bytes*, not characters: `slice` would cut a
+    // multibyte message mid-codepoint and still exceed the ledger limit (AL-19).
+    tx.metadataValue(CIP20_LABEL, {
+      msg: params.messageLines.map((l) => enforceUtf8ByteLimit(l, CIP20_MAX_LINE_BYTES)),
+    });
   }
   tx.changeAddress(params.fromAddress);
   const txHex = await tx.complete();
@@ -817,26 +1187,22 @@ export async function buildMeshConsolidateTreasuryTx(
     );
   }
 
-  const sponsorFunding = selectSponsorFundingUtxo(params.sponsorUtxos, null, 2_000_000n);
-  if (!sponsorFunding) {
+  // No Plutus script runs here, so no collateral is needed: only ADA-only fee funding.
+  const fundingOnly = selectAdaUtxos(params.sponsorUtxos, CONSOLIDATION_FEE_FUNDING_LOVELACE);
+  if (!fundingOnly) {
     return errCode(
       ErrorCodes.SPONSOR_INSUFFICIENT_UTXOS,
-      'Sponsor needs a funded ADA UTxO (>= 2 ADA) to pay consolidation fee',
+      `Sponsor needs ${CONSOLIDATION_FEE_FUNDING_LOVELACE} lovelace of ADA-only UTxOs to pay the consolidation fee`,
     );
   }
+  const sponsorFunding = fundingOnly.selected;
 
   const totalTreasury = adaOnly.reduce((acc, u) => acc + BigInt(u.lovelace), 0n);
   const tx = createBuilder(params.meshProvider);
   for (const u of adaOnly) {
     tx.txIn(u.ref.txHash, u.ref.outputIndex, toMeshAssets(u.lovelace, u.assets), u.address);
   }
-  tx.txIn(
-    sponsorFunding.ref.txHash,
-    sponsorFunding.ref.outputIndex,
-    toMeshAssets(sponsorFunding.lovelace, sponsorFunding.assets),
-    sponsorFunding.address,
-  )
-    .txOut(params.treasuryAddress, [{ unit: 'lovelace', quantity: totalTreasury.toString() }])
+  addSponsorFunding(tx, sponsorFunding).txOut(params.treasuryAddress, [{ unit: 'lovelace', quantity: totalTreasury.toString() }])
     .changeAddress(params.sponsorAddress);
 
   const txHex = await tx.complete();

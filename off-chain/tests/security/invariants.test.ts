@@ -116,8 +116,11 @@ async function setupRootMissionHarness(): Promise<TestHarness> {
   };
 }
 
-describe('Security Invariants (INV-01..06)', () => {
-  it('INV-01: rejects Pay when amount > maxPayment cap or recipient is not in whitelist', async () => {
+// Canonical invariant numbering comes from `spec/mission.md`; this file used to carry a
+// second, divergent numbering (audit finding AL-28). Each case below is now labelled with
+// the canonical id, with the local scenario kept in the title.
+describe('Security Invariants (spec/mission.md INV-02..05)', () => {
+  it('INV-04: rejects Pay when amount > maxPayment cap or recipient is not in whitelist', async () => {
     const { chain, rootMission, rootUtxo, nowMs, currentSlot } = await setupRootMissionHarness();
     const sponsorUtxos = await chain.listAddressUtxos(TEST_ACTORS.S0.address);
 
@@ -173,7 +176,9 @@ describe('Security Invariants (INV-01..06)', () => {
     }
   });
 
-  it('INV-02: rejects Pay/Delegate after expiryMs, rejects expired tx on ledger, and allows Close after expiry', async () => {
+  // INV-04 for the expiry of Pay/Delegate; the "Close after expiry" leg exercises INV-03
+  // (only owner_pkh closes) and INV-05 (full return), since Close deliberately ignores expiry.
+  it('INV-04: rejects Pay/Delegate after expiryMs, rejects expired tx on ledger, and allows Close after expiry', async () => {
     const { chain, registry, rootMission, rootUtxo, nowMs, currentSlot } =
       await setupRootMissionHarness();
     const sponsorUtxos = await chain.listAddressUtxos(TEST_ACTORS.S0.address);
@@ -245,7 +250,7 @@ describe('Security Invariants (INV-01..06)', () => {
     expect(await chain.transactionStatus(closeTxHash)).toBe('CONFIRMED');
   });
 
-  it('INV-03: rejects Delegate when mayDelegate=false or depth >= maxDepth', async () => {
+  it('INV-02: rejects Delegate when mayDelegate=false or depth >= maxDepth', async () => {
     const { chain, rootMission, rootUtxo, nowMs, currentSlot } = await setupRootMissionHarness();
     const sponsorUtxos = await chain.listAddressUtxos(TEST_ACTORS.S0.address);
 
@@ -317,7 +322,7 @@ describe('Security Invariants (INV-01..06)', () => {
     }
   });
 
-  it('INV-04: rejects Delegate policy widening on maxPayment, recipients whitelist, or expiryMs', async () => {
+  it('INV-02: rejects Delegate policy widening on maxPayment, recipients whitelist, or expiryMs', async () => {
     const { chain, rootMission, rootUtxo, nowMs, currentSlot } = await setupRootMissionHarness();
     const sponsorUtxos = await chain.listAddressUtxos(TEST_ACTORS.S0.address);
 
@@ -406,6 +411,8 @@ describe('Security Invariants (INV-01..06)', () => {
     }
   });
 
+  // INV-05 covers the lovelace conservation only. The min-UTxO floor is a backend/ledger rule
+  // and tampering / double-spend are enforced by the ledger, not by the validator.
   it('INV-05: enforces lovelace conservation, min-UTxO floor, and rejects tampered tx body or double-spend', async () => {
     const { chain, registry, rootMission, rootUtxo, nowMs, currentSlot } =
       await setupRootMissionHarness();
@@ -499,7 +506,7 @@ describe('Security Invariants (INV-01..06)', () => {
     await expect(chain.submit(paySigned.data.txCbor)).rejects.toThrow(/already spent/i);
   });
 
-  it('INV-06: rejects owner bodyHash mismatch in attachOwnerWitness and missing required signers on submit', async () => {
+  it('INV-03: rejects owner bodyHash mismatch in attachOwnerWitness and missing required signers on submit', async () => {
     const { chain, registry, rootMission, rootUtxo, currentSlot } =
       await setupRootMissionHarness();
     const sponsorUtxos = await chain.listAddressUtxos(TEST_ACTORS.S0.address);

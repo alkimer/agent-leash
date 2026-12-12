@@ -36,13 +36,33 @@ export type Policy = {
 /** Child mission policy (inherits maxDepth from root/parent branch). */
 export type ChildPolicy = Omit<Policy, 'maxDepth'>;
 
-/** On-chain CIP-20 metadata publication verification state. */
+/**
+ * On-chain CIP-20 metadata publication verification state (AL-16, AL-17).
+ *
+ * - `NOT_REQUESTED`: publication was not asked for. Private by default.
+ * - `PENDING`: publication was requested, the transaction is not confirmed yet (or the
+ *   indexer has not answered). Missing data, never a discrepancy.
+ * - `VERIFIED`: the confirmed transaction carries exactly the expected `674.msg`. Only
+ *   observed evidence produces this value.
+ * - `NOT_CONFIRMED`: the transaction is confirmed but its metadata could not be read
+ *   (the provider returned nothing). Not available is not the same as a mismatch.
+ * - `MISMATCH`: metadata was read and it differs from the expected payload. A real
+ *   discrepancy, observed.
+ */
 export type PublicationState =
   | 'NOT_REQUESTED'
   | 'PENDING'
   | 'VERIFIED'
   | 'NOT_CONFIRMED'
   | 'MISMATCH';
+
+/**
+ * Business outcome of an operation, independent of the HTTP status (AL-30).
+ *
+ * `CONFIRMED` is the only success. Everything pending keeps `operationId`, amount,
+ * destination and hash so it can be reconciled instead of re-ordered.
+ */
+export type OperationOutcome = 'SUCCESS' | 'PENDING' | 'FAILURE';
 
 /** Descriptive metadata attached to financial operations (private by default unless publishOnChain is true). */
 export type OperationDetails = {
@@ -149,6 +169,48 @@ export type ServiceState =
 
 export type OperationKind = 'CREATE_ROOT' | 'PAY' | 'DELEGATE' | 'CLOSE' | 'PURCHASE';
 
+/**
+ * Why an operation cannot be declared finished, recorded before/around submission (AL-06).
+ *
+ * `autoRetryBlocked` is always true: an ambiguous submission must never be re-sent
+ * automatically. Only an authorized operator may resolve it, through the reconciliation
+ * route, and only against evidence read from the chain.
+ */
+export type OperationReconciliation = {
+  required: true;
+  autoRetryBlocked: true;
+  /** Why the outcome could not be proven (network error on submit, indexer silence, ...). */
+  reason: string;
+  /** Last chain observation, never an inference: absence of data is not rejection. */
+  observed?: 'NOT_OBSERVED' | 'PENDING' | 'CONFIRMED';
+  lastCheckedAt?: string;
+};
+
+/**
+ * Normalized submission intent, persisted BEFORE the transaction is transmitted (AL-06).
+ *
+ * It keeps what the caller asked for and the deterministic hash of the signed transaction,
+ * so an interrupted submission can be reconciled later without rebuilding or re-paying.
+ * It never holds signing material: only the hash of the signed body.
+ */
+export type OperationIntent = {
+  kind: OperationKind;
+  missionId?: MissionId;
+  /** Payment destination as requested; for Close it is the protocol beneficiary of the datum. */
+  recipient?: Address;
+  amount?: Lovelace;
+  /** Deterministic transaction hash computed before submit (`txHash` mirrors it once sent). */
+  txHash?: string;
+  recordedAt: string;
+};
+
+/** Human-readable outcome plus the machine-readable intent/reconciliation of an operation. */
+export type OperationResult = {
+  message: string;
+  intent?: OperationIntent;
+  reconciliation?: OperationReconciliation;
+};
+
 /** Tracked state-changing operation with idempotency and payment/service lifecycle. */
 export type Operation = {
   operationId: string;
@@ -170,9 +232,7 @@ export type Operation = {
   publicationState?: PublicationState;
   metadataVerifiedAt?: string;
   publishedMetadata?: Cip20Metadata;
-  result?: {
-    message: string;
-  };
+  result?: OperationResult;
   error?: ApiError;
   createdAt: string;
   updatedAt: string;
@@ -326,18 +386,29 @@ export function resolveTopUpSplit(
 
 export type FeeCostType = 'NETWORK_FEE' | 'COLLATERAL_LOSS' | 'SOVEREIGN_FEE';
 
-/** Recorded on-chain transaction fee or collateral loss attributed to an organization. */
+/**
+ * Recorded on-chain transaction fee or collateral loss attributed to an organization.
+ *
+ * Field names match exactly what `GET /api/client/fees` serves (`storage/repository.ts`
+ * `rowToFeeRecord`). They used to differ — this type declared `feeLovelace`, `createdAt`,
+ * a mandatory `operationId` and a `status` that is not stored — so every reader of the
+ * shared type (dashboard included) read `undefined` for the amount. Keep them aligned:
+ * this type is the contract, the repository row is the source.
+ */
 export type FeeRecord = {
-  id: string;
+  /** Auto-increment row id (a number, not a string). */
+  id: number;
+  orgId: string;
   network: Network;
   txHash: string;
-  orgId: string;
-  operationId: string;
-  sponsorAddress: Address;
-  feeLovelace: Lovelace;
   costType: FeeCostType;
-  status: PaymentState;
-  createdAt: string;
+  /** Fee or loss in lovelace. This is the amount the dashboard must read. */
+  amount: Lovelace;
+  /** Operation that caused the fee; absent for fees recorded outside an operation. */
+  operationId?: string;
+  missionId?: MissionId;
+  sponsorAddress?: Address;
+  recordedAt: string;
 };
 
 /** Close transaction funding mode: sponsored (service pays fee) or sovereign (owner pays fee). */

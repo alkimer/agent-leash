@@ -1,6 +1,6 @@
 # C03 — Persistencia SQLite, Índice de Misiones y Exposición
 
-> Hereda las reglas de [`AGENTS.md`](../../AGENTS.md). Implementa la base única de aplicación (`better-sqlite3`, SQL directo).
+> Hereda las reglas de [`AGENTS.md`](../../../AGENTS.md). Implementa la base única de aplicación (`better-sqlite3`, SQL directo).
 
 ## Responsabilidad y alcance (P0)
 - **Propiedad:** `off-chain/src/storage/` (esquema/migraciones SQLite, repositorio de operaciones, proyección del árbol de misiones, reserva/lock de inputs y cálculo de exposición financiera).

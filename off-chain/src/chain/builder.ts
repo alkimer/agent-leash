@@ -2,7 +2,7 @@
  * C02 Transaction Builder — Explicit construction and preflight validation for
  * CreateRoot, Pay, Delegate (1-4 children), Close, and Cancel/ClosePrepare.
  *
- * Enforces BigInt conservation, min-UTxO (1_500_000 lovelace), cap, whitelist,
+ * Enforces BigInt conservation, per-output-kind min-UTxO, cap, whitelist,
  * expiry, and maxDepth before any transaction leaves the process.
  */
 
@@ -45,7 +45,23 @@ import {
 } from './provider.js';
 import { hashTxBody } from './signer.js';
 
-export const MIN_UTXO_LOVELACE = 1_500_000n;
+/**
+ * Protocol min-UTxO for a *mission* output: script address + 1 mission token + inline
+ * `MissionDatum`. Measured with the SDK (`getUtxoMinLovelace`) at `coinsPerUtxoByte=4310`:
+ * 1_189_560 lovelace for a minimal datum, so 1.5 tADA is a conservative floor that still
+ * covers the real 15-field datum.
+ */
+export const MIN_UTXO_MISSION_OUTPUT_LOVELACE = 1_500_000n;
+
+/**
+ * Protocol min-UTxO for a plain ADA-only output to a vkey address. Measured with the SDK
+ * at `coinsPerUtxoByte=4310`: 849_070 lovelace. A payment output is *not* a mission output,
+ * so applying the mission floor to it wrongly rejected the 1 tADA preprod example (AL-15).
+ */
+export const MIN_UTXO_ADA_ONLY_LOVELACE = 849_070n;
+
+/** Back-compatible alias: the mission-output floor. */
+export const MIN_UTXO_LOVELACE = MIN_UTXO_MISSION_OUTPUT_LOVELACE;
 export const DEFAULT_FEE_LOVELACE: Lovelace = '250000';
 export const MAX_CHILDREN_PER_DELEGATE = 4;
 export const MAX_DEPTH_LIMIT = 4;
@@ -197,7 +213,8 @@ function selectAdaUtxos(
     selected.push(utxo);
     total += BigInt(utxo.lovelace);
     const change = total - requiredAmount;
-    if (change === 0n || change >= MIN_UTXO_LOVELACE) {
+    // The change output is a plain ADA-only output, so it is bound by the ADA-only floor.
+    if (change === 0n || change >= MIN_UTXO_ADA_ONLY_LOVELACE) {
       return ok({ selected, total, change });
     }
   }
@@ -211,7 +228,7 @@ function selectAdaUtxos(
 
   return errCode(
     ErrorCodes.INSUFFICIENT_FUNDS,
-    `${label} change (${total - requiredAmount} lovelace) is below min-UTxO (${MIN_UTXO_LOVELACE})`,
+    `${label} change (${total - requiredAmount} lovelace) is below the min-UTxO of an ADA-only output (${MIN_UTXO_ADA_ONLY_LOVELACE})`,
   );
 }
 
@@ -514,10 +531,10 @@ export function buildPayTx(params: BuildPayParams): Result<BuiltTx> {
   if (!payAmount || !maxPayment || !feeBig) {
     return errCode(ErrorCodes.INVALID_AMOUNT, 'Payment amount and fee must be positive');
   }
-  if (payAmount < MIN_UTXO_LOVELACE) {
+  if (payAmount < MIN_UTXO_ADA_ONLY_LOVELACE) {
     return errCode(
       ErrorCodes.INVALID_AMOUNT,
-      `Payment amount ${payAmount} is below min-UTxO (${MIN_UTXO_LOVELACE})`,
+      `Payment amount ${payAmount} is below the min-UTxO of an ADA-only output (${MIN_UTXO_ADA_ONLY_LOVELACE})`,
     );
   }
   if (payAmount > maxPayment) {
@@ -1079,10 +1096,10 @@ export async function buildTopUpTx(
         `${label} must be a non-negative integer lovelace string`,
       );
     }
-    if (parsed < MIN_UTXO_LOVELACE) {
+    if (parsed < MIN_UTXO_ADA_ONLY_LOVELACE) {
       return errCode(
         ErrorCodes.INVALID_AMOUNT,
-        `${label} (${parsed}) is below min-UTxO (${MIN_UTXO_LOVELACE})`,
+        `${label} (${parsed}) is below the min-UTxO of an ADA-only output (${MIN_UTXO_ADA_ONLY_LOVELACE})`,
       );
     }
     return ok(parsed);

@@ -1,6 +1,6 @@
 # C04 — REST API Agent-Leash (Express)
 
-> Hereda las reglas de [`AGENTS.md`](../../AGENTS.md). Proceso principal del backend (`127.0.0.1:3001`), orquesta `C00`, `C02`, `C03` y `C05` en un único proceso Node.
+> Hereda las reglas de [`AGENTS.md`](../../../AGENTS.md). Proceso principal del backend (`127.0.0.1:3001`), orquesta `C00`, `C02`, `C03` y `C05` en un único proceso Node.
 
 ## Responsabilidad y alcance (P0)
 - **Propiedad:** `off-chain/src/api/` (servidor Express, validación Zod, middleware de auth local por bearer token, casos de uso y manejo de errores `ApiError` / `Result<T>`).

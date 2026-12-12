@@ -23,6 +23,34 @@ import type {
   TopUpRecord,
 } from './types';
 import {
+  buildExposureView,
+  type ExposureView,
+} from './features/exposure/exposureView';
+import {
+  PayIntentLedger,
+  bannerKindFor,
+  forgetPendingSettlement,
+  loadPendingSettlements,
+  rememberPendingSettlement,
+  classifyPaymentState,
+  classifyTopUpStatus,
+  checkPayAmount,
+  missionLabel,
+  openPayIntent,
+  payBlockMessage,
+  pinPayRecipient,
+  reconcilePaySettlement,
+  resolvePayTarget,
+  restartPayIntent,
+  settlementHeadline,
+  submitPayIntent,
+  type MissionsLoad,
+  type PayIntent,
+  type PaySettlement,
+  type PayTargetResolution,
+} from './features/payments/payIntent';
+import { MAX_MISSION_DEPTH } from './protocolLimits';
+import {
   buildMissionTree,
   formatExpiry,
   formatLovelaceAsAda,
@@ -58,6 +86,27 @@ function formatPublicationStateLabel(state?: PublicationState): string {
     default:
       return 'No publicado';
   }
+}
+
+/**
+ * Sample data, never preloaded: Agent-Leash's own smoke-test recipient on
+ * preprod. Only enters the whitelist when the user asks for it explicitly.
+ */
+const SAMPLE_SMOKE_RECIPIENT =
+  'addr_test1qpzqu289qjvq3m7czytcxs4f7n0f96ljzcrr3jj2y36jsa9f443rpz98plz2uhd98w0nh8qe62nhg9s83pun5ydzq06schlpw8';
+
+function sessionStorageOrUndefined(): Storage | undefined {
+  try {
+    return typeof window === 'undefined' ? undefined : window.sessionStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+function sourceLabel(source: 'api' | 'panel' | 'unavailable'): string {
+  if (source === 'api') return 'valor de /api/exposure';
+  if (source === 'panel') return 'calculado en el panel';
+  return 'sin dato';
 }
 
 function isOperationOnChain(op: Operation): boolean {
@@ -123,6 +172,9 @@ export function App() {
   const [healthError, setHealthError] = useState<string | null>(null);
   const [manifest, setManifest] = useState<NetworkManifest | null>(null);
   const [missions, setMissions] = useState<MissionView[]>([]);
+  // AL-29: which load the mission list on screen belongs to. A payment opened
+  // for org X is never validated against a list loaded for org Y.
+  const [missionsMeta, setMissionsMeta] = useState<{ orgId: string; loadSeq: number } | null>(null);
   const [exposure, setExposure] = useState<ExposureResponse | null>(null);
   const [operations, setOperations] = useState<Operation[]>([]);
   const [loading, setLoading] = useState(false);
@@ -142,10 +194,10 @@ export function App() {
   const [rootAmount, setRootAmount] = useState('100');
   const [rootMaxPayment, setRootMaxPayment] = useState('10');
   const [rootUnit, setRootUnit] = useState<AmountUnit>('ada');
-  // Default whitelist: Agent-Leash's smoke-recipient wallet (real preprod address, ours), handy for tests.
-  const [rootRecipients, setRootRecipients] = useState<string[]>([
-    'addr_test1qpzqu289qjvq3m7czytcxs4f7n0f96ljzcrr3jj2y36jsa9f443rpz98plz2uhd98w0nh8qe62nhg9s83pun5ydzq06schlpw8',
-  ]);
+  // The whitelist starts empty on purpose: no address is pre-authorised for the
+  // user. The smoke-test recipient below is sample data and is only added when
+  // the user clicks the explicit "sample data" button.
+  const [rootRecipients, setRootRecipients] = useState<string[]>([]);
   const [rootExpiryHours, setRootExpiryHours] = useState('24');
   const [rootMayDelegate, setRootMayDelegate] = useState(true);
   const [rootMaxDepth, setRootMaxDepth] = useState('3');
@@ -158,10 +210,23 @@ export function App() {
   const [copiedTokenKey, setCopiedTokenKey] = useState<string | null>(null);
   const [tokenBusyId, setTokenBusyId] = useState<MissionId | null>(null);
 
-  // Direct Payment panel state
-  const [payOperationId, setPayOperationId] = useState<string>(() => newOperationId());
-  const [payMissionId, setPayMissionId] = useState<MissionId>('');
-  const [payRecipient, setPayRecipient] = useState('');
+  // Direct Payment panel state.
+  // AL-29: the whole identity of a payment (organization + mission id +
+  // recipient + the snapshot the user saw) lives in ONE object fixed when the
+  // form is opened. No background effect may rewrite it.
+  const [payIntent, setPayIntent] = useState<PayIntent | null>(null);
+  const [payModalOpen, setPayModalOpen] = useState(false);
+  // AL-30: the business outcome of the last order of this intent, kept until the
+  // user decides what to do with it.
+  const [paySettlement, setPaySettlement] = useState<PaySettlement | null>(null);
+  const [settlementChecking, setSettlementChecking] = useState<string | null>(null);
+  // AL-30: orders still awaiting reconciliation survive a screen refresh. Only
+  // non-secret references are stored (operationId, mission, destination,
+  // amount) — never a single-use token.
+  const [pendingSettlements, setPendingSettlements] = useState<PaySettlement[]>(() =>
+    loadPendingSettlements(typeof window === 'undefined' ? undefined : window.sessionStorage),
+  );
+  const payLedgerRef = useRef(new PayIntentLedger());
   const [payAmount, setPayAmount] = useState('2');
   const [payUnit, setPayUnit] = useState<AmountUnit>('ada');
   const [payDescription, setPayDescription] = useState('');
@@ -173,7 +238,6 @@ export function App() {
   const [payPublishOnChain, setPayPublishOnChain] = useState(false);
   const [payValidationError, setPayValidationError] = useState<string | null>(null);
   const [paySubmitting, setPaySubmitting] = useState(false);
-  const [payModalTarget, setPayModalTarget] = useState<MissionView | null>(null);
   const [selectedOperation, setSelectedOperation] = useState<Operation | null>(null);
   const payPanelRef = useRef<HTMLDivElement | null>(null);
   const payAmountRef = useRef<HTMLInputElement | null>(null);
@@ -261,17 +325,31 @@ export function App() {
     return map;
   }, [vendors]);
 
+  // AL-29: every load gets a sequence number; a response that is not the newest
+  // load is discarded instead of overwriting the screen with data from a
+  // previous organization.
+  const loadSeqRef = useRef(0);
+
   const refreshAll = useCallback(async () => {
+    const seq = loadSeqRef.current + 1;
+    loadSeqRef.current = seq;
+    const loadOrgId = orgId;
+    const isCurrent = () => loadSeqRef.current === seq;
+
     setLoading(true);
     void refreshOrgs();
     void refreshVendors();
     try {
       const healthRes = await api.getHealth();
-      setHealth(healthRes);
-      setHealthError(null);
+      if (isCurrent()) {
+        setHealth(healthRes);
+        setHealthError(null);
+      }
     } catch (err) {
-      setHealth(null);
-      setHealthError(err instanceof Error ? err.message : 'API unreachable');
+      if (isCurrent()) {
+        setHealth(null);
+        setHealthError(err instanceof Error ? err.message : 'API unreachable');
+      }
     }
 
     const [manifestRes, missionsRes, exposureRes, opsRes, walletsRes, feesRes, topupsRes, distRes] =
@@ -285,6 +363,11 @@ export function App() {
         api.getClientTopUps(orgId),
         api.getDistributor(),
       ]);
+    if (!isCurrent()) {
+      // A newer load already started (typically an organization switch): drop
+      // this late response entirely.
+      return;
+    }
     setNeedsToken(
       [missionsRes, walletsRes].some(
         (r) => r.status === 'rejected' && r.reason instanceof ApiClientError && r.reason.status === 401,
@@ -297,6 +380,7 @@ export function App() {
     }
     if (missionsRes.status === 'fulfilled') {
       setMissions(missionsRes.value);
+      setMissionsMeta({ orgId: loadOrgId, loadSeq: seq });
     }
     if (exposureRes.status === 'fulfilled') {
       setExposure(exposureRes.value);
@@ -334,29 +418,87 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [autoRefresh, refreshAll]);
 
-  // Keep selected payment mission synced to an active mission
   const activeMissions = useMemo(
     () => missions.filter((m) => m.status === 'ACTIVE'),
     [missions],
   );
 
-  useEffect(() => {
-    if (activeMissions.length === 0) {
-      setPayMissionId('');
-      return;
-    }
-    const stillValid = activeMissions.some((m) => m.id === payMissionId);
-    if (!stillValid) {
-      const first = activeMissions[0];
-      setPayMissionId(first.id);
-      setPayRecipient(first.policy.recipients[0] ?? '');
-    }
-  }, [activeMissions, payMissionId]);
-
-  const selectedPayMission = useMemo(
-    () => missions.find((m) => m.id === payMissionId) ?? null,
-    [missions, payMissionId],
+  /** The mission list on screen together with the load it came from (AL-29). */
+  const missionsLoad = useMemo<MissionsLoad | null>(
+    () =>
+      missionsMeta
+        ? { orgId: missionsMeta.orgId, loadSeq: missionsMeta.loadSeq, missions }
+        : null,
+    [missionsMeta, missions],
   );
+
+  const openPayFormFor = useCallback(
+    (mission: MissionView, opts?: { modal?: boolean }) => {
+      setPayValidationError(null);
+      setPaySettlement(null);
+      setPayIntent(
+        openPayIntent({
+          intentId: newOperationId(),
+          orgId,
+          mission,
+          loadSeq: missionsMeta?.loadSeq ?? 0,
+        }),
+      );
+      if (opts?.modal) setPayModalOpen(true);
+    },
+    [orgId, missionsMeta],
+  );
+
+  const closePayForm = useCallback(() => {
+    setPayModalOpen(false);
+    setPayIntent(null);
+    setPaySettlement(null);
+    setPayValidationError(null);
+  }, []);
+
+  // AL-29: while an intent is open nothing substitutes it. The only automatic
+  // action left is picking a first default when the user has chosen nothing yet
+  // (no open intent at all).
+  useEffect(() => {
+    if (payIntent) return;
+    if (activeMissions.length === 0) return;
+    const first = activeMissions[0];
+    setPayIntent(
+      openPayIntent({
+        intentId: newOperationId(),
+        orgId,
+        mission: first,
+        loadSeq: missionsMeta?.loadSeq ?? 0,
+      }),
+    );
+  }, [payIntent, activeMissions, orgId, missionsMeta]);
+
+  /**
+   * AL-29: re-read the mission of the *same identity* the form was opened on.
+   * Blocks confirmation (with a reason) on organization change, missing /
+   * inactive / expired mission, data from another load, or a recipient that is
+   * no longer whitelisted.
+   */
+  const payTarget: PayTargetResolution = useMemo(
+    () =>
+      resolvePayTarget(payIntent, {
+        currentOrgId: orgId,
+        load: missionsLoad,
+        nowMs: Date.now(),
+      }),
+    [payIntent, orgId, missionsLoad],
+  );
+  const payTargetMission = payTarget.ok ? payTarget.mission : null;
+  const payBlockReason = payTarget.ok ? null : payTarget.message;
+  // Shown identity always comes from the intent, never from the live list.
+  const payDisplay = payIntent?.snapshot ?? null;
+  const payRecipient = payIntent?.recipient ?? '';
+  const payRecipientOptions = payTargetMission
+    ? payTargetMission.policy.recipients
+    : (payDisplay?.recipients ?? []);
+  const setPayRecipient = useCallback((addr: string) => {
+    setPayIntent((prev) => (prev ? pinPayRecipient(prev, addr) : prev));
+  }, []);
 
   const [showAllMissions, setShowAllMissions] = useState(false);
   const [missionDateFrom, setMissionDateFrom] = useState('');
@@ -379,61 +521,17 @@ export function App() {
 
   const missionTree = useMemo(() => buildMissionTree(filteredMissions), [filteredMissions]);
 
-  // Fallback exposure calculation if /api/exposure is unavailable
-  const computedExposure = useMemo<ExposureResponse>(() => {
-    if (exposure) return exposure;
-    let totalReserved = 0n;
-    let totalSpendable = 0n;
-    const byAgentMap = new Map<
-      string,
-      { agentId: string; reserved: bigint; spendable: bigint; activeMissions: number }
-    >();
-
-    for (const m of activeMissions) {
-      const res = BigInt(m.reserved || '0');
-      const sp = BigInt(m.spendable || '0');
-      totalReserved += res;
-      totalSpendable += sp;
-      const key = m.agentId || m.agentPkh;
-      const existing = byAgentMap.get(key) ?? {
-        agentId: key,
-        reserved: 0n,
-        spendable: 0n,
-        activeMissions: 0,
-      };
-      existing.reserved += res;
-      existing.spendable += sp;
-      existing.activeMissions += 1;
-      byAgentMap.set(key, existing);
-    }
-
-    return {
-      totalReserved: totalReserved.toString(),
-      totalSpendable: totalSpendable.toString(),
-      activeMissions: activeMissions.length,
-      byAgent: Array.from(byAgentMap.values()).map((a) => ({
-        agentId: a.agentId,
-        reserved: a.reserved.toString(),
-        spendable: a.spendable.toString(),
-        activeMissions: a.activeMissions,
-      })),
-      byMission: activeMissions.map((m) => {
-        const cap = BigInt(m.policy.maxPayment || '0');
-        const sp = BigInt(m.spendable || '0');
-        return {
-          missionId: m.id,
-          rootId: m.rootId,
-          ...(m.name ? { name: m.name } : {}),
-          depth: m.depth,
-          reserved: m.reserved,
-          spendable: m.spendable,
-          maxPayment: m.policy.maxPayment,
-          maxSinglePayment: (cap < sp ? cap : sp).toString(),
-          expiryMs: m.policy.expiryMs,
-        };
-      }),
-    };
-  }, [exposure, activeMissions]);
+  /**
+   * AL-32 (dashboard side): four magnitudes kept apart and labelled — reserved,
+   * available right now, maximum per payment, and expired balance pending
+   * return. API values are preferred; anything the panel had to derive is
+   * tagged `panel` so the screen can say so instead of passing an estimate off
+   * as an API number.
+   */
+  const exposureView: ExposureView = useMemo(
+    () => buildExposureView(exposure, missions, Date.now()),
+    [exposure, missions],
+  );
 
   const networkName = manifest?.network ?? health?.network ?? 'devnet';
   const apiOnline = Boolean(health?.ok) && !healthError;
@@ -489,8 +587,10 @@ export function App() {
       failRoot('Expiry hours must be greater than 0.');
       return;
     }
-    if (!Number.isInteger(maxDepthNum) || maxDepthNum < 0 || maxDepthNum > 5) {
-      failRoot('Max depth must be an integer between 0 and 5.');
+    // Aligned with Zod (`schemas.ts`) and Aiken (`max_allowed_depth`): 4.
+    const maxDepthCap = manifest?.operationalCaps.maxDepth ?? MAX_MISSION_DEPTH;
+    if (!Number.isInteger(maxDepthNum) || maxDepthNum < 0 || maxDepthNum > maxDepthCap) {
+      failRoot(`Max depth must be an integer between 0 and ${maxDepthCap}.`);
       return;
     }
 
@@ -510,9 +610,17 @@ export function App() {
         },
       });
       const op = res.operation;
+      // AL-30: HTTP 200 is not a confirmed mission. Only CONFIRMED is success.
+      const outcome = classifyPaymentState(op.paymentState);
+      const facts = `${op.missionId ? ` · Mission ID ${op.missionId}` : ''}${op.txHash ? ` · tx ${truncateMiddle(op.txHash, 8, 6)}` : ''} · operationId ${op.operationId}`;
       setBanner({
-        kind: 'success',
-        text: `Misión "${trimmedName}" creada (${op.paymentState})${op.missionId ? ` · Mission ID ${op.missionId}` : ''}${op.txHash ? ` · tx ${truncateMiddle(op.txHash, 8, 6)}` : ''}`,
+        kind: bannerKindFor(outcome),
+        text:
+          outcome === 'CONFIRMED'
+            ? `Misión "${trimmedName}" confirmada (CONFIRMED)${facts}`
+            : outcome === 'FAILED'
+              ? `La creación de "${trimmedName}" falló (${op.paymentState})${facts}${op.error?.message ? ` · ${op.error.message}` : ''}`
+              : `Misión "${trimmedName}" sin confirmar (${op.paymentState})${facts}. Guardá el operationId: consultá el estado en el log de operaciones, no repitas la creación.`,
       });
       if (res.missionToken && res.mission) {
         setIssuedTokensModal({
@@ -527,7 +635,13 @@ export function App() {
           ],
         });
       }
-      setRootName('');
+      if (outcome === 'CONFIRMED') {
+        setRootName('');
+      } else if (outcome === 'FAILED') {
+        setRootError(
+          `La operación ${op.operationId} terminó en ${op.paymentState}. Revisá el motivo antes de volver a enviar.`,
+        );
+      }
       await refreshAll();
     } catch (err) {
       if (err instanceof ApiClientError) failRoot(`[${err.code}] ${err.message}`);
@@ -542,38 +656,55 @@ export function App() {
     setBanner({ kind: 'error', text: msg });
   };
 
+  const describeApiError = (err: unknown): string => {
+    if (err instanceof ApiClientError) return `[${err.code}] ${err.message}`;
+    if (err instanceof Error) return err.message;
+    return 'Error desconocido';
+  };
+
+  const clearPayFields = () => {
+    setPayDescription('');
+    setPayCategory('');
+    setPayReference('');
+    setPayProvider('');
+    setPayInvoiceId('');
+    setPayPublishOnChain(false);
+    setPayValidationError(null);
+  };
+
   const handlePay = async (e: React.FormEvent) => {
     e.preventDefault();
     setPayValidationError(null);
 
-    if (!selectedPayMission) {
-      failPayValidation('Select an active mission first.');
+    const intent = payIntent;
+    if (!intent) {
+      failPayValidation(payBlockMessage('NO_INTENT'));
       return;
     }
+    // AL-29: the identity fixed when the form opened must still be valid. If it
+    // is not, nothing is sent and the reason is shown.
+    if (!payTarget.ok) {
+      failPayValidation(payTarget.message);
+      return;
+    }
+    // AL-30: one write per intention — a double click cannot produce a second
+    // order, and neither can a re-render.
+    if (paySubmitting || payLedgerRef.current.isClaimed(intent.intentId)) {
+      failPayValidation(payBlockMessage('ALREADY_SUBMITTED'));
+      return;
+    }
+    const mission = payTarget.mission;
+
     const amountLov = parseAmountToLovelace(payAmount, payUnit);
-    const recipient = payRecipient.trim();
-    if (!recipient) {
-      failPayValidation('Select or enter a recipient address.');
-      return;
-    }
-    if (!selectedPayMission.policy.recipients.includes(recipient)) {
-      failPayValidation('Recipient is not in the mission whitelist.');
-      return;
-    }
-    if (!amountLov) {
-      failPayValidation('Enter a valid positive payment amount.');
-      return;
-    }
-    if (BigInt(amountLov) > BigInt(selectedPayMission.policy.maxPayment)) {
-      failPayValidation(
-        `Amount exceeds mission cap (${formatLovelaceAsAda(selectedPayMission.policy.maxPayment)}).`,
-      );
-      return;
-    }
-    if (BigInt(amountLov) > BigInt(selectedPayMission.spendable)) {
-      failPayValidation(
-        `Amount exceeds spendable balance (${formatLovelaceAsAda(selectedPayMission.spendable)}).`,
-      );
+    const amountCheck = checkPayAmount(mission, amountLov);
+    if (!amountCheck.ok) {
+      const detail =
+        amountCheck.code === 'AMOUNT_OVER_CAP'
+          ? ` (${formatLovelaceAsAda(mission.policy.maxPayment)})`
+          : amountCheck.code === 'AMOUNT_OVER_SPENDABLE'
+            ? ` (${formatLovelaceAsAda(mission.spendable)})`
+            : '';
+      failPayValidation(`${amountCheck.message}${detail}`);
       return;
     }
 
@@ -632,38 +763,145 @@ export function App() {
 
     setPaySubmitting(true);
     try {
-      const op = await api.payFromMission(selectedPayMission.id, {
-        operationId: payOperationId,
-        recipient,
-        amount: amountLov,
-        details,
-      });
+      const result = await submitPayIntent(
+        { intent, target: mission, amount: amountLov!, details },
+        {
+          pay: (missionId, payload) => api.payFromMission(missionId, payload),
+          ledger: payLedgerRef.current,
+          describeError: describeApiError,
+        },
+      );
+
+      if (result.status === 'blocked') {
+        failPayValidation(result.message);
+        return;
+      }
+
+      const settlement = result.settlement;
+      setPaySettlement(settlement);
+      setPendingSettlements((current) =>
+        rememberPendingSettlement(sessionStorageOrUndefined(), current, settlement),
+      );
       setBanner({
-        kind: 'success',
-        text: `Payment ${op.paymentState}${op.txHash ? ` · tx ${truncateMiddle(op.txHash, 8, 6)}` : ''}`,
+        kind: bannerKindFor(settlement.outcome),
+        text: `${settlementHeadline(settlement)}${settlement.message ? ` · ${settlement.message}` : ''}`,
       });
-      setPayOperationId(newOperationId());
-      setPayDescription('');
-      setPayCategory('');
-      setPayReference('');
-      setPayProvider('');
-      setPayInvoiceId('');
-      setPayPublishOnChain(false);
-      setPayValidationError(null);
-      setPayModalTarget(null);
-      await refreshAll();
-    } catch (err) {
-      const msg =
-        err instanceof ApiClientError
-          ? `[${err.code}] ${err.message}`
-          : err instanceof Error
-            ? err.message
-            : 'Payment failed';
-      setPayValidationError(msg);
-      showError(err, 'Payment failed');
+
+      // AL-30: only CONFIRMED is success. Anything else keeps the identifier,
+      // the amount, the destination and the form so the order can be
+      // reconciled instead of re-issued.
+      if (settlement.outcome === 'CONFIRMED') {
+        clearPayFields();
+        setPayModalOpen(false);
+        setPayIntent(null);
+        setPaySettlement(settlement);
+      } else {
+        setPayValidationError(settlementHeadline(settlement));
+      }
     } finally {
       setPaySubmitting(false);
+      await refreshAll();
     }
+  };
+
+  /** AL-30: read-only status query of the order; never repeats the write. */
+  const handleCheckSettlement = async (target: PaySettlement) => {
+    if (settlementChecking) return;
+    setSettlementChecking(target.operationId);
+    try {
+      const next = await reconcilePaySettlement(target, {
+        getOperation: (operationId) => api.getOperation(operationId),
+        describeError: describeApiError,
+      });
+      setPaySettlement((prev) =>
+        prev && prev.operationId === next.operationId ? next : prev,
+      );
+      setPendingSettlements((current) =>
+        rememberPendingSettlement(sessionStorageOrUndefined(), current, next),
+      );
+      setBanner({
+        kind: bannerKindFor(next.outcome),
+        text: `${settlementHeadline(next)}${next.message ? ` · ${next.message}` : ''}`,
+      });
+      if (next.outcome === 'CONFIRMED') {
+        clearPayFields();
+        setPayModalOpen(false);
+      }
+    } finally {
+      setSettlementChecking(null);
+    }
+  };
+
+  const handleDiscardSettlement = (operationId: string) => {
+    setPendingSettlements((current) =>
+      forgetPendingSettlement(sessionStorageOrUndefined(), current, operationId),
+    );
+    setPaySettlement((prev) => (prev && prev.operationId === operationId ? null : prev));
+  };
+
+  /**
+   * AL-30: a second order is only ever created by an explicit user decision and
+   * always carries a brand new identifier.
+   */
+  const handleNewPayOrder = () => {
+    setPayIntent((prev) => (prev ? restartPayIntent(prev, newOperationId()) : prev));
+    setPaySettlement(null);
+    setPayValidationError(null);
+  };
+
+  const renderPaySettlement = () => {
+    if (!paySettlement) return null;
+    const s = paySettlement;
+    const canRetry = s.outcome === 'FAILED';
+    return (
+      <div
+        className={`form-notice form-notice--${bannerKindFor(s.outcome)}`}
+        role="status"
+        data-testid="pay-settlement"
+      >
+        <strong data-testid="pay-settlement-headline">{settlementHeadline(s)}</strong>
+        <ul className="settlement-facts">
+          <li>
+            Operation ID: <code data-testid="pay-settlement-operation">{s.operationId}</code>
+          </li>
+          <li>Misión: {s.missionLabel}</li>
+          <li>
+            Destino: <code>{truncateMiddle(s.recipient, 14, 10)}</code>
+          </li>
+          <li>Monto: {formatLovelaceAsAda(s.amount)}</li>
+          {s.txHash && (
+            <li>
+              tx: <code>{truncateMiddle(s.txHash, 10, 8)}</code>
+            </li>
+          )}
+          {s.paymentState && <li>paymentState: {s.paymentState}</li>}
+          {s.message && <li>{s.message}</li>}
+        </ul>
+        {s.outcome !== 'CONFIRMED' && (
+          <div className="settlement-actions">
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              onClick={() => void handleCheckSettlement(s)}
+              disabled={settlementChecking === s.operationId}
+              data-testid="pay-settlement-check"
+            >
+              {settlementChecking === s.operationId ? 'Consultando…' : 'Consultar estado'}
+            </button>
+            {canRetry && (
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                onClick={handleNewPayOrder}
+                data-testid="pay-settlement-new-order"
+              >
+                Emitir otra orden (decisión explícita)
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
   };
 
   const openDelegateModal = (mission: MissionView) => {
@@ -752,12 +990,27 @@ export function App() {
         operationId: newOperationId(),
         children,
       });
-      setDelegateTarget(null);
-      setDelegateError(null);
+      // AL-30: the delegation is only done when the operation is CONFIRMED.
+      const outcome = classifyPaymentState(op.paymentState);
       setBanner({
-        kind: 'success',
-        text: `Delegated ${children.length} sub-mission(s) · ${op.paymentState}`,
+        kind: bannerKindFor(outcome),
+        text:
+          outcome === 'CONFIRMED'
+            ? `${children.length} sub-misión(es) confirmadas (CONFIRMED) · operationId ${op.operationId}`
+            : outcome === 'FAILED'
+              ? `La delegación falló (${op.paymentState}) · operationId ${op.operationId}${op.error?.message ? ` · ${op.error.message}` : ''}`
+              : `Delegación sin confirmar (${op.paymentState}) · operationId ${op.operationId}. Consultá el estado en el log de operaciones; no repitas la delegación.`,
       });
+      if (outcome === 'CONFIRMED') {
+        setDelegateTarget(null);
+        setDelegateError(null);
+      } else {
+        setDelegateError(
+          outcome === 'FAILED'
+            ? `La operación ${op.operationId} terminó en ${op.paymentState}. Para otra orden hace falta una decisión explícita.`
+            : `La operación ${op.operationId} quedó en ${op.paymentState}: todavía no hay sub-misiones confirmadas. Revisá el log antes de reintentar.`,
+        );
+      }
       if (op.childMissions && op.childMissions.length > 0) {
         setIssuedTokensModal({
           title: `TOKEN_MISSION generados (${op.childMissions.length} sub-misiones)`,
@@ -828,11 +1081,21 @@ export function App() {
         orgId,
         ...targetPayload,
       });
-      setTopupModalOpen(false);
+      // AL-30: the top-up `status` carries the same PaymentState union.
+      const outcome = classifyTopUpStatus(rec.state ?? rec.status);
+      const facts = `Treasury ${formatLovelaceAsAda(rec.treasuryLovelace)}, Sponsor ${formatLovelaceAsAda(rec.sponsorLovelace)}${rec.txHash ? ` · tx ${truncateMiddle(rec.txHash, 8, 6)}` : ''} · topupId ${rec.topupId}`;
       setBanner({
-        kind: 'success',
-        text: `Recarga ${rec.status} · Treasury ${formatLovelaceAsAda(rec.treasuryLovelace)}, Sponsor ${formatLovelaceAsAda(rec.sponsorLovelace)}${rec.txHash ? ` · tx ${truncateMiddle(rec.txHash, 8, 6)}` : ''}`,
+        kind: bannerKindFor(outcome),
+        text:
+          outcome === 'CONFIRMED'
+            ? `Recarga confirmada (CONFIRMED) · ${facts}`
+            : outcome === 'FAILED'
+              ? `La recarga falló (${rec.state ?? rec.status}) · ${facts}`
+              : `Recarga sin confirmar (${rec.state ?? rec.status}) · ${facts}. Consultá el estado antes de volver a recargar.`,
       });
+      if (outcome === 'CONFIRMED') {
+        setTopupModalOpen(false);
+      }
       await refreshAll();
     } catch (err) {
       showError(err, 'La recarga falló');
@@ -868,15 +1131,44 @@ export function App() {
   };
 
   const handleCloseMission = async (mission: MissionView, mode: CloseMode = 'sponsored') => {
+    const missionLabelText = mission.name || truncateMiddle(mission.id, 8, 6);
+    // ADR-003 §2.2: a close affects exactly one mission. Sub-missions stay
+    // ACTIVE with their budget, token and credential, and must be closed one by
+    // one. Say it before the user confirms.
+    const activeChildren = missions.filter(
+      (m) => m.parentId === mission.id && m.status === 'ACTIVE',
+    );
+    const childWarning =
+      activeChildren.length > 0
+        ? `Esta misión tiene ${activeChildren.length} submisión(es) ACTIVAS. Cerrarla NO las cierra: siguen activas con su saldo, token y credencial, y hay que cerrarlas por separado.\n\n`
+        : '';
+    const confirmText = `${childWarning}¿Cerrar "${missionLabelText}" (${mode})? El remanente vuelve a la Treasury del cliente (owner_return_address).`;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      let confirmed = false;
+      try {
+        confirmed = window.confirm(confirmText) === true;
+      } catch {
+        confirmed = true; // environment without dialogs: do not block the action
+      }
+      if (!confirmed) return;
+    }
     setClosingId(mission.id);
     try {
       const op = await api.closeMission(mission.id, {
         operationId: newOperationId(),
         mode,
       });
+      // AL-30: a close is only done when CONFIRMED.
+      const outcome = classifyPaymentState(op.paymentState);
+      const label = mission.name || truncateMiddle(mission.id, 8, 6);
       setBanner({
-        kind: 'success',
-        text: `Close (${mode}) mission ${truncateMiddle(mission.id, 8, 6)} · ${op.paymentState}`,
+        kind: bannerKindFor(outcome),
+        text:
+          outcome === 'CONFIRMED'
+            ? `Cierre (${mode}) confirmado para ${label} · operationId ${op.operationId}`
+            : outcome === 'FAILED'
+              ? `El cierre (${mode}) de ${label} falló (${op.paymentState}) · operationId ${op.operationId}${op.error?.message ? ` · ${op.error.message}` : ''}`
+              : `Cierre (${mode}) de ${label} sin confirmar (${op.paymentState}) · operationId ${op.operationId}. Consultá el estado; no repitas el cierre.`,
       });
       await refreshAll();
     } catch (err) {
@@ -886,11 +1178,61 @@ export function App() {
     }
   };
 
+  // AL-29: opening the form fixes organization + mission id + recipient.
   const selectMissionForPay = (mission: MissionView) => {
-    setPayValidationError(null);
-    setPayMissionId(mission.id);
-    setPayRecipient(mission.policy.recipients[0] ?? '');
-    setPayModalTarget(mission);
+    openPayFormFor(mission, { modal: true });
+  };
+
+  /**
+   * AL-30: orders without a CONFIRMED outcome stay visible until the user
+   * reconciles or discards them, and survive a screen refresh.
+   */
+  const renderPendingSettlements = () => {
+    const rows = pendingSettlements.filter((s) => s.orgId === orgId);
+    if (rows.length === 0) return null;
+    return (
+      <div className="panel" data-testid="pending-settlements">
+        <div className="panel-header">
+          <h2>Órdenes sin conciliar</h2>
+          <span className="count-pill">{rows.length}</span>
+        </div>
+        <p className="muted-note">
+          Estas órdenes no terminaron en <code>CONFIRMED</code>. Consultá su estado: la consulta
+          es de lectura y no vuelve a enviar el pago.
+        </p>
+        <ul className="recipient-list">
+          {rows.map((s) => (
+            <li key={s.operationId} data-testid={`pending-settlement-${s.operationId}`}>
+              <span>
+                <strong>{settlementHeadline(s)}</strong>
+                <br />
+                <code>{s.operationId}</code> · {s.missionLabel} ·{' '}
+                {formatLovelaceAsAda(s.amount)} → <code>{truncateMiddle(s.recipient, 12, 8)}</code>
+              </span>
+              <span className="settlement-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  onClick={() => void handleCheckSettlement(s)}
+                  disabled={settlementChecking === s.operationId}
+                  data-testid={`pending-check-${s.operationId}`}
+                >
+                  {settlementChecking === s.operationId ? 'Consultando…' : 'Consultar estado'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  onClick={() => handleDiscardSettlement(s.operationId)}
+                  data-testid={`pending-discard-${s.operationId}`}
+                >
+                  Descartar referencia
+                </button>
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
   };
 
   const renderPaymentDetailsSection = () => {
@@ -926,6 +1268,7 @@ export function App() {
           <input
             type="text"
             value={payDescription}
+            aria-label="Description"
             onChange={(e) => setPayDescription(e.target.value)}
             placeholder={
               payPublishOnChain ? 'e.g. Satellite imagery' : 'e.g. Satellite imagery analysis'
@@ -985,7 +1328,7 @@ export function App() {
         </label>
 
         {payValidationError && (
-          <div className="pay-error-box" role="alert">
+          <div className="pay-error-box" role="alert" data-testid="pay-validation-error">
             {payValidationError}
           </div>
         )}
@@ -1003,12 +1346,11 @@ export function App() {
     return (
       <div key={m.id} className="tree-branch">
         <div
-          className={`mission-card ${payMissionId === m.id ? 'mission-card--selected' : ''}`}
+          className={`mission-card ${payIntent?.missionId === m.id ? 'mission-card--selected' : ''}`}
           style={{ cursor: isActive ? 'pointer' : 'default' }}
           onClick={() => {
             if (!isActive) return;
-            setPayMissionId(m.id);
-            setPayRecipient(m.policy.recipients[0] ?? '');
+            openPayFormFor(m);
           }}
         >
           <div className="mission-card__top">
@@ -1279,9 +1621,7 @@ export function App() {
               BigInt(t.amount ?? (BigInt(t.treasuryLovelace ?? '0') + BigInt(t.sponsorLovelace ?? '0')).toString()),
             0n,
           );
-          const byMission = (computedExposure.byMission ?? []).filter(
-            (m) => BigInt(m.reserved) > 0n,
-          );
+          const byMission = exposureView.byMission.filter((m) => BigInt(m.reserved) > 0n);
           return (
             <div className="client-summary" aria-label="Vista del cliente">
               <div className="client-summary__item">
@@ -1292,7 +1632,9 @@ export function App() {
               </div>
               <div className="client-summary__item">
                 <span className="metric-label">Asignado a misiones</span>
-                <span className="metric-value">{formatLovelaceAsAda(computedExposure.totalReserved)}</span>
+                <span className="metric-value">
+                  {formatLovelaceAsAda(exposureView.reserved.lovelace)}
+                </span>
                 {byMission.length > 0 && (
                   <ul className="client-summary__agents">
                     {byMission.map((m) => (
@@ -1564,7 +1906,16 @@ export function App() {
               <div className="field">
                 <span>Allowed Vendors ({rootRecipients.length})</span>
                 {rootRecipients.length === 0 ? (
-                  <p className="muted-note">Ninguno todavía: agregá al menos un vendor destino.</p>
+                  <div className="muted-note">
+                    <p>Ninguno todavía: agregá al menos un vendor destino.</p>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-secondary"
+                      onClick={() => setRootRecipients((list) => (list.includes(SAMPLE_SMOKE_RECIPIENT) ? list : [...list, SAMPLE_SMOKE_RECIPIENT]))}
+                    >
+                      Cargar dato de ejemplo (receptor del smoke de preprod)
+                    </button>
+                  </div>
                 ) : (
                   <ul className="recipient-list">
                     {rootRecipients.map((addr) => {
@@ -1631,7 +1982,7 @@ export function App() {
                   <input
                     type="number"
                     min="0"
-                    max={manifest?.operationalCaps.maxDepth ?? 5}
+                    max={manifest?.operationalCaps.maxDepth ?? MAX_MISSION_DEPTH}
                     value={rootMayDelegate ? rootMaxDepth : '0'}
                     disabled={!rootMayDelegate}
                     onChange={(e) => setRootMaxDepth(e.target.value)}
@@ -1681,16 +2032,19 @@ export function App() {
               </div>
             </div>
 
-            <form className="form-grid" onSubmit={(e) => void handlePay(e)}>
+            <form
+              className="form-grid"
+              data-testid="pay-form-inline"
+              onSubmit={(e) => void handlePay(e)}
+            >
               <label className="field">
                 <span>Source Mission</span>
                 <select
-                  value={payMissionId}
+                  value={payIntent?.missionId ?? ''}
+                  aria-label="Source Mission"
                   onChange={(e) => {
-                    const id = e.target.value;
-                    setPayMissionId(id);
-                    const found = activeMissions.find((m) => m.id === id);
-                    setPayRecipient(found?.policy.recipients[0] ?? '');
+                    const found = activeMissions.find((m) => m.id === e.target.value);
+                    if (found) openPayFormFor(found);
                   }}
                 >
                   {activeMissions.length === 0 ? (
@@ -1703,16 +2057,22 @@ export function App() {
                     ))
                   )}
                 </select>
+                {payDisplay && (
+                  <small className="field-hint" data-testid="pay-inline-identity">
+                    Pago de: {missionLabel(payDisplay)} · {payDisplay.missionId}
+                  </small>
+                )}
               </label>
 
               <label className="field">
                 <span>Allowed Vendor</span>
-                {selectedPayMission && selectedPayMission.policy.recipients.length > 0 ? (
+                {payRecipientOptions.length > 0 ? (
                   <select
                     value={payRecipient}
+                    aria-label="Allowed Vendor"
                     onChange={(e) => setPayRecipient(e.target.value)}
                   >
-                    {selectedPayMission.policy.recipients.map((addr) => {
+                    {payRecipientOptions.map((addr) => {
                       const v = vendorByAddress.get(addr);
                       return (
                         <option key={addr} value={addr}>
@@ -1725,6 +2085,7 @@ export function App() {
                   <input
                     type="text"
                     value={payRecipient}
+                    aria-label="Allowed Vendor"
                     onChange={(e) => setPayRecipient(e.target.value)}
                     placeholder="addr_test1..."
                   />
@@ -1734,9 +2095,10 @@ export function App() {
               <label className="field">
                 <span>
                   Amount ({payUnit === 'ada' ? 'tADA' : 'lovelace'})
-                  {selectedPayMission && (
+                  {payTargetMission && (
                     <small className="field-hint">
-                      Cap: {formatLovelaceAsAda(selectedPayMission.policy.maxPayment)}
+                      Cap: {formatLovelaceAsAda(payTargetMission.policy.maxPayment)} · Disponible:{' '}
+                      {formatLovelaceAsAda(payTargetMission.spendable)}
                     </small>
                   )}
                 </span>
@@ -1744,6 +2106,7 @@ export function App() {
                   ref={payAmountRef}
                   type="text"
                   value={payAmount}
+                  aria-label="Amount"
                   onChange={(e) => setPayAmount(e.target.value)}
                   placeholder={payUnit === 'ada' ? '2' : '2000000'}
                   required
@@ -1752,15 +2115,25 @@ export function App() {
 
               {renderPaymentDetailsSection()}
 
+              {payBlockReason && (
+                <div className="form-error" role="alert" data-testid="pay-block-reason">
+                  {payBlockReason}
+                </div>
+              )}
+              {/* Shown here only when the modal is not the active form. */}
+              {!payModalOpen && renderPaySettlement()}
+
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={paySubmitting || !selectedPayMission}
+                disabled={paySubmitting || !payTarget.ok}
               >
                 {paySubmitting ? 'Sending Payment…' : 'Send Direct Payment'}
               </button>
             </form>
           </div>
+
+          {renderPendingSettlements()}
         </section>
 
         {/* Center/Right Column: Mission Hierarchy Tree + Exposure & Operations */}
@@ -1831,26 +2204,55 @@ export function App() {
               <h2>Financial Exposure &amp; Operations Log</h2>
             </div>
 
-            <div className="exposure-summary">
+            {/* AL-32: four distinct magnitudes, each labelled with its source. */}
+            <div className="exposure-summary" data-testid="exposure-summary">
               <div className="stat-box">
-                <span className="metric-label">Total Reserved</span>
-                <strong className="stat-value">
-                  {formatLovelaceAsAda(computedExposure.totalReserved)}
+                <span className="metric-label">Reservado</span>
+                <strong className="stat-value" data-testid="exposure-reserved">
+                  {formatLovelaceAsAda(exposureView.reserved.lovelace)}
                 </strong>
+                <small className="muted-note">{sourceLabel(exposureView.reserved.source)}</small>
               </div>
               <div className="stat-box">
-                <span className="metric-label">Total Spendable</span>
-                <strong className="stat-value stat-value--accent">
-                  {formatLovelaceAsAda(computedExposure.totalSpendable)}
+                <span className="metric-label">Disponible vigente</span>
+                <strong className="stat-value stat-value--accent" data-testid="exposure-available">
+                  {formatLovelaceAsAda(exposureView.availableCurrent.lovelace)}
                 </strong>
+                <small className="muted-note">
+                  {sourceLabel(exposureView.availableCurrent.source)}
+                </small>
               </div>
               <div className="stat-box">
-                <span className="metric-label">Active Missions</span>
-                <strong className="stat-value">{computedExposure.activeMissions}</strong>
+                <span className="metric-label">Máximo por pago</span>
+                <strong className="stat-value" data-testid="exposure-max-single">
+                  {formatLovelaceAsAda(exposureView.maxSinglePayment.lovelace)}
+                </strong>
+                <small className="muted-note">
+                  {`min(tope, disponible) · ${sourceLabel(exposureView.maxSinglePayment.source)}`}
+                </small>
+              </div>
+              <div className="stat-box">
+                <span className="metric-label">Saldo vencido recuperable</span>
+                <strong className="stat-value" data-testid="exposure-expired">
+                  {formatLovelaceAsAda(exposureView.expiredRecoverable.lovelace)}
+                </strong>
+                <small className="muted-note">
+                  {`${exposureView.expiredMissions} misión(es) vencidas · pendiente de devolución · ${sourceLabel(exposureView.expiredRecoverable.source)}`}
+                </small>
+              </div>
+              <div className="stat-box">
+                <span className="metric-label">Misiones activas</span>
+                <strong className="stat-value">{exposureView.activeMissions}</strong>
               </div>
             </div>
+            {exposureView.degraded && (
+              <p className="muted-note" role="status">
+                /api/exposure no respondió: los importes de arriba los calculó el panel a partir
+                de la lista de misiones y pueden no coincidir con el servidor.
+              </p>
+            )}
 
-            {(computedExposure.byMission?.length ?? 0) > 0 && (
+            {exposureView.byMission.length > 0 && (
               <div className="sub-section">
                 <h3>Exposición por misión</h3>
                 <div className="table-wrap">
@@ -1860,21 +2262,27 @@ export function App() {
                         <th>Misión</th>
                         <th>Nivel</th>
                         <th>Reservado</th>
-                        <th>Gastable</th>
-                        <th>Tope / tx</th>
+                        <th>Disponible vigente</th>
+                        <th>Máximo por pago</th>
+                        <th>Vencimiento</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {(computedExposure.byMission ?? []).map((row) => (
-                        <tr key={row.missionId}>
+                      {exposureView.byMission.map((row) => (
+                        <tr key={row.missionId} className={row.expired ? 'row--expired' : undefined}>
                           <td>
                             <strong>{row.name || truncateMiddle(row.missionId, 8, 6)}</strong>{' '}
                             <code className="mono-dim">{truncateMiddle(row.missionId, 6, 4)}</code>
                           </td>
                           <td>{row.depth === 0 ? 'Root' : `D${row.depth}`}</td>
                           <td>{formatLovelaceAsAda(row.reserved)}</td>
-                          <td>{formatLovelaceAsAda(row.spendable)}</td>
-                          <td>{formatLovelaceAsAda(row.maxPayment)}</td>
+                          <td>{formatLovelaceAsAda(row.availableCurrent)}</td>
+                          <td>{formatLovelaceAsAda(row.maxSinglePayment)}</td>
+                          <td>
+                            {row.expired
+                              ? 'Vencida · saldo por recuperar'
+                              : formatExpiry(row.expiryMs)}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -2295,15 +2703,32 @@ export function App() {
       )}
 
       {/* Direct Payment Modal */}
-      {payModalTarget && (
+      {payModalOpen && payDisplay && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">
           <div className="modal-card">
             <div className="panel-header">
               <div>
                 <h2>Direct Payment</h2>
+                {/*
+                  AL-29: identity and figures both come from the intent fixed at
+                  open time. The live numbers are only shown once the resolution
+                  proved they belong to that same mission.
+                */}
+                <p className="subtitle" data-testid="pay-modal-identity">
+                  Mission: {missionLabel(payDisplay)} · {payDisplay.missionId}
+                </p>
                 <p className="subtitle">
-                  Mission: {payModalTarget.name || payModalTarget.agentId || truncateMiddle(payModalTarget.id, 8, 6)}{' '}
-                  · Spendable: {formatLovelaceAsAda(payModalTarget.spendable)}
+                  {payTargetMission ? (
+                    <>
+                      Disponible vigente: {formatLovelaceAsAda(payTargetMission.spendable)} · Tope por
+                      pago: {formatLovelaceAsAda(payTargetMission.policy.maxPayment)}
+                    </>
+                  ) : (
+                    <>
+                      Al abrir: {formatLovelaceAsAda(payDisplay.spendable)} disponible · tope{' '}
+                      {formatLovelaceAsAda(payDisplay.maxPayment)} (sin dato vigente)
+                    </>
+                  )}
                 </p>
               </div>
               <div className="unit-switch">
@@ -2324,15 +2749,20 @@ export function App() {
               </div>
             </div>
 
-            <form onSubmit={(e) => void handlePay(e)} className="form-grid">
+            <form
+              onSubmit={(e) => void handlePay(e)}
+              className="form-grid"
+              data-testid="pay-form-modal"
+            >
               <label className="field">
                 <span>Allowed Vendor</span>
-                {payModalTarget.policy.recipients.length > 0 ? (
+                {payRecipientOptions.length > 0 ? (
                   <select
                     value={payRecipient}
+                    aria-label="Allowed Vendor"
                     onChange={(e) => setPayRecipient(e.target.value)}
                   >
-                    {payModalTarget.policy.recipients.map((addr) => {
+                    {payRecipientOptions.map((addr: string) => {
                       const v = vendorByAddress.get(addr);
                       return (
                         <option key={addr} value={addr}>
@@ -2345,6 +2775,7 @@ export function App() {
                   <input
                     type="text"
                     value={payRecipient}
+                    aria-label="Allowed Vendor"
                     onChange={(e) => setPayRecipient(e.target.value)}
                     placeholder="addr_test1..."
                   />
@@ -2355,12 +2786,16 @@ export function App() {
                 <span>
                   Amount ({payUnit === 'ada' ? 'tADA' : 'lovelace'})
                   <small className="field-hint">
-                    Cap: {formatLovelaceAsAda(payModalTarget.policy.maxPayment)}
+                    Cap:{' '}
+                    {formatLovelaceAsAda(
+                      payTargetMission?.policy.maxPayment ?? payDisplay.maxPayment,
+                    )}
                   </small>
                 </span>
                 <input
                   type="text"
                   value={payAmount}
+                  aria-label="Amount"
                   onChange={(e) => setPayAmount(e.target.value)}
                   placeholder={payUnit === 'ada' ? '2' : '2000000'}
                   autoFocus
@@ -2370,17 +2805,25 @@ export function App() {
 
               {renderPaymentDetailsSection()}
 
+              {payBlockReason && (
+                <div className="form-error" role="alert" data-testid="pay-modal-block-reason">
+                  {payBlockReason}
+                </div>
+              )}
+              {renderPaySettlement()}
+
               <div className="modal-footer">
                 <div />
                 <div className="modal-footer__right">
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => setPayModalTarget(null)}
-                  >
+                  <button type="button" className="btn btn-secondary" onClick={closePayForm}>
                     Cancel
                   </button>
-                  <button type="submit" className="btn btn-primary" disabled={paySubmitting}>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={paySubmitting || !payTarget.ok}
+                    data-testid="pay-modal-submit"
+                  >
                     {paySubmitting ? 'Sending Payment…' : 'Send Direct Payment'}
                   </button>
                 </div>

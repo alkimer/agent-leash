@@ -261,9 +261,33 @@ describe('Integration: Full Hierarchical Mission Flow (No AI)', () => {
   });
 
   it('7. enforces idempotency replay and rejects conflicting payloads with same operationId', async () => {
+    // This case owns its mission on purpose (audit §2.2 / AL-09): it used to pay from child D,
+    // whose UTxO had been consumed by the cascade of case 6, so the first payment answered 409
+    // before idempotency was ever exercised. Creating a dedicated root here makes the case
+    // independent of the previous ones, so it passes alone (`-t '7.'`) and inside the suite.
+    const ownMissionRes = await postJson<{
+      ok: boolean;
+      data: { operation: Operation; mission: MissionView };
+    }>('/api/missions/root', {
+      operationId: randomUUID(),
+      ownerAddress: TEST_ACTORS.O.address,
+      agentId: 'IDEMPOTENCY',
+      amount: '20000000',
+      policy: {
+        maxPayment: '5000000',
+        recipients: [TEST_ACTORS.V2.address],
+        expiryMs: DEFAULT_FUTURE_EXPIRY_MS,
+        mayDelegate: false,
+        maxDepth: 0,
+      },
+    });
+    expect(ownMissionRes.status).toBe(201);
+    expect(ownMissionRes.json.data.operation.paymentState).toBe('CONFIRMED');
+    const payFromId = ownMissionRes.json.data.mission.id;
+
     const fixedOpId = randomUUID();
     const first = await postJson<{ ok: boolean; data: Operation }>(
-      `/api/missions/${childDId}/pay`,
+      `/api/missions/${payFromId}/pay`,
       {
         operationId: fixedOpId,
         recipient: TEST_ACTORS.V2.address,
@@ -271,9 +295,11 @@ describe('Integration: Full Hierarchical Mission Flow (No AI)', () => {
       },
     );
     expect(first.status).toBe(200);
+    expect(first.json.data.paymentState).toBe('CONFIRMED');
+    expect(first.json.data.txHash).toBeTruthy();
 
     const replay = await postJson<{ ok: boolean; data: Operation }>(
-      `/api/missions/${childDId}/pay`,
+      `/api/missions/${payFromId}/pay`,
       {
         operationId: fixedOpId,
         recipient: TEST_ACTORS.V2.address,
@@ -283,8 +309,14 @@ describe('Integration: Full Hierarchical Mission Flow (No AI)', () => {
     expect(replay.status).toBe(200);
     expect(replay.json.data.txHash).toBe(first.json.data.txHash);
 
+    // The replay must not move money a second time.
+    const { json: afterReplay } = await getJson<{ ok: boolean; data: MissionView }>(
+      `/api/missions/${payFromId}`,
+    );
+    expect(afterReplay.data.reserved).toBe('18000000');
+
     const conflict = await postJson<{ ok: boolean; error: { code: string } }>(
-      `/api/missions/${childDId}/pay`,
+      `/api/missions/${payFromId}/pay`,
       {
         operationId: fixedOpId,
         recipient: TEST_ACTORS.V2.address,
@@ -293,5 +325,33 @@ describe('Integration: Full Hierarchical Mission Flow (No AI)', () => {
     );
     expect(conflict.status).toBe(409);
     expect(conflict.json.error.code).toBe('IDEMPOTENCY_CONFLICT');
+  });
+
+  it('8. a mission whose parent was closed keeps its budget and can still pay', async () => {
+    // Counterpart of case 6 (AL-04 effect / AL-10): the root was closed there; D must keep its
+    // own 10 tADA, its live UTxO and its spending capability.
+    const { json: dView } = await getJson<{ ok: boolean; data: MissionView }>(
+      `/api/missions/${childDId}`,
+    );
+    expect(dView.data.status).toBe('ACTIVE');
+    expect(dView.data.reserved).toBe('10000000');
+    expect(dView.data.utxo).not.toBeNull();
+
+    const pay = await postJson<{ ok: boolean; data: Operation }>(
+      `/api/missions/${childDId}/pay`,
+      {
+        operationId: randomUUID(),
+        recipient: TEST_ACTORS.V2.address,
+        amount: '2000000',
+      },
+    );
+    expect(pay.status).toBe(200);
+    expect(pay.json.data.paymentState).toBe('CONFIRMED');
+
+    const { json: dAfter } = await getJson<{ ok: boolean; data: MissionView }>(
+      `/api/missions/${childDId}`,
+    );
+    expect(dAfter.data.reserved).toBe('8000000');
+    expect(dAfter.data.status).toBe('ACTIVE');
   });
 });

@@ -20,6 +20,8 @@ export const ErrorCodes = {
   IDEMPOTENCY_CONFLICT: 'IDEMPOTENCY_CONFLICT',
   UTXO_LOCKED: 'UTXO_LOCKED',
   SPONSOR_LOCKED: 'SPONSOR_LOCKED',
+  /** AL-08: the serial queue of that organization is busy with another operation. */
+  ORG_LOCKED: 'ORG_LOCKED',
 
   // Mission & policy constraints
   MISSION_NOT_FOUND: 'MISSION_NOT_FOUND',
@@ -66,6 +68,14 @@ export const ErrorCodes = {
   // Providers
   PROVIDER_NOT_FOUND: 'PROVIDER_NOT_FOUND',
 
+  // Custodial storage & key material (AL-31 / AL-03)
+  /** DB_PATH missing, empty, ephemeral or inaccessible where persistence is required. */
+  DB_PATH_INVALID: 'DB_PATH_INVALID',
+  /** The key material that decrypts the custody roots is not configured or unusable. */
+  KEY_ROOT_SECRET_MISSING: 'KEY_ROOT_SECRET_MISSING',
+  /** A provisioned installation is missing some custody roots; refuse to generate new ones. */
+  KEY_ROOTS_INCOMPLETE: 'KEY_ROOTS_INCOMPLETE',
+
   // Internal
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -75,6 +85,7 @@ export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
 const RETRYABLE_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   ErrorCodes.UTXO_LOCKED,
   ErrorCodes.SPONSOR_LOCKED,
+  ErrorCodes.ORG_LOCKED,
   ErrorCodes.TX_STATUS_UNKNOWN,
   ErrorCodes.CHAIN_UNAVAILABLE,
 ]);

@@ -11,6 +11,7 @@
  * Env: MCP_HTTP_HOST (127.0.0.1), MCP_HTTP_PORT (3102), AGENT_LEASH_API_URL (http://127.0.0.1:3101/api)
  */
 
+import { createHash } from 'node:crypto';
 import express, { type Request, type Response } from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createMcpServer, type McpTokenKind } from './server.js';
@@ -18,6 +19,9 @@ import { createMcpServer, type McpTokenKind } from './server.js';
 const CLIENT_TOKEN_RE = /^al_cli_[A-Za-z0-9_-]{16,}$/;
 const MISSION_TOKEN_RE = /^al_msn_[A-Za-z0-9_-]{16,}$/;
 const VALIDATION_TTL_MS = 30_000;
+const VALIDATION_TIMEOUT_MS = 5_000;
+/** Bounded positive cache: never keep more entries than this (AL-24). */
+const VALIDATION_CACHE_MAX = 256;
 
 export interface McpHttpOptions {
   apiUrl: string;
@@ -45,12 +49,25 @@ export function createMcpHttpApp(options: McpHttpOptions): express.Express {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
 
+  // The cache keys are SHA-256 digests, never the bearer itself, it is bounded in size and it
+  // only caches a positive answer for VALIDATION_TTL_MS. The API re-authenticates every action,
+  // so a revocation takes effect immediately for the operation itself; only this handshake can
+  // lag by at most the TTL (AL-24).
   const cache = new Map<string, number>();
+  const cacheKey = (token: string): string => createHash('sha256').update(token).digest('hex');
+
+  const purgeExpired = (now: number): void => {
+    for (const [key, until] of cache) {
+      if (until <= now) cache.delete(key);
+    }
+  };
+
   const validate =
     options.validateToken ??
     (async (token: string) => {
       const res = await fetch(`${options.apiUrl.replace(/\/+$/, '')}/auth/whoami`, {
         headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(VALIDATION_TIMEOUT_MS),
       });
       if (!res.ok) return false;
       const body = (await res.json()) as { ok?: boolean; data?: { kind?: string } };
@@ -61,12 +78,21 @@ export function createMcpHttpApp(options: McpHttpOptions): express.Express {
     });
 
   const isValid = async (token: string): Promise<boolean> => {
-    const until = cache.get(token);
-    if (until && until > Date.now()) return true;
+    const key = cacheKey(token);
+    const now = Date.now();
+    const until = cache.get(key);
+    if (until && until > now) return true;
+    cache.delete(key);
     const valid = await validate(token);
-    if (valid) cache.set(token, Date.now() + VALIDATION_TTL_MS);
-    else cache.delete(token);
-    return valid;
+    if (!valid) return false;
+    purgeExpired(now);
+    if (cache.size >= VALIDATION_CACHE_MAX) {
+      // Drop the oldest insertion to keep the cache bounded.
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+    cache.set(key, now + VALIDATION_TTL_MS);
+    return true;
   };
 
   app.get('/health', (_req, res) => {

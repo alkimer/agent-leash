@@ -1581,3 +1581,21 @@ tr:last-child td {
   padding: 5px 8px;
   font-size: 12px;
 }
+
+/* --- AL-29 / AL-30: payment intent & settlement ------------------------- */
+.form-notice {
+  border: 1px solid var(--border, #2a3242);
+  border-radius: 8px;
+  padding: 0.6rem 0.8rem;
+  font-size: 0.85rem;
+  display: grid;
+  gap: 0.4rem;
+}
+.form-notice--success { border-color: #2f7d4f; background: rgba(47, 125, 79, 0.12); }
+.form-notice--error { border-color: #a83a3a; background: rgba(168, 58, 58, 0.12); }
+.form-notice--info { border-color: #b08a2e; background: rgba(176, 138, 46, 0.12); }
+.settlement-facts { margin: 0; padding-left: 1.1rem; display: grid; gap: 0.15rem; }
+.settlement-facts code { word-break: break-all; }
+.settlement-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+tr.row--expired { opacity: 0.65; }
+tr.row--expired td:first-child::after { content: ' · vencida'; font-size: 0.75em; opacity: 0.8; }
