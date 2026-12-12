@@ -247,7 +247,7 @@ ssh "$TARGET" "bash -se -- '$APP_DIR' '$RELEASE' '$REMOTE_NODE_BIN' '$SERVICES' 
 set -euo pipefail
 app=$1
 release=$2
-export PATH="$3:/usr/bin:/bin"
+export PATH="$3:/usr/sbin:/usr/bin:/sbin:/bin"
 read -ra units <<< "$4"
 api_url=$5
 mcp_url=$6
