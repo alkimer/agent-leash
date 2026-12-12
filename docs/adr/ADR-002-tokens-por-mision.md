@@ -53,7 +53,7 @@ Tanto el transporte `stdio` (`off-chain/src/mcp/server.ts`) como Streamable HTTP
 
 - Se almacena únicamente como hash SHA-256 en `api_credentials` (`kind = 'mission'`, `mission_id`, `expires_at`). El texto plano se muestra **una sola vez** al crear o rotar.
 - Vence automáticamente con `expiry_ms` de la misión.
-- Se revoca automáticamente al confirmarse `Close`, **con evidencia de la quema del token y del retorno de fondos**, y solo para esa misión ([ADR-003](ADR-003-autocierre-de-mision.md) §2.2 y §2.4). Cerrar una misión **no** cierra sus hijas.
+- El servicio revoca cada credencial al confirmar la quema y el retorno de la misión correspondiente. El token solo puede pedir el cierre de su propia misión. El servicio debe procesar automáticamente toda la rama de abajo hacia arriba ([ADR-003](ADR-003-autocierre-de-mision.md) §2.2 y §2.4). En `94a9a9b` falta restaurar el recorrido (AL-10).
 - Puede rotarse (`POST /api/missions/:id/token`) o revocarse (`POST /api/missions/:id/token/revoke`) sin tocar el UTxO on-chain.
 - Header opcional `x-agent-label` para registrar en la operación qué instancia de agente usó el token (dato de auditoría, no control de seguridad).
 

@@ -6,9 +6,11 @@ import {
   DemeterBlockfrostProvider,
   LocalKeyRegistry,
 } from '../chain/index.js';
-import type { ChainUtxo } from '../shared/index.js';
+import { submitAndConfirm } from '../chain/settlement.js';
+import type { ChainPort, ChainUtxo, MissionView } from '../shared/index.js';
 import { SqliteMissionStore } from '../storage/index.js';
 import { createApp } from './app.js';
+import { verifyCloseSettled } from './close-cascade.js';
 
 /**
  * Preprod wiring of the API without touching the network: a Demeter provider whose reads are
@@ -22,6 +24,7 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
   let close: () => Promise<void>;
   let store: SqliteMissionStore;
   let keyring: CustodialKeyring;
+  let auditReads = 0;
 
   beforeAll(async () => {
     const chain = new DemeterBlockfrostProvider({
@@ -32,6 +35,10 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
     const empty = async (): Promise<ChainUtxo[]> => [];
     Object.assign(chain, {
       listAddressUtxos: empty,
+      getOutputState: async () => {
+        auditReads++;
+        return { state: 'UNKNOWN', utxo: null };
+      },
       getUtxo: async () => null,
       chainTip: async () => ({ slot: 1, timeMs: Date.now() }),
     });
@@ -220,5 +227,296 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
     });
     expect(topup.json.ok).toBe(false);
     expect(topup.json.error?.code).toBe('INSUFFICIENT_FUNDS');
+  });
+
+  it('AL-10: real-engine close resolves full branch bottom-up and never closes on UNKNOWN chain data', async () => {
+    const treasury = store.getTreasuryWallet('fravega', 'preprod')!;
+    const sponsor = store.getSponsorWalletSync('fravega', 'preprod')!;
+    const agent = store.listAgents('fravega')[0]!;
+    const rootId = '11'.repeat(32);
+    const childId = '22'.repeat(32);
+    const grandchildId = '33'.repeat(32);
+    const recipient = keyring.account('treasury', 5).address;
+    const basePolicy = {
+      maxPayment: '2000000',
+      recipients: [recipient],
+      expiryMs: Date.now() + 3_600_000,
+      mayDelegate: true,
+      maxDepth: 3,
+    };
+    const nowIso = new Date().toISOString();
+
+    await store.upsertMission({
+      id: rootId,
+      rootId,
+      parentId: null,
+      ownerPkh: treasury.treasuryPkh,
+      ownerReturnAddress: treasury.treasuryAddress,
+      sponsorAddress: sponsor.sponsorAddress,
+      agentPkh: agent.keyHash,
+      depth: 0,
+      policy: basePolicy,
+      asset: 'lovelace',
+      reserved: '30000000',
+      minContinuation: '1500000',
+      spendable: '28500000',
+      utxo: { txHash: 'aa'.repeat(32), outputIndex: 0 },
+      status: 'ACTIVE',
+      observedAt: nowIso,
+    });
+    await store.upsertMission({
+      id: childId,
+      rootId,
+      parentId: rootId,
+      ownerPkh: treasury.treasuryPkh,
+      ownerReturnAddress: treasury.treasuryAddress,
+      sponsorAddress: sponsor.sponsorAddress,
+      agentPkh: agent.keyHash,
+      depth: 1,
+      policy: basePolicy,
+      asset: 'lovelace',
+      reserved: '15000000',
+      minContinuation: '1500000',
+      spendable: '13500000',
+      utxo: { txHash: 'bb'.repeat(32), outputIndex: 0 },
+      status: 'ACTIVE',
+      observedAt: nowIso,
+    });
+    await store.upsertMission({
+      id: grandchildId,
+      rootId,
+      parentId: childId,
+      ownerPkh: treasury.treasuryPkh,
+      ownerReturnAddress: treasury.treasuryAddress,
+      sponsorAddress: sponsor.sponsorAddress,
+      agentPkh: agent.keyHash,
+      depth: 2,
+      policy: { ...basePolicy, mayDelegate: false },
+      asset: 'lovelace',
+      reserved: '5000000',
+      minContinuation: '1500000',
+      spendable: '3500000',
+      utxo: { txHash: 'cc'.repeat(32), outputIndex: 0 },
+      status: 'ACTIVE',
+      observedAt: nowIso,
+    });
+
+    const closeRes = await call<any>('POST', `/api/missions/${rootId}/close`, {
+      token: ADMIN,
+      body: { operationId: randomUUID() },
+    });
+    expect(closeRes.status).toBe(200);
+    expect(closeRes.json.data.paymentState).toBe('UNKNOWN');
+    const cascade = closeRes.json.data.result.cascade;
+    expect(cascade.totalNodes).toBe(3);
+    expect(cascade.completedNodes).toBe(0);
+    expect(cascade.pendingNodes).toBe(3);
+    // Ordered leaves-first (grandchild -> child -> root), with full mission IDs in sub-ops.
+    expect(cascade.nodes.map((n: any) => n.missionId)).toEqual([grandchildId, childId, rootId]);
+    expect(cascade.nodes[0].operationId).toContain(grandchildId);
+    expect(cascade.nodes[0].status).toBe('UNKNOWN');
+
+    // None of the missions were marked CLOSED on missing chain data.
+    expect((await store.getMission(grandchildId))?.status).toBe('ACTIVE');
+    expect((await store.getMission(childId))?.status).toBe('ACTIVE');
+    expect((await store.getMission(rootId))?.status).toBe('ACTIVE');
+  });
+
+  // Continue the preceding AL-10 fixture. The first lookup failed BEFORE building a tx.
+  it('Audit: real engine can actually re-read the UTxO on a later request before signing', async () => {
+    const previous = auditReads;
+    const rootId = '11'.repeat(32);
+    const retry = await call<any>('POST', `/api/missions/${rootId}/close`, {
+      token: ADMIN,
+      body: { operationId: randomUUID() },
+    });
+    console.log('Audit: real engine second request', retry.status, retry.json.error?.code,
+      'initial reads', previous, 'new reads', auditReads - previous);
+    expect(previous).toBeGreaterThan(0);
+    expect(auditReads).toBeGreaterThan(previous);
+  });
+
+  it('verifyCloseSettled proves spend from confirmedTx.inputs even when stale getUtxo returns the old UTxO', async () => {
+    const missionUtxoRef = { txHash: '1'.repeat(64), outputIndex: 1 };
+    const closeTxHash = '2'.repeat(64);
+    const ownerReturnAddress = 'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq000010';
+    const policyId = 'a'.repeat(56);
+    const missionId = 'b'.repeat(64);
+
+    const mission = {
+      id: missionId,
+      rootId: missionId,
+      parentId: null,
+      ownerPkh: 'c'.repeat(56),
+      ownerReturnAddress,
+      sponsorAddress: 'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq000020',
+      agentPkh: 'd'.repeat(56),
+      depth: 0,
+      policy: {
+        maxPayment: '10000000',
+        recipients: [ownerReturnAddress],
+        expiryMs: Date.now() + 3_600_000,
+        mayDelegate: false,
+        maxDepth: 1,
+      },
+      reserved: '10000000',
+      minContinuation: '3081650',
+      spendable: '6918350',
+      utxo: missionUtxoRef,
+      status: 'ACTIVE',
+      observedAt: new Date().toISOString(),
+    } satisfies MissionView;
+
+    const staleChain = {
+      getUtxo: async () => ({
+        ref: missionUtxoRef,
+        address: 'addr_test1script',
+        lovelace: '10000000',
+        assets: { [`${policyId}${missionId}`]: '1' },
+      }),
+      getConfirmedTx: async () => ({
+        txHash: closeTxHash,
+        network: 'preprod' as const,
+        inputs: [missionUtxoRef],
+        outputs: [
+          {
+            ref: { txHash: closeTxHash, outputIndex: 0 },
+            address: ownerReturnAddress,
+            lovelace: '10000000',
+            assets: {},
+          },
+        ],
+        fee: '591917',
+      }),
+    } as unknown as ChainPort;
+
+    const proven = await verifyCloseSettled({
+      chain: staleChain,
+      policyId,
+      mission,
+      txHash: closeTxHash,
+    });
+    expect(proven).toEqual({ proven: true, returnedLovelace: '10000000' });
+
+    const missingInput = await verifyCloseSettled({
+      chain: staleChain,
+      policyId,
+      mission,
+      txHash: closeTxHash,
+      confirmedTx: {
+        txHash: closeTxHash,
+        network: 'preprod',
+        inputs: [{ txHash: '9'.repeat(64), outputIndex: 0 }],
+        outputs: [
+          {
+            ref: { txHash: closeTxHash, outputIndex: 0 },
+            address: ownerReturnAddress,
+            lovelace: '10000000',
+            assets: {},
+          },
+        ],
+        fee: '591917',
+      },
+    });
+    expect(missingInput).toEqual({
+      proven: false,
+      reason: 'the mission UTxO is still unspent on chain',
+    });
+  });
+
+  it('Audit: temporary read error following inclusion does not abandon settlement', async () => {
+    const txHash = '3'.repeat(64);
+    let calls = 0;
+    let sends = 0;
+    const provider = {
+      submit: async () => { sends++; return txHash; },
+      transactionStatus: async () => 'CONFIRMED',
+      getConfirmedTx: async () => {
+        if (++calls === 1) throw new Error('transient read timeout');
+        return { txHash, inputs: [{}], outputs: [{}] };
+      },
+    } as unknown as ChainPort;
+    const result = await submitAndConfirm(provider, 'deadbeef', { evaluateFirst: false, pollIntervalMs: 1 });
+    expect(sends).toBe(1);
+    expect(result.ok && result.data.confirmedTx?.outputs.length).toBe(1);
+  });
+
+  it('Audit: a long readback gap preserves hash and does not resubmit', async () => {
+    const txHash = '3'.repeat(64);
+    let reads = 0;
+    let sends = 0;
+    const provider = {
+      submit: async () => { sends++; return txHash; },
+      transactionStatus: async () => 'CONFIRMED',
+      getConfirmedTx: async () => { ++reads; return null; },
+    } as unknown as ChainPort;
+    const result = await submitAndConfirm(provider, 'deadbeef', { evaluateFirst: false, pollIntervalMs: 1 });
+    console.log('Audit: exhausted reads', reads, 'submits', sends,
+      'state', result.ok && result.data.status, 'missing detail', result.ok && !result.data.confirmedTx);
+    expect(sends).toBe(1);
+    expect(result.ok && result.data.txHash).toBe(txHash);
+  });
+
+  it('Audit: incomplete inputs plus unknown UTxO are insufficient evidence', async () => {
+    const txHash = '2'.repeat(64);
+    const mission = {
+      utxo: { txHash: '1'.repeat(64), outputIndex: 0 },
+      ownerReturnAddress: 'test-owner',
+      reserved: '10000000',
+      id: 'b'.repeat(64),
+    } as MissionView;
+    const evidence = await verifyCloseSettled({
+      chain: { getUtxo: async () => null } as unknown as ChainPort,
+      policyId: 'a'.repeat(56),
+      mission,
+      txHash,
+      confirmedTx: {
+        txHash, network: 'preprod', fee: '500000', inputs: [],
+        outputs: [{ ref: { txHash, outputIndex: 0 }, address: mission.ownerReturnAddress,
+          lovelace: mission.reserved, assets: {} }],
+      },
+    });
+    expect(evidence.proven).toBe(false);
+  });
+
+  it('submitAndConfirm retries getConfirmedTx briefly when indexer lags behind transactionStatus CONFIRMED', async () => {
+    const txHash = '3'.repeat(64);
+    let getConfirmedCalls = 0;
+    const laggingChain = {
+      submit: async () => txHash,
+      transactionStatus: async () => 'CONFIRMED' as const,
+      getConfirmedTx: async () => {
+        getConfirmedCalls += 1;
+        if (getConfirmedCalls === 1) return null;
+        if (getConfirmedCalls === 2) {
+          return { txHash, network: 'preprod' as const, inputs: [], outputs: [], fee: '500000' };
+        }
+        return {
+          txHash,
+          network: 'preprod' as const,
+          inputs: [{ txHash: '4'.repeat(64), outputIndex: 0 }],
+          outputs: [
+            {
+              ref: { txHash, outputIndex: 0 },
+              address: 'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq000010',
+              lovelace: '10000000',
+              assets: {},
+            },
+          ],
+          fee: '500000',
+        };
+      },
+    } as unknown as ChainPort;
+
+    const settled = await submitAndConfirm(laggingChain, 'deadbeef', {
+      evaluateFirst: false,
+      maxAttempts: 2,
+      pollIntervalMs: 5,
+    });
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.data.status).toBe('CONFIRMED');
+    expect(settled.data.confirmedTx?.outputs.length).toBe(1);
+    expect(getConfirmedCalls).toBe(3);
   });
 });

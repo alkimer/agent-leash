@@ -485,9 +485,8 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     );
     const expectedReturn = rootBudget - delegateAmount; // 80 tADA remaining in root
 
-    // The child keeps its own budget: closing the root must not return or re-fee it
-    // (decision of 12/12/2026, AL-04 effect / AL-10). Each return and its own fee are
-    // accounted separately, below and in case 6.
+    // AL-10 / ADR-003 §2.2: closing the root cascades to the child from leaves up to root,
+    // returning both remainders minus one fee per transaction.
     const { json: childBeforeClose } = await getJson<{ ok: boolean; data: MissionView }>(
       `/api/missions/${childId}`,
     );
@@ -507,6 +506,11 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
     expect(closeRes.status).toBe(200);
     expect(closeRes.json.ok).toBe(true);
     expect(closeRes.json.data.paymentState).toBe('CONFIRMED');
+    expect(closeRes.json.data.result?.cascade).toMatchObject({
+      totalNodes: 2,
+      completedNodes: 2,
+      pendingNodes: 0,
+    });
 
     const walletsAfterClose = await getJson<{
       ok: boolean;
@@ -516,74 +520,56 @@ describe('Integration: Dual Wallets & Test Top-Ups', () => {
       walletsAfterClose.json.data.treasury.confirmedLovelace,
     );
 
-    // Owner paid the close fee from Treasury and received the root remainder (80 tADA) back:
-    // exactly one return and exactly one fee, with the child's 20 tADA left untouched.
+    // Owner paid the close fees from Treasury and received BOTH root (80 tADA) and child (15 tADA) back.
+    const totalExpectedReturn = expectedReturn + childReserved;
     expect(treasuryAfterClose).toBeGreaterThan(treasuryBeforeClose);
     const netGain = treasuryAfterClose - treasuryBeforeClose;
-    expect(netGain).toBeGreaterThan(expectedReturn - 2_000_000n);
-    expect(netGain).toBeLessThan(expectedReturn);
+    expect(netGain).toBeGreaterThan(totalExpectedReturn - 2_000_000n);
+    expect(netGain).toBeLessThan(totalExpectedReturn);
 
-    // Exact accounting: net gain = this mission's return minus this close's own fee.
+    // Exact accounting: net gain = total returned minus both sovereign fees (child cascade + root).
     const { json: feesAfterClose } = await getJson<{
       ok: boolean;
       data: { fees: FeeRecord[] };
     }>('/api/client/fees?orgId=org-a');
     const closeFees = feesAfterClose.data.fees.filter(
-      (f) => f.operationId === closeOpId,
+      (f) => f.operationId === closeOpId || f.operationId?.startsWith(`${closeOpId}:cascade:`),
     );
-    expect(closeFees).toHaveLength(1);
-    const rootCloseFee = BigInt(closeFees[0]!.amount);
-    expect(rootCloseFee).toBeGreaterThan(0n);
-    expect(netGain).toBe(expectedReturn - rootCloseFee);
+    expect(closeFees).toHaveLength(2);
+    const totalCloseFees = closeFees.reduce((acc, f) => acc + BigInt(f.amount), 0n);
+    expect(totalCloseFees).toBeGreaterThan(0n);
+    expect(netGain).toBe(totalExpectedReturn - totalCloseFees);
 
-    // The child was neither closed nor charged: no cascade return, no cascade fee.
+    // The child was closed by the cascade and recorded its own cascade fee.
     const { json: childAfterClose } = await getJson<{ ok: boolean; data: MissionView }>(
       `/api/missions/${childId}`,
     );
-    expect(childAfterClose.data.status).toBe('ACTIVE');
-    expect(BigInt(childAfterClose.data.reserved)).toBe(childReserved);
-    expect(childAfterClose.data.utxo).not.toBeNull();
+    expect(childAfterClose.data.status).toBe('CLOSED');
+    expect(childAfterClose.data.reserved).toBe('0');
+    expect(childAfterClose.data.utxo).toBeNull();
     expect(
-      feesAfterClose.data.fees.some((f) => f.operationId.includes('cascade')),
-    ).toBe(false);
+      feesAfterClose.data.fees.some((f) => f.operationId?.includes('cascade')),
+    ).toBe(true);
   });
 
-  it('6. Closing the child afterwards returns its own budget with its own separate fee', async () => {
+  it('6. Attempting to close the already-cascaded child afterwards rejects without extra fees', async () => {
     const walletsBefore = await getJson<{ ok: boolean; data: ClientWalletsView }>(
       '/api/client/wallets?orgId=org-a',
     );
     const treasuryBefore = BigInt(walletsBefore.json.data.treasury.confirmedLovelace);
-    const { json: childBefore } = await getJson<{ ok: boolean; data: MissionView }>(
-      `/api/missions/${childId}`,
-    );
-    const childReserved = BigInt(childBefore.data.reserved);
 
     const childCloseOpId = randomUUID();
-    const closeChild = await postJson<{ ok: boolean; data: Operation }>(
+    const closeChild = await postJson<{ ok: boolean; error?: { code: string } }>(
       `/api/missions/${childId}/close`,
       { operationId: childCloseOpId, mode: 'sovereign' },
     );
-    expect(closeChild.status).toBe(200);
-    expect(closeChild.json.data.paymentState).toBe('CONFIRMED');
+    expect(closeChild.status).toBe(409);
+    expect(closeChild.json.ok).toBe(false);
+    expect(closeChild.json.error?.code).toBe('MISSION_NOT_ACTIVE');
 
     const walletsAfter = await getJson<{ ok: boolean; data: ClientWalletsView }>(
       '/api/client/wallets?orgId=org-a',
     );
-    const treasuryAfter = BigInt(walletsAfter.json.data.treasury.confirmedLovelace);
-
-    const { json: fees } = await getJson<{ ok: boolean; data: { fees: FeeRecord[] } }>(
-      '/api/client/fees?orgId=org-a',
-    );
-    const childCloseFees = fees.data.fees.filter((f) => f.operationId === childCloseOpId);
-    expect(childCloseFees).toHaveLength(1);
-    const childCloseFee = BigInt(childCloseFees[0]!.amount);
-
-    expect(treasuryAfter - treasuryBefore).toBe(childReserved - childCloseFee);
-
-    const { json: childAfter } = await getJson<{ ok: boolean; data: MissionView }>(
-      `/api/missions/${childId}`,
-    );
-    expect(childAfter.data.status).toBe('CLOSED');
-    expect(childAfter.data.reserved).toBe('0');
+    expect(BigInt(walletsAfter.json.data.treasury.confirmedLovelace)).toBe(treasuryBefore);
   });
 });

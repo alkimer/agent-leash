@@ -135,6 +135,28 @@ export type ApiError = {
   retryable: boolean;
 };
 
+export type CascadeNodeStatus = 'PENDING' | 'CONFIRMED' | 'UNKNOWN' | 'FAILED' | 'ALREADY_CLOSED';
+
+export type CascadeNodeProgress = {
+  missionId: MissionId;
+  depth: number;
+  parentId: MissionId | null;
+  operationId: string;
+  status: CascadeNodeStatus;
+  txHash?: string;
+  returnedLovelace?: Lovelace;
+  feeLovelace?: Lovelace;
+  reason?: string;
+};
+
+export type CascadeProgress = {
+  targetMissionId: MissionId;
+  totalNodes: number;
+  completedNodes: number;
+  pendingNodes: number;
+  nodes: CascadeNodeProgress[];
+};
+
 export type Operation = {
   operationId: string;
   orgId?: string;
@@ -156,6 +178,7 @@ export type Operation = {
   publishedMetadata?: Cip20Metadata;
   result?: {
     message: string;
+    cascade?: CascadeProgress;
   };
   error?: ApiError;
   createdAt: string;

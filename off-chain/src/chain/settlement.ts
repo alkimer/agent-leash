@@ -51,6 +51,56 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** True when a confirmed transaction carries both outputs and spend inputs (or incomplete flags allow). */
+export function isConfirmedTxComplete(tx: ConfirmedTx | null | undefined): tx is ConfirmedTx {
+  if (!tx) return false;
+  if (tx.validContract === false) return false;
+  if (tx.outputsComplete === false || tx.outputs.length === 0) return false;
+  const spendInputs = tx.spendInputs ?? tx.inputs;
+  if (tx.inputsComplete !== false && spendInputs.length === 0) return false;
+  return true;
+}
+
+/**
+ * Shared read-by-hash helper with bounded retries, exponential backoff + jitter on real timers,
+ * and transient error capture. Never abandons the caller with an uncaught read exception after submit.
+ */
+export async function readConfirmedTxResilient(
+  chain: ChainPort,
+  txHash: string,
+  options: { maxRetries?: number; baseDelayMs?: number } = {},
+): Promise<{ confirmedTx: ConfirmedTx | null; lastError?: string }> {
+  const maxRetries = Math.max(0, options.maxRetries ?? 0);
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 0);
+  let lastTx: ConfirmedTx | null = null;
+  let lastError: string | undefined;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const tx = await chain.getConfirmedTx(txHash);
+      if (tx) {
+        lastTx = tx;
+      }
+      if (isConfirmedTxComplete(tx)) {
+        return { confirmedTx: tx };
+      }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+
+    if (attempt < maxRetries && baseDelayMs > 0) {
+      // Preserve millisecond timers in tests while using bounded 1s..15s + jitter in real networks.
+      const delay =
+        baseDelayMs >= 100
+          ? Math.min(15_000, baseDelayMs * 2 ** attempt) + Math.floor(Math.random() * 250)
+          : baseDelayMs;
+      await sleep(delay);
+    }
+  }
+
+  return { confirmedTx: lastTx, ...(lastError ? { lastError } : {}) };
+}
+
 /**
  * Submit a signed transaction to the chain and poll for confirmation.
  * Returns `CONFIRMED`, `REJECTED`, or `UNKNOWN` without auto-rebuilding.
@@ -89,16 +139,27 @@ export async function submitAndConfirm(
 
   let lastStatus: string | undefined;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const status = await chain.transactionStatus(txHash);
+    let status: string;
+    try {
+      status = await chain.transactionStatus(txHash);
+    } catch {
+      status = 'UNKNOWN';
+    }
     lastStatus = status;
+
     if (status === 'CONFIRMED') {
-      const confirmedTx = await chain.getConfirmedTx(txHash);
+      const readback = await readConfirmedTxResilient(chain, txHash, {
+        maxRetries: pollIntervalMs > 0 ? 5 : 0,
+        baseDelayMs: pollIntervalMs >= 100 ? Math.min(pollIntervalMs, 1_000) : pollIntervalMs,
+      });
       return ok({
         status: 'CONFIRMED',
         txHash,
-        confirmedTx,
+        confirmedTx: readback.confirmedTx,
+        ...(readback.lastError && !readback.confirmedTx ? { reason: readback.lastError } : {}),
       });
     }
+
     // NOT_FOUND right after a successful submit is normal on a real chain
     // (Blockfrost/Demeter return 404 while the tx sits in the mempool), so keep
     // polling and only treat it as rejected once every attempt is exhausted.
@@ -135,6 +196,7 @@ export async function submitAndConfirm(
 export async function reconcileOperation(
   chain: ChainPort,
   operation: Operation,
+  options: { readbackRetries?: number; readbackDelayMs?: number } = {},
 ): Promise<Result<ReconciliationResult>> {
   if (!operation.txHash) {
     return errCode(
@@ -143,13 +205,30 @@ export async function reconcileOperation(
     );
   }
 
-  const status = await chain.transactionStatus(operation.txHash);
+  let status: string;
+  try {
+    status = await chain.transactionStatus(operation.txHash);
+  } catch (error) {
+    return ok({
+      paymentState: 'UNKNOWN',
+      txHash: operation.txHash,
+      reason:
+        error instanceof Error
+          ? `Chain status lookup failed: ${error.message}`
+          : 'Chain status lookup failed',
+    });
+  }
+
   if (status === 'CONFIRMED') {
-    const confirmedTx = await chain.getConfirmedTx(operation.txHash);
+    const readback = await readConfirmedTxResilient(chain, operation.txHash, {
+      maxRetries: options.readbackRetries ?? 0,
+      baseDelayMs: options.readbackDelayMs ?? 0,
+    });
     return ok({
       paymentState: 'CONFIRMED',
       txHash: operation.txHash,
-      confirmedTx,
+      confirmedTx: readback.confirmedTx,
+      ...(readback.lastError && !readback.confirmedTx ? { reason: readback.lastError } : {}),
     });
   }
   if (status === 'NOT_FOUND') {

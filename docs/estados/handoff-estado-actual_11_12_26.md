@@ -9,7 +9,7 @@
 >   [`docs/instalacion-local.md`](../instalacion-local.md)); los comandos manuales de la §4
 >   fallan en un clon limpio porque falta el módulo generado del blueprint (hallazgo AL-33).
 > - La política de cierre vigente es la de [ADR-003](../adr/ADR-003-autocierre-de-mision.md):
->   cierre individual, autocierre del agente permitido, sin recorrido en cascada.
+>   autocierre permitido y cascada automática pendiente de restaurar en el servicio (AL-10).
 > - El acceso anónimo con privilegios de administrador **se retiró** (hallazgo AL-01); ver
 >   [`docs/deploy-vps.md`](../deploy-vps.md#acceso-autenticado).
 > - Las decisiones sobre wallet CIP-30 que menciona son anteriores al modelo custodio

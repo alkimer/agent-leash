@@ -236,7 +236,7 @@ describe('Integration: Full Hierarchical Mission Flow (No AI)', () => {
     expect(json.data.activeMissionCount).toBe(5);
   });
 
-  it('6. closes root mission while children remain ACTIVE', async () => {
+  it('6. cascade-closes root mission and all descendants (B, C, D, E) bottom-up', async () => {
     const { status, json } = await postJson<{
       ok: boolean;
       data: Operation;
@@ -246,6 +246,11 @@ describe('Integration: Full Hierarchical Mission Flow (No AI)', () => {
 
     expect(status).toBe(200);
     expect(json.data.paymentState).toBe('CONFIRMED');
+    expect(json.data.result?.cascade).toMatchObject({
+      totalNodes: 5,
+      completedNodes: 5,
+      pendingNodes: 0,
+    });
 
     const { json: listJson } = await getJson<{
       ok: boolean;
@@ -254,17 +259,13 @@ describe('Integration: Full Hierarchical Mission Flow (No AI)', () => {
 
     const byId = new Map(listJson.data.missions.map((m) => [m.id, m]));
     expect(byId.get(rootId)?.status).toBe('CLOSED');
-    expect(byId.get(childBId)?.status).toBe('ACTIVE');
-    expect(byId.get(childCId)?.status).toBe('ACTIVE');
-    expect(byId.get(childDId)?.status).toBe('ACTIVE');
-    expect(byId.get(grandchildEId)?.status).toBe('ACTIVE');
+    expect(byId.get(childBId)?.status).toBe('CLOSED');
+    expect(byId.get(childCId)?.status).toBe('CLOSED');
+    expect(byId.get(childDId)?.status).toBe('CLOSED');
+    expect(byId.get(grandchildEId)?.status).toBe('CLOSED');
   });
 
   it('7. enforces idempotency replay and rejects conflicting payloads with same operationId', async () => {
-    // This case owns its mission on purpose (audit §2.2 / AL-09): it used to pay from child D,
-    // whose UTxO had been consumed by the cascade of case 6, so the first payment answered 409
-    // before idempotency was ever exercised. Creating a dedicated root here makes the case
-    // independent of the previous ones, so it passes alone (`-t '7.'`) and inside the suite.
     const ownMissionRes = await postJson<{
       ok: boolean;
       data: { operation: Operation; mission: MissionView };
@@ -327,17 +328,15 @@ describe('Integration: Full Hierarchical Mission Flow (No AI)', () => {
     expect(conflict.json.error.code).toBe('IDEMPOTENCY_CONFLICT');
   });
 
-  it('8. a mission whose parent was closed keeps its budget and can still pay', async () => {
-    // Counterpart of case 6 (AL-04 effect / AL-10): the root was closed there; D must keep its
-    // own 10 tADA, its live UTxO and its spending capability.
+  it('8. a descendant closed by cascade cannot spend after the parent close', async () => {
     const { json: dView } = await getJson<{ ok: boolean; data: MissionView }>(
       `/api/missions/${childDId}`,
     );
-    expect(dView.data.status).toBe('ACTIVE');
-    expect(dView.data.reserved).toBe('10000000');
-    expect(dView.data.utxo).not.toBeNull();
+    expect(dView.data.status).toBe('CLOSED');
+    expect(dView.data.reserved).toBe('0');
+    expect(dView.data.utxo).toBeNull();
 
-    const pay = await postJson<{ ok: boolean; data: Operation }>(
+    const pay = await postJson<{ ok: boolean; error?: { code: string } }>(
       `/api/missions/${childDId}/pay`,
       {
         operationId: randomUUID(),
@@ -345,13 +344,8 @@ describe('Integration: Full Hierarchical Mission Flow (No AI)', () => {
         amount: '2000000',
       },
     );
-    expect(pay.status).toBe(200);
-    expect(pay.json.data.paymentState).toBe('CONFIRMED');
-
-    const { json: dAfter } = await getJson<{ ok: boolean; data: MissionView }>(
-      `/api/missions/${childDId}`,
-    );
-    expect(dAfter.data.reserved).toBe('8000000');
-    expect(dAfter.data.status).toBe('ACTIVE');
+    expect(pay.status).toBe(409);
+    expect(pay.json.ok).toBe(false);
+    expect(pay.json.error?.code).toBe('MISSION_NOT_ACTIVE');
   });
 });

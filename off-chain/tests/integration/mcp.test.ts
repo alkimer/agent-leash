@@ -427,8 +427,9 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
 
         // Close policy — ADR-003 §2.1/§2.2 (amends ADR-002 §2.1 and §2.4), team clarification of
         // 12/12/2026: self-close by the mission's own TOKEN_MISSION is deliberate (the agent ends
-        // its own mission and releases the remainder without a human), the scope of a close is
-        // exactly ONE mission, and the remainder always returns to `owner_return_address`.
+        // its own mission and releases the remainder without a human). The token can only specify
+        // its own mission as direct target, the service cascades to pending descendants bottom-up,
+        // and the remainder always returns to `owner_return_address`.
         // Mandatory adversarial cases live in tests/security/authorization.test.ts (ADR-003 §4).
 
         // A mission token cannot close a mission that is not its own (here, its own child).
@@ -443,7 +444,7 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
         expect(forbiddenParsed.ok).toBe(false);
         if (!forbiddenParsed.ok) expect(forbiddenParsed.error.code).toBe('FORBIDDEN');
 
-        // Mission token CAN close its own mission (ADR-003 §2.1).
+        // Mission token CAN close its own mission (ADR-003 §2.1), cascading to its child (§2.2).
         const closeOwnRes = await missionMcp.callTool({
           name: 'close_mission',
           arguments: { missionId: created.data.mission.id },
@@ -454,10 +455,14 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
         expect(closedOwn.ok).toBe(true);
         if (closedOwn.ok) {
           expect(closedOwn.data.paymentState).toBe('CONFIRMED');
+          expect(closedOwn.data.result?.cascade).toMatchObject({
+            totalNodes: 2,
+            completedNodes: 2,
+            pendingNodes: 0,
+          });
         }
 
-        // ADR-003 §2.2: the close did not walk the tree — the delegated child stays ACTIVE with
-        // its own budget and token, and the client can still read it.
+        // ADR-003 §2.2: the service cascaded to the delegated child, closing it and returning its balance.
         const childAfterClose = await fetch(`${baseUrl}/api/missions/${childId}`, {
           headers: { Authorization: `Bearer ${clientToken}` },
         });
@@ -466,7 +471,8 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
           data: MissionView;
         };
         expect(childAfterClose.status).toBe(200);
-        expect(childAfterCloseJson.data.status).toBe('ACTIVE');
+        expect(childAfterCloseJson.data.status).toBe('CLOSED');
+        expect(childAfterCloseJson.data.reserved).toBe('0');
 
         // ADR-003 §2.4: the closed mission's token is revoked and can no longer pay (T04 keeps
         // the *active* mission credential able to pay; a closed one must not).

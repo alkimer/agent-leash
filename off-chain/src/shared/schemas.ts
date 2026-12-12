@@ -291,6 +291,7 @@ export const CloseRequestSchema = z
   .object({
     operationId: OperationIdSchema,
     mode: CloseModeSchema.optional(),
+    async: z.boolean().optional(),
     details: OperationDetailsSchema.optional(),
   })
   .strict();

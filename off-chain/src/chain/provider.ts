@@ -418,8 +418,16 @@ export class InMemoryChainProvider implements ChainPort {
       txHash: envelope.txHash,
       network: this.network,
       inputs: envelope.body.inputs.map((r) => ({ ...r })),
+      spendInputs: envelope.body.inputs.map((r) => ({ ...r })),
+      referenceInputs: [],
+      collateralInputs: [],
       outputs: createdOutputs,
+      collateralOutputs: [],
       fee: envelope.body.fee,
+      validContract: true,
+      mint: { ...envelope.body.mint },
+      inputsComplete: true,
+      outputsComplete: true,
       validityStartSlot: envelope.body.validityStartSlot,
       validityEndSlot: envelope.body.validityEndSlot,
       block: blockHash,
@@ -452,7 +460,12 @@ export class InMemoryChainProvider implements ChainPort {
     return {
       ...tx,
       inputs: tx.inputs.map((i) => ({ ...i })),
+      ...(tx.spendInputs ? { spendInputs: tx.spendInputs.map((i) => ({ ...i })) } : {}),
+      ...(tx.referenceInputs ? { referenceInputs: tx.referenceInputs.map((i) => ({ ...i })) } : {}),
+      ...(tx.collateralInputs ? { collateralInputs: tx.collateralInputs.map((i) => ({ ...i })) } : {}),
       outputs: tx.outputs.map(cloneUtxo),
+      ...(tx.collateralOutputs ? { collateralOutputs: tx.collateralOutputs.map(cloneUtxo) } : {}),
+      ...(tx.mint ? { mint: { ...tx.mint } } : {}),
       ...(tx.metadata ? { metadata: cloneCip20Metadata(tx.metadata) } : {}),
     };
   }
@@ -805,7 +818,18 @@ export class DemeterBlockfrostProvider implements ChainPort {
       });
       if (!response.ok) {
         const text = await response.text();
-        return { ok: false, error: `Evaluation failed (${response.status}): ${text}` };
+        const missingInputs = extractMissingInputRefs(text);
+        return {
+          ok: false,
+          error: `Evaluation failed (${response.status}): ${text}`,
+          failureKind:
+            missingInputs.length > 0
+              ? 'MISSING_INPUT'
+              : response.status >= 500
+                ? 'TRANSPORT'
+                : 'SCRIPT_FAILURE',
+          ...(missingInputs.length > 0 ? { missingInputs } : {}),
+        };
       }
       const data = (await response.json()) as Record<string, unknown>;
       return parseOgmiosEvaluation(data);
@@ -813,6 +837,7 @@ export class DemeterBlockfrostProvider implements ChainPort {
       return {
         ok: false,
         error: error instanceof Error ? error.message : String(error),
+        failureKind: 'TRANSPORT',
       };
     }
   }
@@ -920,6 +945,7 @@ export class DemeterBlockfrostProvider implements ChainPort {
       slot: number;
       fees: string;
       block_time: number;
+      valid_contract?: boolean | null;
       invalid_before?: string | null;
       invalid_hereafter?: string | null;
     }>(`/txs/${hash}`, { allow404: true });
@@ -929,15 +955,53 @@ export class DemeterBlockfrostProvider implements ChainPort {
     }
 
     const utxoInfo = await this.requestJson<{
-      inputs?: Array<{ tx_hash: string; output_index: number }>;
+      inputs?: Array<{
+        tx_hash: string;
+        output_index: number;
+        reference?: boolean;
+        collateral?: boolean;
+      }>;
       outputs?: Array<{
         address: string;
         amount: Array<{ unit: string; quantity: string }>;
         output_index: number;
         inline_datum?: string | null;
         reference_script_hash?: string | null;
+        collateral?: boolean;
       }>;
     }>(`/txs/${hash}/utxos`, { allow404: true });
+
+    const inputsComplete = Boolean(utxoInfo && Array.isArray(utxoInfo.inputs));
+    const outputsComplete = Boolean(utxoInfo && Array.isArray(utxoInfo.outputs));
+    const rawInputs = utxoInfo?.inputs ?? [];
+    const spendInputs: OutRef[] = [];
+    const referenceInputs: OutRef[] = [];
+    const collateralInputs: OutRef[] = [];
+    for (const i of rawInputs) {
+      const ref: OutRef = { txHash: i.tx_hash, outputIndex: i.output_index };
+      if (i.reference === true) {
+        referenceInputs.push(ref);
+      } else if (i.collateral === true) {
+        collateralInputs.push(ref);
+      } else {
+        spendInputs.push(ref);
+      }
+    }
+
+    const rawOutputs = utxoInfo?.outputs ?? [];
+    const outputs: ChainUtxo[] = [];
+    const collateralOutputs: ChainUtxo[] = [];
+    for (const o of rawOutputs) {
+      const mapped = mapBlockfrostOutputToChainUtxo(
+        { txHash: txInfo.hash, outputIndex: o.output_index },
+        o,
+      );
+      if (o.collateral === true) {
+        collateralOutputs.push(mapped);
+      } else {
+        outputs.push(mapped);
+      }
+    }
 
     let metadata: Cip20Metadata | undefined;
     try {
@@ -957,22 +1021,24 @@ export class DemeterBlockfrostProvider implements ChainPort {
     return {
       txHash: txInfo.hash,
       network: this.network,
-      inputs: (utxoInfo?.inputs ?? []).map((i) => ({
-        txHash: i.tx_hash,
-        outputIndex: i.output_index,
-      })),
-      outputs: (utxoInfo?.outputs ?? []).map((o) =>
-        mapBlockfrostOutputToChainUtxo(
-          { txHash: txInfo.hash, outputIndex: o.output_index },
-          o,
-        ),
-      ),
+      inputs: spendInputs,
+      spendInputs,
+      referenceInputs,
+      collateralInputs,
+      outputs,
+      collateralOutputs,
       fee: txInfo.fees ?? '0',
+      validContract: txInfo.valid_contract !== false,
+      inputsComplete,
+      outputsComplete,
       validityStartSlot: txInfo.invalid_before ? Number(txInfo.invalid_before) : undefined,
       validityEndSlot: txInfo.invalid_hereafter ? Number(txInfo.invalid_hereafter) : undefined,
       block: txInfo.block,
       slot: txInfo.slot,
-      confirmedAt: new Date(txInfo.block_time * 1000).toISOString(),
+      confirmedAt:
+        typeof txInfo.block_time === 'number'
+          ? new Date(txInfo.block_time * 1000).toISOString()
+          : undefined,
       ...(metadata ? { metadata } : {}),
     };
   }
@@ -1053,6 +1119,27 @@ function mapBlockfrostOutputToChainUtxo(
 
 type ExUnitsEntry = { purpose: string; index: number; mem: number; steps: number };
 
+const MISSING_INPUT_RE = /([0-9a-f]{64})#(\d+)/gi;
+
+/** Extract deduplicated `txHash#outputIndex` refs when an evaluation error reports missing UTxOs. */
+export function extractMissingInputRefs(message: string): OutRef[] {
+  if (!/missing from UTxO set|Unknown transaction input|BadInputsUTxO/i.test(message)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const refs: OutRef[] = [];
+  for (const match of message.matchAll(MISSING_INPUT_RE)) {
+    const txHash = match[1]!.toLowerCase();
+    const outputIndex = Number(match[2]);
+    const key = `${txHash}#${outputIndex}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      refs.push({ txHash, outputIndex });
+    }
+  }
+  return refs;
+}
+
 /**
  * Parse Blockfrost `/utils/txs/evaluate` output (an Ogmios JSON-WSP envelope).
  * Supports Ogmios v5 (`result.EvaluationResult` keyed by "spend:0") and v6
@@ -1060,7 +1147,7 @@ type ExUnitsEntry = { purpose: string; index: number; mem: number; steps: number
  */
 export function parseOgmiosEvaluation(
   data: Record<string, unknown>,
-): { ok: true; exUnits: ExUnitsEntry[] } | { ok: false; error: string } {
+): EvalResult {
   if (Array.isArray(data.exUnits)) {
     return { ok: true, exUnits: data.exUnits as ExUnitsEntry[] };
   }
@@ -1088,7 +1175,14 @@ export function parseOgmiosEvaluation(
     };
   }
   const failure = resultObj.EvaluationFailure ?? data.fault ?? data.error ?? data;
-  return { ok: false, error: `Script evaluation failure: ${JSON.stringify(failure)}` };
+  const serialized = JSON.stringify(failure);
+  const missingInputs = extractMissingInputRefs(serialized);
+  return {
+    ok: false,
+    error: `Script evaluation failure: ${serialized}`,
+    failureKind: missingInputs.length > 0 ? 'MISSING_INPUT' : 'SCRIPT_FAILURE',
+    ...(missingInputs.length > 0 ? { missingInputs } : {}),
+  };
 }
 
 /**

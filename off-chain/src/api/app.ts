@@ -47,6 +47,7 @@ import {
   CUSTODY_ROOT_REFS,
   DemeterBlockfrostProvider,
   type CustodialKeyring,
+  getAppliedMissionScript,
   isCustodyRootRef,
 } from '../chain/index.js';
 import {
@@ -83,6 +84,18 @@ import {
 } from '../shared/index.js';
 import type { MissionTreeNode, SqliteMissionStore } from '../storage/index.js';
 import { createAccessMiddleware, generateToken, getPrincipal, type Principal } from './access.js';
+import {
+  acquireBranchLocks,
+  buildCascadeProgress,
+  findBranchInFlightSpend,
+  findPendingCloseOperation,
+  hasPendingChildInBranch,
+  initCascadeNodes,
+  inspectOutputState,
+  resolveAndValidateCascadeBranch,
+  verifyCloseSettled as verifyCloseEvidence,
+  type CloseEvidence,
+} from './close-cascade.js';
 import { buildMcpConfig, deriveSimulatedAgentKey, registerOrgRoutes } from './orgs.js';
 import { registerProviderRoutes } from './providers.js';
 import { registerRealChainRoutes } from './real-engine.js';
@@ -883,54 +896,21 @@ export function createApp(deps: ApiDependencies): Express {
   // Evidence required before declaring a mission CLOSED and revoking its credential:
   // the mission token was burned and the whole balance reached the protocol beneficiary
   // (`owner_return_address` of the datum). Missing data leaves the mission in `UNKNOWN`.
-  type CloseEvidence =
-    | { proven: true; returnedLovelace: string }
-    | { proven: false; reason: string };
+  const appliedPolicyId =
+    deps.mode === 'preprod' ? getAppliedMissionScript().policyId : policyId;
 
-  const verifyCloseSettled = async (params: {
+  const verifyCloseSettled = (params: {
     mission: MissionView;
     txHash: string;
     confirmedTx?: ConfirmedTx | null;
-  }): Promise<CloseEvidence> => {
-    const confirmedTx = params.confirmedTx ?? (await deps.chain.getConfirmedTx(params.txHash));
-    if (!confirmedTx) {
-      return {
-        proven: false,
-        reason: 'the close transaction could not be read back, so neither the burn nor the return is proven',
-      };
-    }
-
-    // 1. The mission UTxO must no longer be spendable.
-    if (params.mission.utxo) {
-      const stillLive = await deps.chain.getUtxo(params.mission.utxo);
-      if (stillLive) {
-        return { proven: false, reason: 'the mission UTxO is still unspent on chain' };
-      }
-    }
-
-    // 2. The mission token must not survive in any output of the close transaction.
-    const missionUnit = `${policyId}${params.mission.id}`;
-    const tokenSurvives = confirmedTx.outputs.some(
-      (out) => BigInt(out.assets[missionUnit] ?? '0') > 0n,
-    );
-    if (tokenSurvives) {
-      return { proven: false, reason: 'an output still carries the mission token: it was not burned' };
-    }
-
-    // 3. The whole mission balance must have reached the datum beneficiary.
-    const returned = confirmedTx.outputs
-      .filter((out) => out.address === params.mission.ownerReturnAddress)
-      .reduce((acc, out) => acc + BigInt(out.lovelace), 0n);
-    const expected = BigInt(params.mission.reserved);
-    if (returned < expected) {
-      return {
-        proven: false,
-        reason: `only ${returned.toString()} of ${expected.toString()} lovelace was observed at the protocol beneficiary`,
-      };
-    }
-
-    return { proven: true, returnedLovelace: returned.toString() };
-  };
+  }): Promise<CloseEvidence> =>
+    verifyCloseEvidence({
+      chain: deps.chain,
+      policyId: appliedPolicyId,
+      mission: params.mission,
+      txHash: params.txHash,
+      confirmedTx: params.confirmedTx,
+    });
 
   // ADR-001 D4/D5: on a real network every chain-writing route is served by the real engine
   // (MeshJS + custodial keys). The simulated handlers below are only reachable in memory/devnet.
@@ -2323,247 +2303,752 @@ export function createApp(deps: ApiDependencies): Express {
         return;
       }
 
-      const missionLock = deps.store.acquireLock(
-        `mission:${missionId}`,
-        payload.operationId,
-        'utxo',
-      );
-      if (!missionLock.ok) {
+      if (mission.status === 'CLOSED') {
+        const apiError = createApiError(
+          ErrorCodes.MISSION_NOT_ACTIVE,
+          `Mission '${missionId}' is already CLOSED`,
+        );
         await deps.store.updateOperationState(payload.operationId, {
           paymentState: 'FAILED',
-          error: missionLock.error,
+          error: apiError,
         });
-        sendResult(res, missionLock);
+        sendError(res, apiError);
         return;
       }
 
-      if (sponsor) {
-        const sponsorLock = deps.store.acquireLock(
-          `sponsor:${sponsor.address}`,
-          payload.operationId,
-          'sponsor',
-        );
-        if (!sponsorLock.ok) {
-          deps.store.releaseLocksForOperation(payload.operationId);
-          await deps.store.updateOperationState(payload.operationId, {
-            paymentState: 'FAILED',
-            error: sponsorLock.error,
-          });
-          sendResult(res, sponsorLock);
-          return;
-        }
+      // AL-10 / ADR-003 §2.2: derive and validate the branch strictly from persisted
+      // relationships in the same organization and tree before locking or signing anything.
+      const branch = await resolveAndValidateCascadeBranch({
+        store: deps.store,
+        target: mission,
+        orgId,
+        closeMode,
+        resolveOrgForMission: (m) =>
+          resolveOrgIdForAddress(m.ownerReturnAddress, m.sponsorAddress),
+      });
+      if (!branch.ok) {
+        await deps.store.updateOperationState(payload.operationId, {
+          paymentState: 'FAILED',
+          error: branch.error,
+        });
+        sendResult(res, branch);
+        return;
       }
 
-      try {
-        // Decision of 12/12/2026 (audit §9; F05, DB-12, E2E-07, ADR-002 §2.4): closing a mission
-        // affects ONLY that mission. Its descendants keep status ACTIVE, balance, mission token
-        // and credential. The cascade walk that used to live here was removed (AL-04 effect /
-        // AL-10): it was a chain of non-atomic transactions and it marked descendants CLOSED when
-        // their UTxO could not be read, which is absence of data, not proof of burn or return.
+      const { descendants, orderedNodes } = branch.data;
+      const descendantIds = descendants.map((d) => d.id);
+      const cascadeNodes = initCascadeNodes(orderedNodes, payload.operationId, mission.id);
+      const closedIds = new Set<string>();
+      const locksToTransfer: Array<{ missionId: string; operationId: string }> = [];
 
-        const missionUtxo = mission.utxo ? await deps.chain.getUtxo(mission.utxo) : null;
-        if (!missionUtxo) {
+      const lockResult = await acquireBranchLocks({
+        store: deps.store,
+        orderedNodes,
+        operationId: payload.operationId,
+        ...(sponsor ? { sponsorAddress: sponsor.address } : {}),
+      });
+      if (!lockResult.ok) {
+        await deps.store.updateOperationState(payload.operationId, {
+          paymentState: 'FAILED',
+          error: lockResult.error,
+        });
+        sendResult(res, lockResult);
+        return;
+      }
+
+      const updateRootUnknown = async (params: {
+        reason: string;
+        observed: 'NOT_OBSERVED' | 'PENDING' | 'CONFIRMED';
+        txHash?: string;
+        intent?: OperationIntent;
+      }) => {
+        const cascade = buildCascadeProgress(mission.id, cascadeNodes);
+        return deps.store.updateOperationState(payload.operationId, {
+          paymentState: 'UNKNOWN',
+          missionId,
+          ...(descendantIds.length > 0 ? { childIds: descendantIds } : {}),
+          ...(params.txHash ? { txHash: params.txHash } : {}),
+          rail: 'direct',
+          result: resultPatch({
+            message: `Cascade close paused (${cascade.completedNodes}/${cascade.totalNodes} closed): ${params.reason}. Reconcile pending operations before retrying.`,
+            ...(params.intent ? { intent: params.intent } : {}),
+            reconciliation: {
+              required: true,
+              autoRetryBlocked: true,
+              reason: params.reason,
+              observed: params.observed,
+              lastCheckedAt: new Date().toISOString(),
+            },
+            cascade,
+          }),
+          error: {
+            code: ErrorCodes.TX_STATUS_UNKNOWN,
+            message: params.reason,
+            retryable: true,
+          },
+        });
+      };
+
+      const updateRootFailed = async (error: ApiError) => {
+        const cascade = buildCascadeProgress(mission.id, cascadeNodes);
+        await deps.store.updateOperationState(payload.operationId, {
+          paymentState: 'FAILED',
+          ...(descendantIds.length > 0 ? { childIds: descendantIds } : {}),
+          error,
+          result: resultPatch({
+            message: `Cascade close stopped (${cascade.completedNodes}/${cascade.totalNodes} closed): ${error.message}`,
+            cascade,
+          }),
+        });
+      };
+
+      try {
+        // Refuse to close a branch while any node has an in-flight / uncertain PAY or DELEGATE.
+        const inFlightSpend = await findBranchInFlightSpend(
+          deps.store,
+          orderedNodes.map((n) => n.id),
+        );
+        if (inFlightSpend) {
           const apiError = createApiError(
-            ErrorCodes.MISSION_NOT_ACTIVE,
-            `Mission '${missionId}' UTxO is not active on chain`,
+            ErrorCodes.TX_STATUS_UNKNOWN,
+            `Branch has an unsettled ${inFlightSpend.kind} operation '${inFlightSpend.operationId}' on mission '${inFlightSpend.missionId}' (${inFlightSpend.paymentState}); reconcile it before closing`,
+            true,
           );
-          await deps.store.updateOperationState(payload.operationId, {
-            paymentState: 'FAILED',
-            error: apiError,
-          });
+          await updateRootFailed(apiError);
           sendError(res, apiError);
           return;
         }
 
-        const [feePayerUtxos, tip] = await Promise.all([
-          closeMode === 'sovereign'
-            ? deps.chain.listAddressUtxos(mission.ownerReturnAddress)
-            : deps.chain.listAddressUtxos(sponsor!.address),
-          deps.chain.chainTip(),
-        ]);
+        for (let idx = 0; idx < orderedNodes.length; idx += 1) {
+          const current = orderedNodes[idx]!;
+          const nodeProgress = cascadeNodes[idx]!;
+          const isTarget = current.id === mission.id;
+          const nodeOpId = nodeProgress.operationId;
 
-        const built = buildCloseTx({
-          mission,
-          missionUtxo,
-          mode: closeMode,
-          ...(closeMode === 'sovereign'
-            ? { ownerUtxos: feePayerUtxos }
-            : { sponsorPkh: sponsor!.keyHash, sponsorUtxos: feePayerUtxos }),
-          currentSlot: tip.slot,
-          policyId,
-          feeLovelace: getRuntimeSetting('sim_fee_lovelace', '250000'),
-          operationId: payload.operationId,
-          ...(payload.details?.publishOnChain === true
-            ? {
-                publishOnChain: true,
-                publicDescription: payload.details.publicDescription,
-                extraDetails: payload.details,
-              }
-            : {}),
-        });
-
-        if (!built.ok) {
-          await deps.store.updateOperationState(payload.operationId, {
-            paymentState: 'FAILED',
-            error: built.error,
-          });
-          sendResult(res, built);
-          return;
-        }
-
-        const ownerSigned = signAsOwnerDemo(
-          built.data.txCbor,
-          owner.actorId,
-          deps.registry,
-        );
-        if (!ownerSigned.ok) {
-          await deps.store.updateOperationState(payload.operationId, {
-            paymentState: 'FAILED',
-            error: ownerSigned.error,
-          });
-          sendResult(res, ownerSigned);
-          return;
-        }
-
-        let finalTxCbor = ownerSigned.data.txCbor;
-        if (closeMode === 'sponsored' && sponsor) {
-          const sponsorSigned = signAsSponsor(
-            ownerSigned.data.txCbor,
-            sponsor.actorId,
-            deps.registry,
-          );
-          if (!sponsorSigned.ok) {
-            await deps.store.updateOperationState(payload.operationId, {
-              paymentState: 'FAILED',
-              error: sponsorSigned.error,
-            });
-            sendResult(res, sponsorSigned);
+          // Verify no pending descendants remain before closing any parent.
+          const pendingChild = hasPendingChildInBranch(current.id, closedIds, orderedNodes);
+          const dbActiveChildren = await deps.store.listActiveDescendants(current.id);
+          if (pendingChild || dbActiveChildren.length > 0) {
+            const childId = pendingChild?.id ?? dbActiveChildren[0]!.id;
+            const apiError = createApiError(
+              ErrorCodes.POLICY_VIOLATION,
+              `Cannot close mission '${current.id}' while descendant '${childId}' is still unclosed`,
+            );
+            nodeProgress.status = 'FAILED';
+            nodeProgress.reason = apiError.message;
+            await updateRootFailed(apiError);
+            sendError(res, apiError);
             return;
           }
-          finalTxCbor = sponsorSigned.data.txCbor;
-        }
 
-        const settlement = await submitWithJournal(finalTxCbor, {
-          operationId: payload.operationId,
-          kind: 'CLOSE',
-          missionId,
-          // The remainder always goes to the datum beneficiary; no request field can change it.
-          recipient: mission.ownerReturnAddress,
-          amount: mission.reserved,
-        });
-        if (!settlement.ok) {
-          await deps.store.updateOperationState(payload.operationId, {
-            paymentState: 'FAILED',
-            error: settlement.error,
+          // Reconcile any unsettled CLOSE operation on this node before building a new tx.
+          const existingPendingClose = await findPendingCloseOperation(deps.store, current.id);
+          if (existingPendingClose) {
+            if (!existingPendingClose.txHash) {
+              const reason = `Mission '${current.id}' has an in-flight close operation '${existingPendingClose.operationId}' (${existingPendingClose.paymentState}) without a txHash`;
+              nodeProgress.status = 'UNKNOWN';
+              nodeProgress.operationId = existingPendingClose.operationId;
+              nodeProgress.reason = reason;
+              if (existingPendingClose.operationId !== payload.operationId) {
+                locksToTransfer.push({
+                  missionId: current.id,
+                  operationId: existingPendingClose.operationId,
+                });
+              } else {
+                locksToTransfer.push({ missionId: current.id, operationId: payload.operationId });
+              }
+              const updatedRoot = await updateRootUnknown({
+                reason,
+                observed: 'NOT_OBSERVED',
+              });
+              sendResult(res, updatedRoot);
+              return;
+            }
+
+            const existingRecon = await reconcileOperation(deps.chain, existingPendingClose);
+            if (!existingRecon.ok) {
+              nodeProgress.status = 'FAILED';
+              nodeProgress.reason = existingRecon.error.message;
+              await updateRootFailed(existingRecon.error);
+              sendResult(res, existingRecon);
+              return;
+            }
+
+            const freshNode = (await deps.store.getMission(current.id)) ?? current;
+            if (existingRecon.data.paymentState === 'CONFIRMED') {
+              const confirmedTx =
+                existingRecon.data.confirmedTx ??
+                (await deps.chain.getConfirmedTx(existingPendingClose.txHash));
+              const evidence = await verifyCloseSettled({
+                mission: freshNode,
+                txHash: existingPendingClose.txHash,
+                confirmedTx,
+              });
+              if (evidence.proven) {
+                const observedAt = new Date().toISOString();
+                const metaRecon = await reconcileOperationMetadata({
+                  txHash: existingPendingClose.txHash,
+                  builtFee: existingPendingClose.fee ?? '0',
+                  operationId: existingPendingClose.operationId,
+                  kind: 'CLOSE',
+                  ...(existingPendingClose.details
+                    ? { details: existingPendingClose.details }
+                    : {}),
+                });
+                await deps.store.upsertMission({
+                  ...freshNode,
+                  reserved: '0',
+                  spendable: '0',
+                  utxo: null,
+                  status: 'CLOSED',
+                  observedAt,
+                });
+                deps.store.revokeMissionCredentials(orgId, freshNode.id);
+                const feeAmount = metaRecon.confirmedFeeLovelace ?? existingPendingClose.fee;
+                if (feeAmount && BigInt(feeAmount) > 0n) {
+                  await deps.store.recordFee({
+                    orgId,
+                    network: deps.network,
+                    txHash: existingPendingClose.txHash,
+                    costType: closeMode === 'sovereign' ? 'SOVEREIGN_FEE' : 'NETWORK_FEE',
+                    amount: feeAmount,
+                    operationId: existingPendingClose.operationId,
+                    missionId: freshNode.id,
+                    sponsorAddress:
+                      closeMode === 'sovereign'
+                        ? freshNode.ownerReturnAddress
+                        : sponsor?.address,
+                  });
+                }
+                await deps.store.updateOperationState(existingPendingClose.operationId, {
+                  paymentState: 'CONFIRMED',
+                  txHash: existingPendingClose.txHash,
+                  ...(metaRecon.confirmedFeeLovelace
+                    ? { confirmedFeeLovelace: metaRecon.confirmedFeeLovelace }
+                    : {}),
+                  publicationState: metaRecon.publicationState,
+                  ...(metaRecon.metadataVerifiedAt
+                    ? { metadataVerifiedAt: metaRecon.metadataVerifiedAt }
+                    : {}),
+                  ...(metaRecon.publishedMetadata
+                    ? { publishedMetadata: metaRecon.publishedMetadata }
+                    : {}),
+                  result: resultPatch({
+                    message: `Reconciled close from ledger at ${observedAt}: burn and return verified.`,
+                    ...(existingPendingClose.result?.intent
+                      ? { intent: existingPendingClose.result.intent }
+                      : {}),
+                  }),
+                });
+                deps.store.releaseLocksForOperation(existingPendingClose.operationId);
+                closedIds.add(freshNode.id);
+                nodeProgress.status = 'CONFIRMED';
+                nodeProgress.operationId = existingPendingClose.operationId;
+                nodeProgress.txHash = existingPendingClose.txHash;
+                nodeProgress.returnedLovelace = evidence.returnedLovelace;
+                if (feeAmount) nodeProgress.feeLovelace = feeAmount;
+                if (isTarget) {
+                  const cascade = buildCascadeProgress(mission.id, cascadeNodes);
+                  const updatedRoot = await deps.store.updateOperationState(payload.operationId, {
+                    paymentState: 'CONFIRMED',
+                    missionId,
+                    ...(descendantIds.length > 0 ? { childIds: descendantIds } : {}),
+                    txHash: existingPendingClose.txHash,
+                    result: resultPatch({
+                      message: `Cascade close confirmed (${cascade.completedNodes}/${cascade.totalNodes} nodes).`,
+                      ...(existingPendingClose.result?.intent
+                        ? { intent: existingPendingClose.result.intent }
+                        : {}),
+                      cascade,
+                    }),
+                  });
+                  sendResult(res, updatedRoot);
+                  return;
+                }
+                continue;
+              }
+
+              const reason = `Existing close operation '${existingPendingClose.operationId}' is confirmed on chain but effect is not proven: ${evidence.reason}`;
+              nodeProgress.status = 'UNKNOWN';
+              nodeProgress.operationId = existingPendingClose.operationId;
+              nodeProgress.txHash = existingPendingClose.txHash;
+              nodeProgress.reason = reason;
+              locksToTransfer.push({
+                missionId: freshNode.id,
+                operationId: existingPendingClose.operationId,
+              });
+              const updatedRoot = await updateRootUnknown({
+                reason,
+                observed: 'CONFIRMED',
+                txHash: isTarget ? existingPendingClose.txHash : undefined,
+              });
+              sendResult(res, updatedRoot);
+              return;
+            }
+
+            const notFound = existingRecon.data.paymentState === 'REJECTED';
+            const reason = notFound
+              ? `Pending close '${existingPendingClose.operationId}' on mission '${freshNode.id}' is not observed on chain yet; absence of data is not proof`
+              : (existingRecon.data.reason ??
+                `Pending close '${existingPendingClose.operationId}' on mission '${freshNode.id}' is still pending`);
+            nodeProgress.status = 'UNKNOWN';
+            nodeProgress.operationId = existingPendingClose.operationId;
+            nodeProgress.txHash = existingPendingClose.txHash;
+            nodeProgress.reason = reason;
+            locksToTransfer.push({
+              missionId: freshNode.id,
+              operationId: existingPendingClose.operationId,
+            });
+            const updatedRoot = await updateRootUnknown({
+              reason,
+              observed: notFound ? 'NOT_OBSERVED' : 'PENDING',
+              txHash: isTarget ? existingPendingClose.txHash : undefined,
+            });
+            sendResult(res, updatedRoot);
+            return;
+          }
+
+          if (!isTarget) {
+            const subIdem = await deps.store.createOperationIdempotent(
+              owner.actorId,
+              makeInitialOperation(
+                nodeOpId,
+                'CLOSE',
+                current.id,
+                orgId,
+                undefined,
+                agentLabel,
+              ),
+              hashRequestPayload({
+                missionId: current.id,
+                parentOperationId: payload.operationId,
+                mode: closeMode,
+              }),
+            );
+            if (!subIdem.ok) {
+              nodeProgress.status = 'FAILED';
+              nodeProgress.reason = subIdem.error.message;
+              await updateRootFailed(subIdem.error);
+              sendResult(res, subIdem);
+              return;
+            }
+            if (!subIdem.data.created && subIdem.data.operation.paymentState === 'CONFIRMED') {
+              closedIds.add(current.id);
+              nodeProgress.status = 'CONFIRMED';
+              if (subIdem.data.operation.txHash) nodeProgress.txHash = subIdem.data.operation.txHash;
+              continue;
+            }
+          }
+
+          const freshNode = (await deps.store.getMission(current.id)) ?? current;
+          if (!freshNode.utxo) {
+            const apiError = createApiError(
+              ErrorCodes.MISSION_NOT_ACTIVE,
+              `Mission '${freshNode.id}' has no UTxO reference to verify on chain`,
+            );
+            nodeProgress.status = 'FAILED';
+            nodeProgress.reason = apiError.message;
+            if (!isTarget) {
+              await deps.store.updateOperationState(nodeOpId, {
+                paymentState: 'FAILED',
+                error: apiError,
+              });
+            }
+            await updateRootFailed(apiError);
+            sendError(res, apiError);
+            return;
+          }
+
+          const outState = await inspectOutputState(deps.chain, freshNode.utxo);
+          if (outState.state === 'UNKNOWN' || outState.state === 'SPENT') {
+            const reason =
+              outState.state === 'UNKNOWN'
+                ? `Mission '${freshNode.id}' UTxO state is UNKNOWN on chain; absence of data is not proof of close`
+                : `Mission '${freshNode.id}' UTxO was spent externally on chain and requires individual reconciliation via POST /api/missions/${freshNode.id}/reconcile`;
+            nodeProgress.status = 'UNKNOWN';
+            nodeProgress.reason = reason;
+            if (!isTarget) {
+              await deps.store.updateOperationState(nodeOpId, {
+                paymentState: 'UNKNOWN',
+                missionId: freshNode.id,
+                error: {
+                  code: ErrorCodes.TX_STATUS_UNKNOWN,
+                  message: reason,
+                  retryable: true,
+                },
+                result: resultPatch({
+                  message: reason,
+                  reconciliation: {
+                    required: true,
+                    autoRetryBlocked: true,
+                    reason,
+                    observed: 'NOT_OBSERVED',
+                    lastCheckedAt: new Date().toISOString(),
+                  },
+                }),
+              });
+            }
+            const updatedRoot = await updateRootUnknown({
+              reason,
+              observed: 'NOT_OBSERVED',
+            });
+            sendResult(res, updatedRoot);
+            return;
+          }
+
+          const missionUtxo = outState.utxo!;
+          const [feePayerUtxos, tip] = await Promise.all([
+            closeMode === 'sovereign'
+              ? deps.chain.listAddressUtxos(freshNode.ownerReturnAddress)
+              : deps.chain.listAddressUtxos(sponsor!.address),
+            deps.chain.chainTip(),
+          ]);
+
+          const built = buildCloseTx({
+            mission: freshNode,
+            missionUtxo,
+            mode: closeMode,
+            ...(closeMode === 'sovereign'
+              ? { ownerUtxos: feePayerUtxos }
+              : { sponsorPkh: sponsor!.keyHash, sponsorUtxos: feePayerUtxos }),
+            currentSlot: tip.slot,
+            policyId,
+            feeLovelace: getRuntimeSetting('sim_fee_lovelace', '250000'),
+            operationId: nodeOpId,
+            ...(isTarget && payload.details?.publishOnChain === true
+              ? {
+                  publishOnChain: true,
+                  publicDescription: payload.details.publicDescription,
+                  extraDetails: payload.details,
+                }
+              : {}),
           });
-          sendResult(res, settlement);
+
+          if (!built.ok) {
+            nodeProgress.status = 'FAILED';
+            nodeProgress.reason = built.error.message;
+            if (!isTarget) {
+              await deps.store.updateOperationState(nodeOpId, {
+                paymentState: 'FAILED',
+                error: built.error,
+              });
+            }
+            await updateRootFailed(built.error);
+            sendResult(res, built);
+            return;
+          }
+
+          const ownerSigned = signAsOwnerDemo(
+            built.data.txCbor,
+            owner.actorId,
+            deps.registry,
+          );
+          if (!ownerSigned.ok) {
+            nodeProgress.status = 'FAILED';
+            nodeProgress.reason = ownerSigned.error.message;
+            if (!isTarget) {
+              await deps.store.updateOperationState(nodeOpId, {
+                paymentState: 'FAILED',
+                error: ownerSigned.error,
+              });
+            }
+            await updateRootFailed(ownerSigned.error);
+            sendResult(res, ownerSigned);
+            return;
+          }
+
+          let finalTxCbor = ownerSigned.data.txCbor;
+          if (closeMode === 'sponsored' && sponsor) {
+            const sponsorSigned = signAsSponsor(
+              ownerSigned.data.txCbor,
+              sponsor.actorId,
+              deps.registry,
+            );
+            if (!sponsorSigned.ok) {
+              nodeProgress.status = 'FAILED';
+              nodeProgress.reason = sponsorSigned.error.message;
+              if (!isTarget) {
+                await deps.store.updateOperationState(nodeOpId, {
+                  paymentState: 'FAILED',
+                  error: sponsorSigned.error,
+                });
+              }
+              await updateRootFailed(sponsorSigned.error);
+              sendResult(res, sponsorSigned);
+              return;
+            }
+            finalTxCbor = sponsorSigned.data.txCbor;
+          }
+
+          const settlement = await submitWithJournal(finalTxCbor, {
+            operationId: nodeOpId,
+            kind: 'CLOSE',
+            missionId: freshNode.id,
+            // The remainder always goes to the datum beneficiary; no request field can change it.
+            recipient: freshNode.ownerReturnAddress,
+            amount: freshNode.reserved,
+          });
+          if (!settlement.ok) {
+            nodeProgress.status = 'FAILED';
+            nodeProgress.reason = settlement.error.message;
+            if (!isTarget) {
+              await deps.store.updateOperationState(nodeOpId, {
+                paymentState: 'FAILED',
+                error: settlement.error,
+              });
+            }
+            await updateRootFailed(settlement.error);
+            sendResult(res, settlement);
+            return;
+          }
+
+          const reconciled = await reconcileOperationMetadata({
+            txHash: settlement.data.txHash,
+            builtFee: built.data.fee,
+            operationId: nodeOpId,
+            kind: 'CLOSE',
+            details: isTarget ? payload.details : undefined,
+          });
+
+          const observedAt = new Date().toISOString();
+          // ADR-003 §2.4 / AL-10: CLOSED and the revocation of the mission credential require
+          // evidence — the token burned and the balance back at the datum beneficiary. A confirmed
+          // transaction we cannot read back is not evidence, so the mission waits in UNKNOWN and
+          // keeps its credential until an operator reconciles it.
+          let closeEvidence: CloseEvidence = {
+            proven: false,
+            reason: settlement.data.reason ?? 'close transaction not confirmed',
+          };
+          if (settlement.data.status === 'CONFIRMED') {
+            closeEvidence = await verifyCloseSettled({
+              mission: freshNode,
+              txHash: settlement.data.txHash,
+              confirmedTx: settlement.data.confirmedTx ?? null,
+            });
+            if (closeEvidence.proven) {
+              await deps.store.upsertMission({
+                ...freshNode,
+                reserved: '0',
+                spendable: '0',
+                utxo: null,
+                status: 'CLOSED',
+                observedAt,
+              });
+              deps.store.revokeMissionCredentials(orgId, freshNode.id);
+              const feeAmount = reconciled.confirmedFeeLovelace ?? built.data.fee;
+              await deps.store.recordFee({
+                orgId,
+                network: deps.network,
+                txHash: settlement.data.txHash,
+                costType: closeMode === 'sovereign' ? 'SOVEREIGN_FEE' : 'NETWORK_FEE',
+                amount: feeAmount,
+                operationId: nodeOpId,
+                missionId: freshNode.id,
+                sponsorAddress:
+                  closeMode === 'sovereign'
+                    ? freshNode.ownerReturnAddress
+                    : sponsor?.address,
+              });
+              closedIds.add(freshNode.id);
+              nodeProgress.status = 'CONFIRMED';
+              nodeProgress.txHash = settlement.data.txHash;
+              nodeProgress.returnedLovelace = closeEvidence.returnedLovelace;
+              nodeProgress.feeLovelace = feeAmount;
+            } else {
+              await deps.store.upsertMission({
+                ...freshNode,
+                status: 'UNKNOWN',
+                observedAt,
+              });
+            }
+          }
+
+          const closeIntentFields = {
+            operationId: nodeOpId,
+            kind: 'CLOSE' as const,
+            missionId: freshNode.id,
+            // The remainder always goes to the datum beneficiary; no request field can change it.
+            recipient: freshNode.ownerReturnAddress,
+            amount: freshNode.reserved,
+          };
+          if (settlement.data.status !== 'CONFIRMED' || !closeEvidence.proven) {
+            const evidenceReason = !closeEvidence.proven
+              ? closeEvidence.reason
+              : (settlement.data.reason ?? 'close transaction not confirmed');
+            nodeProgress.status = 'UNKNOWN';
+            nodeProgress.txHash = settlement.data.txHash;
+            nodeProgress.reason = evidenceReason;
+            locksToTransfer.push({ missionId: freshNode.id, operationId: nodeOpId });
+
+            if (settlement.data.status === 'CONFIRMED' && !closeEvidence.proven) {
+              await markPendingReconciliation(
+                closeIntentFields,
+                buildIntent(closeIntentFields, settlement.data.txHash),
+                evidenceReason,
+                'CONFIRMED',
+              );
+            }
+
+            if (!isTarget) {
+              await deps.store.updateOperationState(nodeOpId, {
+                paymentState: 'UNKNOWN',
+                missionId: freshNode.id,
+                txHash: settlement.data.txHash,
+                fee: built.data.fee,
+                ...(reconciled.confirmedFeeLovelace
+                  ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+                  : {}),
+                publicationState: reconciled.publicationState,
+                ...(reconciled.metadataVerifiedAt
+                  ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
+                  : {}),
+                ...(reconciled.publishedMetadata
+                  ? { publishedMetadata: reconciled.publishedMetadata }
+                  : {}),
+                rail: 'direct',
+                ...(settlement.data.reason
+                  ? {
+                      error: {
+                        code: ErrorCodes.TX_SUBMIT_FAILED,
+                        message: settlement.data.reason,
+                        retryable: true,
+                      },
+                    }
+                  : {}),
+              });
+              const updatedRoot = await updateRootUnknown({
+                reason: evidenceReason,
+                observed: settlement.data.status === 'CONFIRMED' ? 'CONFIRMED' : 'NOT_OBSERVED',
+                intent: buildIntent(
+                  {
+                    operationId: payload.operationId,
+                    kind: 'CLOSE',
+                    missionId,
+                    recipient: mission.ownerReturnAddress,
+                    amount: mission.reserved,
+                  },
+                  null,
+                ),
+              });
+              sendResult(res, updatedRoot);
+              return;
+            }
+
+            const cascade = buildCascadeProgress(mission.id, cascadeNodes);
+            const nodeOpAfter = await deps.store.getOperation(nodeOpId);
+            const updatedOp = await deps.store.updateOperationState(payload.operationId, {
+              paymentState: 'UNKNOWN',
+              missionId,
+              ...(descendantIds.length > 0 ? { childIds: descendantIds } : {}),
+              txHash: settlement.data.txHash,
+              fee: built.data.fee,
+              ...(reconciled.confirmedFeeLovelace
+                ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+                : {}),
+              publicationState: reconciled.publicationState,
+              ...(reconciled.metadataVerifiedAt
+                ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
+                : {}),
+              ...(reconciled.publishedMetadata
+                ? { publishedMetadata: reconciled.publishedMetadata }
+                : {}),
+              rail: 'direct',
+              result: resultPatch({
+                message:
+                  nodeOpAfter?.result?.message ??
+                  `Outcome not proven: ${evidenceReason}. Reconcile with POST /api/operations/${payload.operationId}/reconcile; do not re-send.`,
+                intent:
+                  nodeOpAfter?.result?.intent ??
+                  buildIntent(closeIntentFields, settlement.data.txHash),
+                ...(nodeOpAfter?.result?.reconciliation
+                  ? { reconciliation: nodeOpAfter.result.reconciliation }
+                  : {
+                      reconciliation: {
+                        required: true,
+                        autoRetryBlocked: true,
+                        reason: evidenceReason,
+                        observed:
+                          settlement.data.status === 'CONFIRMED' ? 'CONFIRMED' : 'NOT_OBSERVED',
+                        lastCheckedAt: observedAt,
+                      },
+                    }),
+                cascade,
+              }),
+              ...(settlement.data.reason
+                ? {
+                    error: {
+                      code: ErrorCodes.TX_SUBMIT_FAILED,
+                      message: settlement.data.reason,
+                      retryable: true,
+                    },
+                  }
+                : {}),
+            });
+            sendResult(res, updatedOp);
+            return;
+          }
+
+          if (!isTarget) {
+            await deps.store.updateOperationState(nodeOpId, {
+              paymentState: 'CONFIRMED',
+              missionId: freshNode.id,
+              txHash: settlement.data.txHash,
+              fee: built.data.fee,
+              ...(reconciled.confirmedFeeLovelace
+                ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+                : {}),
+              publicationState: reconciled.publicationState,
+              ...(reconciled.metadataVerifiedAt
+                ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
+                : {}),
+              ...(reconciled.publishedMetadata
+                ? { publishedMetadata: reconciled.publishedMetadata }
+                : {}),
+              rail: 'direct',
+              result: resultPatch({
+                message: `Descendant close confirmed and verified (${closeEvidence.returnedLovelace} lovelace returned).`,
+                intent: buildIntent(closeIntentFields, settlement.data.txHash),
+              }),
+            });
+            continue;
+          }
+
+          const cascade = buildCascadeProgress(mission.id, cascadeNodes);
+          const updatedOp = await deps.store.updateOperationState(payload.operationId, {
+            paymentState: 'CONFIRMED',
+            missionId,
+            ...(descendantIds.length > 0 ? { childIds: descendantIds } : {}),
+            txHash: settlement.data.txHash,
+            fee: built.data.fee,
+            ...(reconciled.confirmedFeeLovelace
+              ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+              : {}),
+            publicationState: reconciled.publicationState,
+            ...(reconciled.metadataVerifiedAt
+              ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
+              : {}),
+            ...(reconciled.publishedMetadata
+              ? { publishedMetadata: reconciled.publishedMetadata }
+              : {}),
+            rail: 'direct',
+            result: resultPatch({
+              message:
+                cascade.totalNodes > 1
+                  ? `Cascade close confirmed (${cascade.completedNodes}/${cascade.totalNodes} missions closed).`
+                  : `Mission close confirmed (${closeEvidence.returnedLovelace} lovelace returned).`,
+              intent: buildIntent(closeIntentFields, settlement.data.txHash),
+              cascade,
+            }),
+          });
+
+          sendResult(res, updatedOp);
           return;
         }
-
-        const reconciled = await reconcileOperationMetadata({
-          txHash: settlement.data.txHash,
-          builtFee: built.data.fee,
-          operationId: payload.operationId,
-          kind: 'CLOSE',
-          details: payload.details,
-        });
-
-        const observedAt = new Date().toISOString();
-        // ADR-003 §2.4 / AL-10: CLOSED and the revocation of the mission credential require
-        // evidence — the token burned and the balance back at the datum beneficiary. A confirmed
-        // transaction we cannot read back is not evidence, so the mission waits in UNKNOWN and
-        // keeps its credential until an operator reconciles it.
-        let closeEvidence: CloseEvidence = {
-          proven: false,
-          reason: 'close transaction not confirmed',
-        };
-        if (settlement.data.status === 'CONFIRMED') {
-          closeEvidence = await verifyCloseSettled({
-            mission,
-            txHash: settlement.data.txHash,
-            confirmedTx: settlement.data.confirmedTx ?? null,
-          });
-          if (closeEvidence.proven) {
-            await deps.store.upsertMission({
-              ...mission,
-              reserved: '0',
-              spendable: '0',
-              utxo: null,
-              status: 'CLOSED',
-              observedAt,
-            });
-            deps.store.revokeMissionCredentials(orgId, mission.id);
-            await deps.store.recordFee({
-              orgId,
-              network: deps.network,
-              txHash: settlement.data.txHash,
-              costType: closeMode === 'sovereign' ? 'SOVEREIGN_FEE' : 'NETWORK_FEE',
-              amount: reconciled.confirmedFeeLovelace ?? built.data.fee,
-              operationId: payload.operationId,
-              missionId,
-              sponsorAddress:
-                closeMode === 'sovereign' ? mission.ownerReturnAddress : sponsor?.address,
-            });
-          } else {
-            await deps.store.upsertMission({
-              ...mission,
-              status: 'UNKNOWN',
-              observedAt,
-            });
-          }
-        }
-
-        // Only an observed confirmation *with proven burn and return* is a success. Anything
-        // else is UNKNOWN and pending reconciliation (AL-06, AL-10, ADR-003 §2.4).
-        const closeIntentFields = {
-          operationId: payload.operationId,
-          kind: 'CLOSE' as const,
-          missionId,
-          // The remainder always goes to the datum beneficiary; no request field can change it.
-          recipient: mission.ownerReturnAddress,
-          amount: mission.reserved,
-        };
-        const finalState =
-          settlement.data.status === 'CONFIRMED' && closeEvidence.proven ? 'CONFIRMED' : 'UNKNOWN';
-        if (settlement.data.status === 'CONFIRMED' && !closeEvidence.proven) {
-          await markPendingReconciliation(
-            closeIntentFields,
-            buildIntent(closeIntentFields, settlement.data.txHash),
-            closeEvidence.reason,
-            'CONFIRMED',
-          );
-        }
-
-        const updatedOp = await deps.store.updateOperationState(payload.operationId, {
-          paymentState: finalState,
-          missionId,
-          txHash: settlement.data.txHash,
-          fee: built.data.fee,
-          ...(reconciled.confirmedFeeLovelace
-            ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
-            : {}),
-          publicationState: reconciled.publicationState,
-          ...(reconciled.metadataVerifiedAt
-            ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
-            : {}),
-          ...(reconciled.publishedMetadata
-            ? { publishedMetadata: reconciled.publishedMetadata }
-            : {}),
-          rail: 'direct',
-          ...(settlement.data.reason
-            ? {
-                error: {
-                  code: ErrorCodes.TX_SUBMIT_FAILED,
-                  message: settlement.data.reason,
-                  retryable: finalState === 'UNKNOWN',
-                },
-              }
-            : {}),
-        });
-
-        sendResult(res, updatedOp);
       } finally {
         deps.store.releaseLocksForOperation(payload.operationId);
+        for (const transfer of locksToTransfer) {
+          deps.store.acquireLock(`mission:${transfer.missionId}`, transfer.operationId, 'utxo');
+        }
       }
     } catch (error) {
       next(error);
@@ -2778,6 +3263,19 @@ export function createApp(deps: ApiDependencies): Express {
                     observedAt,
                   });
                   if (op.orgId) deps.store.revokeMissionCredentials(op.orgId, mission.id);
+                  const feeAmount = reconciled.confirmedFeeLovelace ?? op.fee;
+                  if (op.orgId && feeAmount && BigInt(feeAmount) > 0n) {
+                    await deps.store.recordFee({
+                      orgId: op.orgId,
+                      network: deps.network,
+                      txHash: op.txHash,
+                      costType: 'NETWORK_FEE',
+                      amount: feeAmount,
+                      operationId,
+                      missionId: mission.id,
+                      sponsorAddress: mission.sponsorAddress,
+                    });
+                  }
                 } else {
                   // Confirmed, but burn/return not provable: keep the credential, stay pending.
                   const updated = await deps.store.updateOperationState(operationId, {
@@ -2816,12 +3314,13 @@ export function createApp(deps: ApiDependencies): Express {
             }
           }
 
+          deps.store.releaseLocksForOperation(operationId);
           const updated = await deps.store.updateOperationState(operationId, {
             paymentState: 'CONFIRMED',
             txHash: op.txHash,
             ...(reconciled.confirmedFeeLovelace
-            ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
-            : {}),
+              ? { confirmedFeeLovelace: reconciled.confirmedFeeLovelace }
+              : {}),
             publicationState: reconciled.publicationState,
             ...(reconciled.metadataVerifiedAt
               ? { metadataVerifiedAt: reconciled.metadataVerifiedAt }
@@ -2852,6 +3351,7 @@ export function createApp(deps: ApiDependencies): Express {
             );
             return;
           }
+          deps.store.releaseLocksForOperation(operationId);
           const updated = await deps.store.updateOperationState(operationId, {
             paymentState: 'REJECTED',
             result: resultPatch({
@@ -2882,6 +3382,119 @@ export function createApp(deps: ApiDependencies): Express {
           }),
         });
         sendResult(res, updated);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  /**
+   * AL-10 / T10 — individual reconciliation of an externally closed mission (e.g. CLI recovery).
+   *
+   * Verifies positive on-chain evidence (token burn + full return to `owner_return_address`)
+   * for the provided `txHash` and settles ONLY that single mission node. Never cascades to
+   * ancestors, siblings, or descendants.
+   */
+  app.post(
+    '/api/missions/:id/reconcile',
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const principal = getPrincipal(res);
+        if (principal.kind !== 'admin' && principal.kind !== 'client') {
+          sendResult(
+            res,
+            errCode(
+              ErrorCodes.FORBIDDEN,
+              'Only an authenticated operator (admin or owning client) may reconcile an external mission close',
+            ),
+          );
+          return;
+        }
+        const missionId = paramString(req.params.id);
+        const mission = await deps.store.getMission(missionId);
+        if (!mission) {
+          sendResult(res, errCode(ErrorCodes.MISSION_NOT_FOUND, `Mission '${missionId}' not found`));
+          return;
+        }
+        const orgId = resolveOrgIdForAddress(
+          mission.ownerReturnAddress,
+          mission.sponsorAddress,
+          queryString(req.query.orgId) ?? queryString(req.header('x-org-id')),
+        );
+        const foreignOrg = denyForeignOrg(res, orgId);
+        if (foreignOrg) {
+          sendError(res, foreignOrg);
+          return;
+        }
+        if (mission.status === 'CLOSED') {
+          sendResult(res, ok({ mission, reconciled: false }));
+          return;
+        }
+
+        const parsedBody = z
+          .object({ txHash: z.string().regex(/^[0-9a-f]{64}$/i, 'txHash must be a 64-char hex hash') })
+          .strict()
+          .safeParse(req.body);
+        if (!parsedBody.success) {
+          sendResult(
+            res,
+            errCode(
+              ErrorCodes.VALIDATION_ERROR,
+              parsedBody.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
+            ),
+          );
+          return;
+        }
+        const txHash = parsedBody.data.txHash.toLowerCase();
+        const txStatus = await deps.chain.transactionStatus(txHash);
+        if (txStatus !== 'CONFIRMED') {
+          sendResult(
+            res,
+            errCode(
+              ErrorCodes.TX_STATUS_UNKNOWN,
+              `External close transaction '${txHash}' is not confirmed on chain (${txStatus}); mission '${missionId}' stays ${mission.status}`,
+              true,
+            ),
+          );
+          return;
+        }
+
+        const evidence = await verifyCloseSettled({
+          mission,
+          txHash,
+        });
+        if (!evidence.proven) {
+          sendResult(
+            res,
+            errCode(
+              ErrorCodes.TX_STATUS_UNKNOWN,
+              `External close '${txHash}' did not prove burn and return for '${missionId}': ${evidence.reason}`,
+              true,
+            ),
+          );
+          return;
+        }
+
+        const observedAt = new Date().toISOString();
+        const updatedMission: MissionView = {
+          ...mission,
+          reserved: '0',
+          spendable: '0',
+          utxo: null,
+          status: 'CLOSED',
+          observedAt,
+        };
+        await deps.store.upsertMission(updatedMission);
+        deps.store.revokeMissionCredentials(orgId, mission.id);
+        sendResult(
+          res,
+          ok({
+            mission: updatedMission,
+            txHash,
+            returnedLovelace: evidence.returnedLovelace,
+            reconciled: true,
+          }),
+        );
       } catch (error) {
         next(error);
       }

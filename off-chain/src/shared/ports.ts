@@ -41,6 +41,8 @@ export type EvalResult =
       ok: false;
       error: string;
       logs?: string[];
+      failureKind?: 'MISSING_INPUT' | 'SCRIPT_FAILURE' | 'TRANSPORT';
+      missingInputs?: OutRef[];
     };
 
 /**
@@ -53,9 +55,18 @@ export type TxStatus = 'PENDING' | 'CONFIRMED' | 'NOT_FOUND' | 'UNKNOWN';
 export interface ConfirmedTx {
   txHash: string;
   network: Network;
+  /** Spend inputs (reference and collateral inputs excluded). */
   inputs: OutRef[];
+  spendInputs?: OutRef[];
+  referenceInputs?: OutRef[];
+  collateralInputs?: OutRef[];
   outputs: ChainUtxo[];
+  collateralOutputs?: ChainUtxo[];
   fee: Lovelace;
+  validContract?: boolean;
+  mint?: Record<string, string>;
+  inputsComplete?: boolean;
+  outputsComplete?: boolean;
   validityStartSlot?: number;
   validityEndSlot?: number;
   block?: string;

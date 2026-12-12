@@ -120,16 +120,17 @@ goes*. It cannot, and the barrier is the validator — not only the API.
 | Can that address be changed? | **No.** At creation `valid_root_datum` pins it to the owner's own key address (`owner_return_address.payment_credential == VerificationKey(owner_pkh)`), and every child inherits it unchanged. | `policy.ak:85–87`, `policy.ak:113` |
 | Which signature does `Close` require? | **`owner_pkh` only.** The mission's `agent_pkh` alone cannot close on chain. The sponsor's signature is not required. | `mission.ak:143–146`; tests `close_by_agent_key_alone_is_rejected_on_chain`, `close_succeeds_without_sponsor_signature` |
 | What stops one mission's token from spending another mission's UTxO? | A transition admits **exactly one** mission input, counting anything that touches the script credential *or* carries a policy token; and an authentic mission UTxO must hold exactly one token whose **asset name equals its own datum's `mission_id`**. So mission A's token cannot authenticate mission B's datum. The spend is further bound to the UTxO the redeemer names, and the datum argument must equal the input's stored datum. | `accounting.ak:89` and `accounting.ak:40–62`; `mission.ak:76` (`single_input.output_reference == utxo && in_datum == mission_datum`); tests `pay_fails_with_extra_input_holding_a_mission_token`, `pay_fails_when_spend_datum_differs_from_input_datum` |
-| Does closing the root affect the children? | **No, and it cannot.** A `Close` consumes one mission input, burns exactly one token and must leave **zero** mission outputs, so a parent and a child can never be closed in one transaction. `parent_id` / `root_id` are inert labels that no rule reads, so a child remains spendable under its own rules even after the root is closed and its token burned. | `accounting.ak:89`, `accounting.ak:378`, `mission.ak:146`; test `close_fails_with_parent_and_child_in_one_transaction` |
+| Does a single root transaction also close the children? | **No.** Each `Close` consumes one mission input and burns one token. Each descendant needs a separate confirmed transaction. | `accounting.ak:89`, `accounting.ak:378`, `mission.ak:146`; test `close_fails_with_parent_and_child_in_one_transaction` |
 
 Consequence for ADR-003 §2.3: the guarantee that makes self-close safe is
 **on-chain**, so it holds even against a caller who bypasses the API and builds
 the transaction itself. The API's `strict` schema rejecting destination fields is
 a second, independent layer, not the only one.
 
-Consequence for ADR-003 §2.2: the single-mission-input rule is why cascade close
-could never be atomic. That is a property of the contract, not a limitation of
-the implementation.
+[ADR-003 §2.2](../docs/adr/ADR-003-autocierre-de-mision.md) requires the service
+to close a branch automatically, descendants first. This takes multiple transactions.
+Each can succeed or fail independently. At `94a9a9b`, the service only closes the
+requested mission. Restoring the traversal is tracked under AL-10.
 
 ## On-chain guarantees vs. backend policies
 
@@ -174,7 +175,7 @@ Rows marked **No** are enforced, if at all, by the API, the ledger, or nothing.
 | Spending limits per period / per number of transactions / aggregate per client | **No.** The datum holds no counter; the cap is per payment and may be repeated until the budget is exhausted. Test `cap_is_per_payment_not_per_period`. | API accounting and the `get_exposure` surface. |
 | `Close` is blocked after expiry | **No, deliberately.** `Close` ignores `expiry_ms`. | — (intentional: the owner must always recover funds). |
 | `TOKEN_MISSION` revocation | **Does not exist on chain.** There is no field, redeemer or state for it, and the validator cannot know a mission was marked closed in SQLite or archived off chain. | API `api_credentials`, ADR-002 §2.5. |
-| A closed mission's children are closed too | **No, and impossible.** See the Close section. | API must *not* mark children `CLOSED` (AL-10). |
+| Closing a branch | The validator checks each mission separately. | The service must verify each descendant’s burn and return before marking it closed (AL-10). |
 | Minimum UTxO on the remainder | **No.** The validator only requires `lovelace > 0`. | The ledger rejects it; the backend applies `MIN_UTXO_LOVELACE`. |
 | Who requested the signature (human or API identity) | **No.** The validator sees keys, never principals. | API authorization + custody. |
 | Protection of the key seeds | **No.** | Today plaintext in SQLite — ADR-001 §3.1, KMS/HSM pending. |

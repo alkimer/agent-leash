@@ -923,23 +923,23 @@ describe('T04 — a denied close leaves the mission credential fully able to pay
 });
 
 describe('T03 — close policy (ADR-003 §2.1-§2.4): authorized closes', () => {
-  it('lets the mission close itself, without touching its children (§2.1-§2.2)', async () => {
+  it('lets the mission close itself and cascades to its children (§2.1-§2.2)', async () => {
     const selfClose = await call('POST', `/api/missions/${alphaMissionId}/close`, {
       token: tokens.mission!,
       body: { operationId: randomUUID() },
     });
     expect(selfClose.status, selfClose.text).toBe(200);
     expect(selfClose.json.data.paymentState).toBe('CONFIRMED');
+    expect(selfClose.json.data.result?.cascade?.completedNodes).toBeGreaterThanOrEqual(2);
 
     const child = await call('GET', `/api/missions/${alphaChildId}`, { token: tokens.client! });
     expect(child.status, child.text).toBe(200);
-    expect(child.json.data.status).toBe('ACTIVE');
-    // Its budget is intact: nothing was swept by the parent close.
-    expect(BigInt(child.json.data.reserved as string)).toBeGreaterThan(0n);
-    expect(BigInt(child.json.data.spendable as string)).toBeGreaterThan(0n);
+    expect(child.json.data.status).toBe('CLOSED');
+    expect(child.json.data.reserved).toBe('0');
+    expect(child.json.data.utxo).toBeNull();
   });
 
-  it('revokes the closed mission credential, which can no longer read or pay (§2.4)', async () => {
+  it('revokes both the closed mission credential and its cascaded child credential (§2.4)', async () => {
     resetSignerSpies();
     const read = await call('GET', `/api/missions/${alphaMissionId}`, { token: tokens.mission! });
     expect(read.status, read.text).toBe(401);
@@ -948,11 +948,138 @@ describe('T03 — close policy (ADR-003 §2.1-§2.4): authorized closes', () => 
       body: { operationId: randomUUID(), recipient: RECIPIENT, amount: '1000000' },
     });
     expect(pay.status, pay.text).toBe(401);
+
+    const childRead = await call('GET', `/api/missions/${alphaChildId}`, { token: alphaChildToken });
+    expect(childRead.status, childRead.text).toBe(401);
+    const childPay = await call('POST', `/api/missions/${alphaChildId}/pay`, {
+      token: alphaChildToken,
+      body: { operationId: randomUUID(), recipient: RECIPIENT, amount: '1000000' },
+    });
+    expect(childPay.status, childPay.text).toBe(401);
     expect(signerCalls()).toBe(0);
   });
 
+  it('lets an intermediate branch self-close (B -> D) while leaving parent A, sibling C, and other roots active', async () => {
+    const rootA = await createRoot(tokens.client!, 'T03 Branch Root A');
+    const delA = await call('POST', `/api/missions/${rootA.missionId}/delegate`, {
+      token: rootA.missionToken,
+      body: {
+        operationId: randomUUID(),
+        children: [
+          {
+            name: 'B',
+            amount: '15000000',
+            policy: {
+              maxPayment: '5000000',
+              recipients: [RECIPIENT],
+              expiryMs: Date.now() + 3_600_000,
+              mayDelegate: true,
+            },
+          },
+          {
+            name: 'C',
+            amount: '10000000',
+            policy: {
+              maxPayment: '5000000',
+              recipients: [RECIPIENT],
+              expiryMs: Date.now() + 3_600_000,
+              mayDelegate: false,
+            },
+          },
+        ],
+      },
+    });
+    expect(delA.status, delA.text).toBe(200);
+    const childBId = delA.json.data.childMissions[0].missionId as string;
+    const childBToken = delA.json.data.childMissions[0].missionToken as string;
+    const childCId = delA.json.data.childMissions[1].missionId as string;
+    const childCToken = delA.json.data.childMissions[1].missionToken as string;
+
+    const delB = await call('POST', `/api/missions/${childBId}/delegate`, {
+      token: childBToken,
+      body: {
+        operationId: randomUUID(),
+        children: [
+          {
+            name: 'D',
+            amount: '6000000',
+            policy: {
+              maxPayment: '2000000',
+              recipients: [RECIPIENT],
+              expiryMs: Date.now() + 1_800_000,
+              mayDelegate: false,
+            },
+          },
+        ],
+      },
+    });
+    expect(delB.status, delB.text).toBe(200);
+    const grandchildDId = delB.json.data.childMissions[0].missionId as string;
+    const grandchildDToken = delB.json.data.childMissions[0].missionToken as string;
+
+    // B still cannot directly target A, C, D, or Beta's mission.
+    resetSignerSpies();
+    for (const forbidden of [rootA.missionId, childCId, grandchildDId, betaMissionId]) {
+      const denied = await call('POST', `/api/missions/${forbidden}/close`, {
+        token: childBToken,
+        body: { operationId: randomUUID() },
+      });
+      expect(denied.status).toBe(403);
+    }
+    expect(signerCalls()).toBe(0);
+
+    // B self-closes: D and B close bottom-up; A, C, and Beta remain ACTIVE and operational.
+    const closeB = await call('POST', `/api/missions/${childBId}/close`, {
+      token: childBToken,
+      body: { operationId: randomUUID() },
+    });
+    expect(closeB.status, closeB.text).toBe(200);
+    expect(closeB.json.data.paymentState).toBe('CONFIRMED');
+    expect(closeB.json.data.result?.cascade).toMatchObject({
+      totalNodes: 2,
+      completedNodes: 2,
+      pendingNodes: 0,
+    });
+
+    const [aAfter, bAfter, cAfter, dAfter, betaAfter] = await Promise.all([
+      call('GET', `/api/missions/${rootA.missionId}`, { token: tokens.client! }),
+      call('GET', `/api/missions/${childBId}`, { token: tokens.client! }),
+      call('GET', `/api/missions/${childCId}`, { token: tokens.client! }),
+      call('GET', `/api/missions/${grandchildDId}`, { token: tokens.client! }),
+      call('GET', `/api/missions/${betaMissionId}`, { token: betaClientToken }),
+    ]);
+    expect(bAfter.json.data.status).toBe('CLOSED');
+    expect(dAfter.json.data.status).toBe('CLOSED');
+    expect(aAfter.json.data.status).toBe('ACTIVE');
+    expect(cAfter.json.data.status).toBe('ACTIVE');
+    expect(betaAfter.json.data.status).toBe('ACTIVE');
+
+    // D and B tokens are revoked; C can still pay.
+    expect((await call('GET', `/api/missions/${childBId}`, { token: childBToken })).status).toBe(401);
+    expect((await call('GET', `/api/missions/${grandchildDId}`, { token: grandchildDToken })).status).toBe(401);
+    const payC = await call('POST', `/api/missions/${childCId}/pay`, {
+      token: childCToken,
+      body: { operationId: randomUUID(), recipient: RECIPIENT, amount: '2000000' },
+    });
+    expect(payC.status, payC.text).toBe(200);
+    expect(payC.json.data.paymentState).toBe('CONFIRMED');
+
+    // Closing A now closes remaining C and A.
+    const closeA = await call('POST', `/api/missions/${rootA.missionId}/close`, {
+      token: tokens.client!,
+      body: { operationId: randomUUID() },
+    });
+    expect(closeA.status, closeA.text).toBe(200);
+    expect(closeA.json.data.result?.cascade).toMatchObject({
+      totalNodes: 2,
+      completedNodes: 2,
+      pendingNodes: 0,
+    });
+  });
+
   it('lets the owning client close one of its missions', async () => {
-    const res = await call('POST', `/api/missions/${alphaChildId}/close`, {
+    const fresh = await createRoot(tokens.client!, 'Client closeable mission');
+    const res = await call('POST', `/api/missions/${fresh.missionId}/close`, {
       token: tokens.client!,
       body: { operationId: randomUUID() },
     });

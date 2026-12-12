@@ -22,11 +22,11 @@ Aprobadas por el equipo el 12/12. No reabrirlas; implementarlas de forma coheren
 1. **Cierre.** *(Revisada el 12/12 tras aclaración del equipo — ver [ADR-003](../adr/ADR-003-autocierre-de-mision.md), que reemplaza la versión anterior de este punto.)*
    - El **autocierre es una decisión de diseño intencional, no una vulnerabilidad**: el agente debe poder finalizar su propia misión y liberar el remanente sin intervención humana.
    - Pueden cerrar la misión `M`: el **cliente propietario** de su organización, un **administrador autenticado**, y el **`TOKEN_MISSION` de `M`**. Un token de agente legado solo si `M` le está asignada. Anónimo nunca.
-   - Un `TOKEN_MISSION` **no puede** cerrar ninguna otra misión: ni su padre, ni sus hijas, ni una hermana, ni una de otra organización.
-   - El **alcance de un cierre es exactamente una misión**. Se **elimina el recorrido en cascada** de `api/app.ts` y `api/real-engine.ts`. Cerrar la raíz **no** afecta a las hijas: conservan `ACTIVE`, saldo, token y credencial.
+   - Un `TOKEN_MISSION` solo puede indicar su propia misión como objetivo directo. Denegar pedidos dirigidos a su padre, hijas, hermanas, otras raíces u organizaciones.
+   - **AL-10 reabierto · P1/A.** Restaurar la cascada automática retirada por `85f95b7` en ambos motores. Al aceptar el cierre de M, el servicio procesa exclusivamente sus descendientes pendientes y luego M. La relación de descendencia la determina el servicio. Conservar el límite de una misión por transacción y las mejoras de conciliación.
    - El agente **no controla el destino de los fondos**: el remanente va al `owner_return_address` del datum. Ningún parámetro de la solicitud puede alterarlo para un `TOKEN_MISSION`.
    - La revocación posterior al cierre exige **evidencia** (quema del token y retorno de fondos), y afecta solo a esa misión. Falta de información del indexador no es prueba de cierre.
-   - El autocierre de árbol y el cierre masivo quedan como decisiones futuras, no implementadas.
+   - Probar rama intermedia, varias generaciones, interrupción y reanudación idempotente. Conservar rechazos de objetivos directos ajenos. Sustituir la expectativa de hijas activas tras el cierre por el servicio. T22 debe cubrir además una solicitud con varias transacciones.
    - **AL-04 se reclasifica**: la contradicción con ADR-002 era documental (P2, resuelta por ADR-003). Lo que sigue siendo P0 hasta demostrarse con pruebas adversariales es el **aislamiento entre misiones** y la **inmutabilidad del destino del remanente**.
 2. **Administración.** Ningún usuario anónimo obtiene privilegios de escritura. El panel de administración queda detrás de autenticación independiente. No se publican tokens.
 3. **Publicación de metadata.** Privado por defecto. Solo se publica con solicitud explícita **y** política habilitada, verificada **antes** de armar la transacción. Si el flujo no puede garantizar la política, se rechaza la solicitud de publicar.

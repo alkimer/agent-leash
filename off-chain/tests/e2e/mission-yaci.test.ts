@@ -34,17 +34,21 @@
  *   CARDANO_INIT_REQUIRE_DEVNET=1 just test-integration
  */
 
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import { dirname } from 'node:path';
 
 import { config as loadDotenv } from 'dotenv';
 import { EmbeddedWallet } from '@meshsdk/core';
 import { describe, expect, it } from 'vitest';
 
+import { createApp } from '../../src/api/app.js';
 import {
   CustodialKeyring,
   DemeterBlockfrostProvider,
   DemeterMeshProvider,
+  LocalKeyRegistry,
   buildMeshCloseTx,
   buildMeshCreateRootTx,
   buildMeshDelegateTx,
@@ -56,7 +60,6 @@ import {
   submitAndConfirm,
   type CustodyAccount,
   type CustodySigner,
-  type KeyRootSource,
   type MissionDatum,
 } from '../../src/chain/index.js';
 import type {
@@ -65,7 +68,9 @@ import type {
   ConfirmedTx,
   MissionView,
   Network,
+  Operation,
 } from '../../src/shared/index.js';
+import { SqliteMissionStore } from '../../src/storage/index.js';
 
 // ───────────────────────────── network profile ──────────────────────────────
 
@@ -166,21 +171,6 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function sumLovelace(utxos: ChainUtxo[]): bigint {
   return utxos.reduce((acc, u) => acc + BigInt(u.lovelace), 0n);
-}
-
-/** An in-memory `KeyRootSource`: real BIP-39 roots that never touch the disk. */
-function ephemeralKeyRootSource(): KeyRootSource {
-  const roots = new Map<string, string>();
-  return {
-    ensureKeyRoot(network: Network, rootRef: string, generate: () => string): string {
-      const key = `${network}:${rootRef}`;
-      const existing = roots.get(key);
-      if (existing) return existing;
-      const created = generate();
-      roots.set(key, created);
-      return created;
-    },
-  };
 }
 
 type FaucetAttempt = {
@@ -423,7 +413,7 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
 
 (canRun ? describe : describe.skip)('T22 — mission journey on Yaci', () => {
   it(
-    'creates a root, pays, delegates with a shorter deadline, pays from the child, rejects an out-of-policy payment and closes both missions individually',
+    'creates a root, pays, delegates with a shorter deadline, pays from the child, rejects out-of-policy operations and cascade-closes child then root from one API request',
     async () => {
       // ── Network identity: say out loud where this ran. ──
       // The production factory decides the adapter from the profile; the Yaci
@@ -462,18 +452,19 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
       expect(network.protocolMagic, 'Yaci devnet protocol magic').not.toBe(1);
       console.log(`[T22] network: ${JSON.stringify(network)}`);
 
-      // ── Keyring: the SAME CustodialKeyring the real API path uses. ──
-      const keyring = await CustodialKeyring.create(ephemeralKeyRootSource(), 'devnet');
-      const owner = keyring.account('treasury', 0);
-      const sponsor = keyring.account('sponsor', 0);
+      // ── Keyring: the SAME CustodialKeyring and SqliteMissionStore the real API path uses. ──
+      const store = new SqliteMissionStore(':memory:');
+      const keyring = await CustodialKeyring.create(store, 'devnet');
+      const owner = keyring.account('treasury', 1);
+      const sponsor = keyring.account('sponsor', 1);
       const rootAgent = keyring.account('agent', 0);
       const childAgent = keyring.account('agent', 1);
       const vendor = keyring.account('distributor', 1);
       const childVendor = keyring.account('distributor', 2);
 
       const sign = (txHex: string, signers: CustodySigner[]) => keyring.signTx(txHex, signers);
-      const ownerSigner: CustodySigner = { root: 'treasury', accountIndex: 0 };
-      const sponsorSigner: CustodySigner = { root: 'sponsor', accountIndex: 0 };
+      const ownerSigner: CustodySigner = { root: 'treasury', accountIndex: 1 };
+      const sponsorSigner: CustodySigner = { root: 'sponsor', accountIndex: 1 };
       const rootAgentSigner: CustodySigner = { root: 'agent', accountIndex: 0 };
       const childAgentSigner: CustodySigner = { root: 'agent', accountIndex: 1 };
 
@@ -889,79 +880,114 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         childUtxo2.ref,
       );
 
-      // ── 6. Close the ROOT individually (the child must survive — decision 1) ──
+      // ── 6. Cascade-close ROOT and CHILD from a SINGLE service request (AL-10 / ADR-003 §2.2) ──
       const rootUtxoBeforeClose = (await findMissionUtxo(
         provider,
         script.scriptAddress,
         rootUnit,
       ))!;
-      // The protocol — not the caller — picks the beneficiary: the datum's
-      // `owner_return_address` (ADR-003 §2.3).
       const rootReturnAddress = rootDatum.ownerReturnAddress;
-      expect(rootReturnAddress, 'the return address is the client Treasury').toBe(owner.address);
-      const ownerBeforeRootClose = sumLovelace(
-        await provider.listAddressUtxos(rootReturnAddress),
-      );
-      const closeRootBuilt = await buildMeshCloseTx({
-        meshProvider,
-        mission: missionViewOf(rootDatum, rootUtxoBeforeClose, null),
-        missionDatum: rootDatum,
-        missionUtxo: rootUtxoBeforeClose,
-        sponsorAddress: sponsor.address,
-        sponsorUtxos: await provider.listAddressUtxos(sponsor.address),
-      });
-      expect(closeRootBuilt.ok, `Close(root) build: ${JSON.stringify(closeRootBuilt)}`).toBe(true);
-      if (!closeRootBuilt.ok) return;
-      await confirmStep('Close(root)', sign(closeRootBuilt.data.txHex, [ownerSigner, sponsorSigner]));
-
-      // Burn: the token is gone from the script address and from the ledger.
-      await waitForMissionToken(provider, script.scriptAddress, rootUnit, false);
-      expect(
-        sumLovelace(await provider.listAddressUtxos(rootReturnAddress)) - ownerBeforeRootClose,
-        "the whole root balance returned to the datum's owner_return_address",
-      ).toBe(BigInt(rootUtxoBeforeClose.lovelace));
-
-      // Closing the root did NOT touch the child.
-      const childUtxoAfterRootClose = (await findMissionUtxo(
-        provider,
-        script.scriptAddress,
-        childUnit,
-      ))!;
-      expect(childUtxoAfterRootClose, 'the child keeps its token after the root closes').toBeTruthy();
-      expect(childUtxoAfterRootClose.lovelace, 'the child keeps its balance').toBe(
-        childUtxo2.lovelace,
-      );
-
-      // ── 7. Close the CHILD individually ──
       const childReturnAddress = childDatum.ownerReturnAddress;
+      expect(rootReturnAddress, 'the return address is the client Treasury').toBe(owner.address);
       expect(childReturnAddress, 'the child inherits the parent return address').toBe(
         rootReturnAddress,
       );
-      const ownerBeforeChildClose = sumLovelace(
-        await provider.listAddressUtxos(childReturnAddress),
-      );
-      const closeChildBuilt = await buildMeshCloseTx({
-        meshProvider,
-        mission: missionViewOf(childDatum, childUtxoAfterRootClose, rootId),
-        missionDatum: childDatum,
-        missionUtxo: childUtxoAfterRootClose,
-        sponsorAddress: sponsor.address,
-        sponsorUtxos: await provider.listAddressUtxos(sponsor.address),
-      });
-      expect(closeChildBuilt.ok, `Close(child) build: ${JSON.stringify(closeChildBuilt)}`).toBe(
-        true,
-      );
-      if (!closeChildBuilt.ok) return;
-      await confirmStep(
-        'Close(child)',
-        sign(closeChildBuilt.data.txHex, [ownerSigner, sponsorSigner]),
+      const ownerBeforeCascade = sumLovelace(
+        await provider.listAddressUtxos(rootReturnAddress),
       );
 
+      const apiAdmin = 'yaci-t22-admin';
+      const app = createApp({
+        network: 'devnet',
+        mode: 'preprod',
+        chain: provider,
+        store,
+        registry: new LocalKeyRegistry(),
+        authToken: apiAdmin,
+        keyring,
+      });
+      const apiServer = await new Promise<{ baseUrl: string; close: () => Promise<void> }>(
+        (resolve) => {
+          const s = app.listen(0, '127.0.0.1', () => {
+            const addr = s.address() as AddressInfo;
+            resolve({
+              baseUrl: `http://127.0.0.1:${addr.port}`,
+              close: () => new Promise<void>((r) => s.close(() => r())),
+            });
+          });
+        },
+      );
+
+      try {
+        const orgRes = await fetch(`${apiServer.baseUrl}/api/orgs`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiAdmin}`,
+          },
+          body: JSON.stringify({ orgId: 'yaci-t22', name: 'Yaci T22' }),
+        });
+        expect(orgRes.status).toBe(201);
+        const orgJson = (await orgRes.json()) as {
+          data: { org: { treasuryAddress: string; sponsorAddress: string }; clientCredential: { token: string } };
+        };
+        expect(orgJson.data.org.treasuryAddress).toBe(owner.address);
+        expect(orgJson.data.org.sponsorAddress).toBe(sponsor.address);
+        const clientToken = orgJson.data.clientCredential.token;
+
+        await store.upsertMission(missionViewOf(rootDatum, rootUtxoBeforeClose, null));
+        await store.upsertMission(missionViewOf(childDatum, childUtxo2, rootId));
+
+        const closeRes = await fetch(`${apiServer.baseUrl}/api/missions/${rootId}/close`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${clientToken}`,
+          },
+          body: JSON.stringify({ operationId: randomUUID() }),
+        });
+        expect(closeRes.status).toBe(200);
+        const closeJson = (await closeRes.json()) as { ok: boolean; data: Operation };
+        expect(closeJson.ok).toBe(true);
+        expect(closeJson.data.paymentState).toBe('CONFIRMED');
+
+        const cascade = closeJson.data.result?.cascade;
+        expect(cascade, 'cascade progress must be returned').toBeDefined();
+        expect(cascade!.totalNodes).toBe(2);
+        expect(cascade!.completedNodes).toBe(2);
+        expect(cascade!.pendingNodes).toBe(0);
+        expect(cascade!.nodes.map((n) => n.missionId)).toEqual([childId, rootId]);
+
+        const childTxHash = cascade!.nodes[0]!.txHash!;
+        const rootTxHash = cascade!.nodes[1]!.txHash!;
+        expect(childTxHash).toBeTruthy();
+        expect(rootTxHash).toBeTruthy();
+        expect(childTxHash).not.toBe(rootTxHash);
+
+        for (const [label, txHash] of [
+          ['Close(child)', childTxHash],
+          ['Close(root)', rootTxHash],
+        ] as const) {
+          const confirmed = await provider.getConfirmedTx(txHash);
+          steps.push({
+            step: label,
+            txHash,
+            feeLovelace: confirmed?.fee ?? '0',
+            slot: confirmed?.slot,
+            block: confirmed?.block,
+          });
+        }
+      } finally {
+        await apiServer.close();
+        store.close();
+      }
+
       await waitForMissionToken(provider, script.scriptAddress, childUnit, false);
+      await waitForMissionToken(provider, script.scriptAddress, rootUnit, false);
       expect(
-        sumLovelace(await provider.listAddressUtxos(childReturnAddress)) - ownerBeforeChildClose,
-        "the whole child balance returned to the datum's owner_return_address",
-      ).toBe(BigInt(childUtxoAfterRootClose.lovelace));
+        sumLovelace(await provider.listAddressUtxos(rootReturnAddress)) - ownerBeforeCascade,
+        "both child and root balances returned in full to the datum's owner_return_address",
+      ).toBe(BigInt(childUtxo2.lovelace) + BigInt(rootUtxoBeforeClose.lovelace));
 
       // ── Final accounting: no mission of this journey is left on-chain. ──
       const scriptUtxos = await provider.listAddressUtxos(script.scriptAddress);
@@ -977,8 +1003,8 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         'Pay(root)',
         'Delegate',
         'Pay(child)',
-        'Close(root)',
         'Close(child)',
+        'Close(root)',
       ]);
       const totalFees = steps.reduce((acc, s) => acc + BigInt(s.feeLovelace), 0n);
       expect(totalFees, 'the sponsor paid every fee').toBeGreaterThan(0n);

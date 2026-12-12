@@ -152,7 +152,8 @@ En el panel **Financial Exposure & Operations Log**:
 
 ### 6. Cerrar la Misión Raíz
 1. En la tarjeta `Root` (`A`), pulsa **Close**.
-2. Confirma que la misión raíz pasa a estado **`CLOSED`** mientras las sub-misiones hijas/nietas que aún tenían saldo siguen en estado **`ACTIVE`** y pueden consultarse en el árbol.
+2. En `94a9a9b` la raíz pasa a `CLOSED` y las hijas y nietas siguen activas. Registrá este resultado como AL-10 pendiente.
+3. Tras restaurar la cascada, repetir con un árbol nuevo. Con una sola solicitud, verificar primero las hojas y al final la raíz. Comprobar hash, devolución y revocación por misión. Al cerrar una rama intermedia, las demás deben seguir operativas. Ver [ADR-003 §2.2](adr/ADR-003-autocierre-de-mision.md).
 
 ---
 

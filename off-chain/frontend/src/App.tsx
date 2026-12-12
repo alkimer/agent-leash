@@ -1132,15 +1132,24 @@ export function App() {
 
   const handleCloseMission = async (mission: MissionView, mode: CloseMode = 'sponsored') => {
     const missionLabelText = mission.name || truncateMiddle(mission.id, 8, 6);
-    // ADR-003 §2.2: a close affects exactly one mission. Sub-missions stay
-    // ACTIVE with their budget, token and credential, and must be closed one by
-    // one. Say it before the user confirms.
-    const activeChildren = missions.filter(
-      (m) => m.parentId === mission.id && m.status === 'ACTIVE',
-    );
+    // ADR-003 §2.2 (AL-10): closing a mission automatically cascades to all pending
+    // descendants in its branch, from leaves up to this mission (one tx per node).
+    const pendingDescendants: MissionView[] = [];
+    const queue: string[] = [mission.id];
+    const seen = new Set<string>([mission.id]);
+    while (queue.length > 0) {
+      const parentId = queue.shift()!;
+      for (const m of missions) {
+        if (m.parentId === parentId && !seen.has(m.id)) {
+          seen.add(m.id);
+          if (m.status !== 'CLOSED') pendingDescendants.push(m);
+          queue.push(m.id);
+        }
+      }
+    }
     const childWarning =
-      activeChildren.length > 0
-        ? `Esta misión tiene ${activeChildren.length} submisión(es) ACTIVAS. Cerrarla NO las cierra: siguen activas con su saldo, token y credencial, y hay que cerrarlas por separado.\n\n`
+      pendingDescendants.length > 0
+        ? `Esta misión tiene ${pendingDescendants.length} submisión(es) pendiente(s) en su rama. Al cerrarla, el servicio cerrará automáticamente toda la rama de abajo hacia arriba (una transacción por nodo) y devolverá cada remanente a la Treasury del cliente.\n\n`
         : '';
     const confirmText = `${childWarning}¿Cerrar "${missionLabelText}" (${mode})? El remanente vuelve a la Treasury del cliente (owner_return_address).`;
     if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
@@ -1158,17 +1167,22 @@ export function App() {
         operationId: newOperationId(),
         mode,
       });
-      // AL-30: a close is only done when CONFIRMED.
+      // AL-30 / AL-10: a close is only done when CONFIRMED across the whole branch.
       const outcome = classifyPaymentState(op.paymentState);
       const label = mission.name || truncateMiddle(mission.id, 8, 6);
+      const cascade = op.result?.cascade;
+      const cascadeText =
+        cascade && cascade.totalNodes > 1
+          ? ` (${cascade.completedNodes}/${cascade.totalNodes} nodos cerrados${cascade.pendingNodes > 0 ? `, ${cascade.pendingNodes} pendiente(s)` : ''})`
+          : '';
       setBanner({
         kind: bannerKindFor(outcome),
         text:
           outcome === 'CONFIRMED'
-            ? `Cierre (${mode}) confirmado para ${label} · operationId ${op.operationId}`
+            ? `Cierre (${mode}) confirmado para ${label}${cascadeText} · operationId ${op.operationId}`
             : outcome === 'FAILED'
-              ? `El cierre (${mode}) de ${label} falló (${op.paymentState}) · operationId ${op.operationId}${op.error?.message ? ` · ${op.error.message}` : ''}`
-              : `Cierre (${mode}) de ${label} sin confirmar (${op.paymentState}) · operationId ${op.operationId}. Consultá el estado; no repitas el cierre.`,
+              ? `El cierre (${mode}) de ${label} falló (${op.paymentState})${cascadeText} · operationId ${op.operationId}${op.error?.message ? ` · ${op.error.message}` : ''}`
+              : `Cierre (${mode}) de ${label} sin confirmar (${op.paymentState})${cascadeText} · operationId ${op.operationId}. Consultá el estado y conciliá antes de reintentar.`,
       });
       await refreshAll();
     } catch (err) {

@@ -204,11 +204,67 @@ export type OperationIntent = {
   recordedAt: string;
 };
 
+/** Status of an individual mission node within a cascading close (AL-10 / ADR-003 §2.2). */
+export type CascadeNodeStatus = 'PENDING' | 'CONFIRMED' | 'UNKNOWN' | 'FAILED' | 'ALREADY_CLOSED';
+
+/** Fine-grained persistent phase of a node within an async close cascade. */
+export type CascadeNodePhase =
+  | 'PENDING'
+  | 'PREPARING'
+  | 'WAITING_INPUTS'
+  | 'SIGNED'
+  | 'SUBMITTING'
+  | 'VERIFYING'
+  | 'NEEDS_REVIEW'
+  | 'CONFIRMED'
+  | 'FAILED';
+
+/** Aggregate lifecycle phase of a persistent close cascade. */
+export type CascadeAggregatePhase =
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'WAITING'
+  | 'NEEDS_REVIEW'
+  | 'CONFIRMED'
+  | 'FAILED';
+
+/** Per-node outcome recorded inside a close operation's cascade progress. */
+export type CascadeNodeProgress = {
+  missionId: MissionId;
+  depth: number;
+  parentId: MissionId | null;
+  operationId: string;
+  status: CascadeNodeStatus;
+  phase?: CascadeNodePhase;
+  txHash?: string;
+  returnedLovelace?: Lovelace;
+  feeLovelace?: Lovelace;
+  reason?: string;
+  attemptCount?: number;
+  nextCheckAt?: string;
+};
+
+/** Aggregated branch progress for a cascading close from leaves up to the target mission. */
+export type CascadeProgress = {
+  cascadeId?: string;
+  targetMissionId: MissionId;
+  phase?: CascadeAggregatePhase;
+  totalNodes: number;
+  completedNodes: number;
+  pendingNodes: number;
+  blockingMissionId?: MissionId;
+  blockingTxHash?: string;
+  lastReason?: string;
+  nextCheckAt?: string;
+  nodes: CascadeNodeProgress[];
+};
+
 /** Human-readable outcome plus the machine-readable intent/reconciliation of an operation. */
 export type OperationResult = {
   message: string;
   intent?: OperationIntent;
   reconciliation?: OperationReconciliation;
+  cascade?: CascadeProgress;
 };
 
 /** Tracked state-changing operation with idempotency and payment/service lifecycle. */

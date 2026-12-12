@@ -199,12 +199,13 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
   );
 
   // ADR-003 §2.1-§2.3 (amends ADR-002 §2.1/§2.4): a TOKEN_MISSION may close ITS OWN mission —
-  // that is the agent's autonomy — and nothing else. The scope of a close is exactly one mission
-  // (§2.2) and the remainder always returns to the client Treasury (`owner_return_address`); the
-  // agent decides *when* its mission ends, never *where* the money goes.
+  // that is the agent's autonomy — and nothing else directly. When accepted, the service closes
+  // any pending descendants of that branch from leaves up to the target (§2.2), returning each
+  // node's remainder to the client Treasury (`owner_return_address`, §2.3); the agent decides
+  // *when* its mission ends, never *where* the money goes.
   server.tool(
     'close_mission',
-    'Close ONE mission on-chain: the remaining ADA returns to the client Treasury (owner_return_address, fixed by the protocol — you cannot redirect it) and that mission TOKEN_MISSION is revoked. Scope is exactly this mission: child missions you delegated stay ACTIVE with their own budget and token, and the client closes them individually. A TOKEN_MISSION may only close its own mission.',
+    'Close a mission and automatically cascade-close all pending descendants in its branch (leaves first, one transaction per node). Each node remaining ADA returns to the client Treasury (owner_return_address, fixed by the protocol — you cannot redirect it) and each closed node TOKEN_MISSION is revoked. Parent, sibling, and other root missions stay active. A TOKEN_MISSION may only specify its own mission as target.',
     {
       missionId: MissionIdSchema.optional(),
       operationId: OperationIdSchema.optional(),

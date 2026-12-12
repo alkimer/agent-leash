@@ -1,7 +1,7 @@
 # ADR-003 — Autocierre de misión por el agente
 
 **Fecha:** 12/12/2026
-**Estado:** Aceptado.
+**Estado:** Autocierre aceptado e implementado. Cascada automática requerida por el equipo y pendiente de restaurar tras `85f95b7` (AL-10).
 **Enmienda:** [`ADR-002`](ADR-002-tokens-por-mision.md) §2.1 y §2.4.
 **Origen:** aclaración de intención de diseño del equipo, a raíz del hallazgo AL-04 de la auditoría integral del 12/12/2026.
 
@@ -23,7 +23,7 @@ Lo que ADR-002 describe no es, por lo tanto, la política deseada. La divergenci
 
 Se agrega `close` a las capacidades del `TOKEN_MISSION` de ADR-002 §2.1, y `close_mission` al conjunto de herramientas MCP del `TOKEN_MISSION` de ADR-002 §2.4.
 
-Principales autorizados para cerrar la misión `M`:
+La tabla determina quién puede indicar `M` como objetivo directo. El efecto de esa solicitud se define en §2.2.
 
 | Principal | Puede cerrar `M` |
 |---|---|
@@ -34,15 +34,20 @@ Principales autorizados para cerrar la misión `M`:
 | Token de agente legado | Solo si `M` le está explícitamente asignada |
 | Anónimo | No |
 
-### 2.2. El alcance de un cierre es exactamente una misión
+### 2.2. Una solicitud sobre M cierra automáticamente su rama
 
-Un cierre afecta **una sola** misión. No recorre descendientes. Cerrar una misión raíz **no** cierra sus hijas: conservan estado `ACTIVE`, saldo, token y credencial, y siguen siendo cerrables individualmente.
+**Decisión de producto del 12/12.** Cuando el servicio acepta el cierre de M, debe cerrar todos sus descendientes pendientes, desde las hojas hasta M. Rige también para el autocierre del agente. No se requiere otra orden del cliente. Una hoja solo se cierra a sí misma.
 
-Esto es coherente con el contrato: `on-chain/lib/mission/accounting.ak` admite un solo input de misión por transición, de modo que un cierre de rama nunca sería una operación atómica sino una serie de transacciones, susceptible de quedar a medias. El cierre en cascada implícito que existía en `api/app.ts` y `api/real-engine.ts` se retira.
+Si A delegó en B y C, y B delegó en D, el token de B puede pedir el cierre de B. El servicio cierra D y luego B. A y C conservan fondos y permisos. El mismo token no puede indicar D directamente. Al solicitar el cierre de A se procesan las dos ramas completas.
 
-**Implicación que debe quedar visible al usuario:** si un agente cierra su misión, las submisiones que haya delegado siguen vivas con su presupuesto. El cliente las recupera cerrándolas individualmente. La API y la ayuda de MCP deben decirlo explícitamente.
+**Estado comprobado.** La versión `f0f46c9` recorría los descendientes. El commit `85f95b7` retiró la cascada y cambió sus pruebas. En `94a9a9b` el servicio todavía deja activas las hijas al cerrar el padre. Esta aclaración sustituye la decisión anterior de mantenerlas activas.
 
-El autocierre de árbol y el cierre masivo quedan como decisiones futuras separadas. No se implementan.
+**Ejecución pendiente (AL-10)**
+
+- El servicio obtiene la rama de relaciones verificadas de la misma organización y raíz. La solicitud no puede aportar una lista de misiones ni elegir destinatarios. El recorrido no concede al agente acceso directo a las credenciales ni a los fondos de las hijas.
+- Cada `Close` en cadena procesa una misión. El servicio debe coordinar varias transacciones y mostrar progreso por nodo en REST, MCP y panel. Una transacción directa de recuperación sobre M solo cierra M.
+- Evitar pagos y delegaciones concurrentes en la rama durante el cierre. Guardar el progreso y conciliar resultados inciertos antes de reintentar. Si se interrumpe el recorrido, conservar lo confirmado y reanudar lo pendiente sin duplicar envíos. Confirmar cada padre después de sus descendientes.
+- Aplicar §2.3 y §2.4 por nodo. Solo declarar la rama cerrada cuando se hayan confirmado todos sus cierres.
 
 ### 2.3. El agente no controla el destino de los fondos
 
@@ -56,9 +61,9 @@ Ningún principal con `TOKEN_MISSION` puede alterar ese destino, el monto devuel
 
 La garantía **no depende de la API**: la impone el validador, y resiste a quien evada la API y arme la transacción a mano.
 
-- `on-chain/lib/mission/accounting.ak:367–381` exige que exista exactamente un output cuya dirección sea el `owner_return_address` **leído del datum del input autenticado**, con `lovelace >= in_lovelace`. La transacción **no tiene ningún parámetro de destino**. El único otro output admitido es un cambio ADA-only al `fee_sponsor_address` (`accounting.ak:102–112`), dirección que `policy.ak:85–87` fija a la clave del owner al crear y `policy.ak:113` hereda sin cambios en cada hija.
+- `on-chain/lib/mission/accounting.ak:367–381` exige que exista exactamente un output cuya dirección sea el `owner_return_address` **leído del datum del input autenticado**, con `lovelace >= in_lovelace`. La transacción **no tiene ningún parámetro de destino**. El único otro output admitido es un cambio ADA-only al `fee_sponsor_address` (`accounting.ak:102–112`), distinta del retorno al propietario. El datum fija ambas direcciones al crear la raíz y cada hija las hereda sin cambios (`policy.ak:85–87,113`).
 - `accounting.ak:40–62` exige que el UTxO de misión lleve exactamente un token cuyo nombre sea el `mission_id` de su propio datum, y `accounting.ak:89` admite un solo input de misión por transición. Por eso el token de una misión **no puede** gastar el UTxO de otra.
-- `Close` exige **cero** outputs de misión (`accounting.ak:378`), de modo que padre e hija nunca pueden entrar en la misma transacción. `parent_id` y `root_id` son etiquetas inertes que ninguna regla del validador lee: cerrar la raíz **no puede** afectar a las hijas ni siquiera intencionalmente.
+- `Close` exige **cero** outputs de misión (`accounting.ak:378`). La regla de un único input de misión impide cerrar padre e hija en una misma transacción. El validador no recorre el árbol.
 
 Pruebas que lo fijan: `close_fails_when_remainder_is_redirected`, `close_fails_when_remainder_is_split_with_a_third_party`, `close_fails_with_parent_and_child_in_one_transaction`.
 
@@ -66,13 +71,13 @@ Pruebas que lo fijan: `close_fails_when_remainder_is_redirected`, `close_fails_w
 
 `on-chain/validators/mission.ak:143–146` exige para `Close` **únicamente la firma de `owner_pkh`**. La clave de la misión **no puede cerrar en cadena por sí sola** (prueba: `close_by_agent_key_alone_is_rejected_on_chain`).
 
-Por lo tanto el autocierre de §2.1 es una **capacidad de la API**: cuando el token de misión pide el cierre, el servicio custodio firma con la Treasury del cliente. Los tres principales autorizados firman en cadena con la misma clave de owner. Esto no debilita la garantía — el destino sigue siendo inmutable — pero hay que decirlo con precisión: **la autonomía del agente para cerrar es una concesión del custodio, no una facultad on-chain**. En un modelo futuro no custodial, el autocierre requeriría un diseño distinto (por ejemplo, una condición de cierre verificable por el validador).
+Por lo tanto el autocierre de §2.1 es una **capacidad de la API**: cuando el token de misión pide el cierre, el servicio custodio firma con la Treasury del cliente. La clave de firma del propietario es la misma para todos los solicitantes autorizados de esa misión. Esto no debilita la garantía — el destino sigue siendo inmutable — pero hay que decirlo con precisión: **la autonomía del agente para cerrar es una concesión del custodio, no una facultad on-chain**. En un modelo futuro no custodial, el autocierre requeriría un diseño distinto (por ejemplo, una condición de cierre verificable por el validador).
 
 La firma del Sponsor **no** se exige en `Close` (prueba: `close_succeeds_without_sponsor_signature`). Es una decisión registrada, no una omisión: en las rutas de gasto el rol del Sponsor es económico, y exigir su firma le daría veto sobre cada pago del agente.
 
 ### 2.4. Revocación posterior al cierre
 
-Al confirmarse el cierre se revocan el token y los permisos **de esa misión, y solo de esa misión**, conforme a ADR-002 §2.5.
+Por cada cierre confirmado, revocar el `TOKEN_MISSION` y los permisos de la misión correspondiente (ADR-002 §2.5). Aplicar la regla a cada nodo de la rama sin revocar credenciales de otras ramas.
 
 La revocación exige **evidencia** del cierre: la quema del token de misión y el retorno de los fondos. La ausencia de información del indexador (`MISSION_NOT_FOUND`, `MISSION_NOT_ACTIVE`, un 404 aislado) **no** es prueba de cierre y no habilita marcar `CLOSED` ni revocar.
 
@@ -81,8 +86,8 @@ La revocación exige **evidencia** del cierre: la quema del token de misión y e
 | Componente del hallazgo | Clasificación revisada |
 |---|---|
 | ADR-002 §2.1 y §2.4 contradicen la implementación del autocierre | Inconsistencia documental · P2 · resuelta por este ADR |
-| Las pruebas sostienen expectativas opuestas entre sí (`src/api/orgs.test.ts` exige 403, `tests/integration/mcp.test.ts` exige el autocierre) | Defecto de la suite · P1 · se alinea con este ADR |
-| El alcance del cierre recorre descendientes de forma no atómica y marca `CLOSED` sin evidencia | Defecto de fiabilidad · P1 · AL-10, se corrige |
+| En la base, `orgs.test.ts` exigía 403 y MCP exigía autocierre | Pruebas alineadas sobre el permiso propio. Mantener esa garantía al restaurar la cascada |
+| La cascada original podía marcar cierres sin evidencia y se retiró en `85f95b7` | AL-10 · P1/A abierto. Restaurarla con confirmación y reanudación por nodo |
 | ¿Puede un `TOKEN_MISSION` cerrar una misión ajena? | Riesgo de autorización · **P0 si no está verificado** · exige prueba adversarial |
 | ¿Puede un `TOKEN_MISSION` desviar el remanente? | Riesgo financiero · **P0 si no está verificado** · exige prueba adversarial y la garantía de §2.3 |
 
@@ -94,11 +99,11 @@ Pruebas adversariales obligatorias, además de la prueba positiva de autocierre:
 
 1. El `TOKEN_MISSION` de `M` intenta cerrar otra misión de la misma organización → denegado.
 2. Intenta cerrar su misión padre → denegado.
-3. Intenta cerrar una de sus hijas → denegado.
+3. Indica directamente a una de sus hijas como objetivo → denegado.
 4. Intenta cerrar una misión de otra organización → denegado.
 5. Intenta cerrar `M` indicando otro destino para el remanente → el destino del protocolo prevalece, o la solicitud se rechaza.
 6. Tras el cierre confirmado, el token revocado de `M` intenta pagar → denegado.
-7. Autocierre de `M` con hijas delegadas → las hijas quedan `ACTIVE` con su saldo intacto.
+7. Autocierre de `M` con hijas y nietas → el servicio cierra toda la rama. Verificar quema, retorno fijo y revocación por nodo. Repetir desde una rama intermedia y comprobar que ancestros, hermanas y otras raíces permanecen intactos. Esta expectativa reemplaza la de hijas activas de `94a9a9b`.
 
 Ninguna solicitud denegada debe alcanzar un signer.
 
@@ -107,4 +112,4 @@ Ninguna solicitud denegada debe alcanzar un signer.
 - Se preserva la autonomía del agente, que es el diferencial del producto ante el jurado.
 - Hay que mantener coherencia simultánea entre contrato, API REST, servidor MCP, frontend, pruebas y esta documentación.
 - El cliente conserva el control efectivo: el destino de los fondos es inmutable para el agente, y el cliente puede revocar o rotar el `TOKEN_MISSION` en cualquier momento (ADR-002 §2.5).
-- Queda pendiente para una decisión futura si el cierre de una misión debe bloquear nuevas delegaciones desde ella mientras está en curso.
+- La aceptación de AL-10 exige probar un corte intermedio y su reanudación, datos de cadena incompletos y delegación concurrente. La suite de `94a9a9b` aún comprueba la política anterior en el caso 7.

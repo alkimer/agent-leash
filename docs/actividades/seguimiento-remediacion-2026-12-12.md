@@ -57,10 +57,21 @@ queda sin correr en la compuerta completa. El dashboard aporta 27 pruebas más e
 | RT-16 · URL y SHA en el formulario | **Bloqueado · depende del equipo** | `origin/main` está en `517a5cb`; el trabajo de remediación **no está publicado**. `git push --dry-run` falla: *«Invalid username or token»*. **Hace falta un token de GitHub o que el equipo publique.** |
 | RT-17 · pitch de rentabilidad | **Redactado · pendiente de revisión del equipo** | `docs/pitch/PITCH.md`. Etiqueta cada afirmación como medida / auditada / supuesta / hipótesis, y declara explícitamente que no hay clientes, ingresos ni cartas de intención. Base de costos **medida** en preprod: ≈0,59–0,60 tADA por CreateRoot/Pay/Close y ≈0,97–1,09 tADA por Delegate de 3–4 hijas |
 
+## Aclaración posterior al corte · AL-10 reabierto (P1/A)
+
+El equipo confirmó el cierre automático de toda la rama, incluido el autocierre. [ADR-003 §2.2](../adr/ADR-003-autocierre-de-mision.md) reemplaza el punto 2 del corte original. **En `94a9a9b` la cascada sigue ausente.** El agente solo puede indicar su propia misión. El servicio debe cerrar antes a sus descendientes, con una transacción y una confirmación por nodo.
+
+| Revisión independiente en memoria, desde `off-chain/` | Resultado |
+|---|---|
+| `f0f46c9` en copia temporal · `CHAIN_MODE=memory INDEXER_URL= ./node_modules/.bin/vitest run src/api/api.test.ts -t "cascade-closes all active descendants"` | Pasó la prueba de raíz y dos hijas cerradas. El recorrido recursivo se comprobó en el código. Ese caso no incluía nietas. |
+| `94a9a9b` · `CHAIN_MODE=memory INDEXER_URL= ./node_modules/.bin/vitest run src/api/api.test.ts tests/security/authorization.test.ts -t "T03\|T04\|T10\|closes only the target"` | Pasaron las 15 seleccionadas. Una prueba confirma que una hija puede pagar tras cerrar la raíz. |
+
+`85f95b7` retiró el recorrido de `api/app.ts` y `api/real-engine.ts` e invirtió la prueba. La evidencia histórica de T22 registra dos cierres construidos por separado. Falta demostrar que una sola solicitud al servicio procesa toda la rama, incluida la recuperación tras fallos parciales. Esta revisión no volvió a ejecutar Yaci.
+
 ## Decisiones tomadas en este corte
 
 1. **ADR-003 (nuevo).** El autocierre de una misión por su propio token es una **decisión de diseño intencional**, aclarada por el equipo. AL-04 se reclasificó: la contradicción con ADR-002 era **documental (P2)**; lo que seguía siendo P0 hasta probarse era el aislamiento entre misiones y la inmutabilidad del destino del remanente. ADR-002 quedó enmendado con referencias cruzadas, no reescrito.
-2. **Alcance de un cierre: exactamente una misión.** La cascada se retiró porque el contrato admite un solo input de misión por transición, de modo que nunca fue atómica.
+2. **Decisión histórica sustituida por la aclaración anterior.** Se retiró la cascada y se dejó el cierre individual. El límite del contrato obliga a usar varias transacciones para una rama.
 3. **Alcance recortado para la entrega.** `purchase`/x402 y la consolidación de Treasury quedan fuera del catálogo MCP y con sus rutas REST reservadas al administrador.
 4. **Tres etiquetas de red** (`memory`, `yaci`, `preprod`), con fallo cerrado ante un valor desconocido. Mainnet prohibido.
 
@@ -95,13 +106,13 @@ Hallazgo surgido de la medición de exUnits del frente Contrato, con los límite
 
 **Causas de fondo, registradas como trabajo on-chain posterior a la entrega** (requieren tocar el validador y por lo tanto redeployar): `validate_delegate` se evalúa completo dos veces, una por `Spend` y otra por `Mint` (ratio medido 2,01x), y `child_narrows` es cuadrático en el tamaño de la allowlist.
 
-## La garantía del autocierre quedó probada on-chain
+## El validador protege el destino del remanente
 
-Era la pregunta abierta más importante tras la aclaración del equipo sobre AL-04, y la respuesta es la fuerte: **la impone el validador, no la API**.
+El contrato controla el destino y la firma de cada cierre. La API autoriza el autocierre y debe coordinar la cascada.
 
 - `accounting.ak:367–381` exige exactamente un output a la dirección `owner_return_address` **leída del datum del input autenticado**, con `lovelace >= in_lovelace`. La transacción **no tiene parámetro de destino**.
 - `accounting.ak:40–62` exige que el UTxO lleve un token cuyo nombre sea el `mission_id` de su propio datum, y `:89` admite un solo input de misión: el token de una misión no puede gastar el UTxO de otra.
-- `Close` exige **cero** outputs de misión (`:378`): padre e hija nunca entran en la misma transacción, así que cerrar la raíz no puede afectar a las hijas.
+- `Close` exige cero outputs de misión (`:378`). La regla de un único input de misión impide cerrar padre e hija en la misma transacción.
 
 **Precisión que hubo que registrar:** on-chain `Close` exige **solo la firma de `owner_pkh`** (`mission.ak:143–146`). El autocierre es por lo tanto una **capacidad de la API** —el custodio firma con la Treasury del cliente—, no una facultad on-chain del agente. No debilita la garantía del destino, pero hay que decirlo con precisión y está en ADR-003.
 

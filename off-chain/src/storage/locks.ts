@@ -15,7 +15,11 @@ export const DEFAULT_LOCK_LEASE_MS = 10 * 60_000;
  * Payment states of an operation whose transaction may still be on chain. Their locked inputs
  * are NEVER reclaimed: releasing them could let a second transaction spend the same input.
  */
-export const UNCERTAIN_PAYMENT_STATES: ReadonlySet<string> = new Set(['SUBMITTED', 'UNKNOWN']);
+export const UNCERTAIN_PAYMENT_STATES: ReadonlySet<string> = new Set([
+  'SIGNED',
+  'SUBMITTED',
+  'UNKNOWN',
+]);
 
 /** Payment states that can no longer produce a transaction, so their locks are safe to drop. */
 export const SETTLED_PAYMENT_STATES: ReadonlySet<string> = new Set([
@@ -313,4 +317,82 @@ export function listLocks(db: SqliteDatabase): LockRecord[] {
     )
     .all() as LockRow[];
   return rows.map(rowToRecord);
+}
+
+/**
+ * Extend the lease of a lock already held by `operationId`. Returns false if the lock was lost.
+ */
+export function renewLock(
+  db: SqliteDatabase,
+  lockKey: string,
+  operationId: string,
+  options: AcquireLockOptions = {},
+): boolean {
+  const nowMs = options.nowMs ?? Date.now();
+  const leaseMs = options.leaseMs ?? DEFAULT_LOCK_LEASE_MS;
+  const expiresAt = leaseMs > 0 ? new Date(nowMs + leaseMs).toISOString() : null;
+  const info = db
+    .prepare(`UPDATE utxo_locks SET expires_at = ? WHERE lock_key = ? AND operation_id = ?`)
+    .run(expiresAt, lockKey, operationId);
+  return info.changes > 0;
+}
+
+/**
+ * Atomically transfer or assign a lock from `fromOperationId` (when held by it, or vacant) to
+ * `toOperationId`. Used when pausing a node on an uncertain/sub-operation without releasing gaps.
+ */
+export function transferLock(
+  db: SqliteDatabase,
+  lockKey: string,
+  fromOperationId: string,
+  toOperationId: string,
+  kind?: LockKind,
+  options: AcquireLockOptions = {},
+): Result<LockRecord> {
+  const nowMs = options.nowMs ?? Date.now();
+  const leaseMs = options.leaseMs ?? DEFAULT_LOCK_LEASE_MS;
+  const lockedAt = new Date(nowMs).toISOString();
+  const expiresAt = leaseMs > 0 ? new Date(nowMs + leaseMs).toISOString() : null;
+  const scope = kind ?? inferKind(lockKey);
+
+  const txn = db.transaction((): Result<LockRecord> => {
+    const existing = db
+      .prepare(
+        `SELECT lock_key, operation_id, locked_at, expires_at, kind FROM utxo_locks WHERE lock_key = ?`,
+      )
+      .get(lockKey) as LockRow | undefined;
+
+    if (!existing) {
+      db.prepare(
+        `INSERT INTO utxo_locks (lock_key, operation_id, locked_at, expires_at, kind)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run(lockKey, toOperationId, lockedAt, expiresAt, scope);
+      return ok({ lockKey, operationId: toOperationId, lockedAt, expiresAt, kind: scope });
+    }
+
+    if (
+      existing.operation_id === toOperationId ||
+      existing.operation_id === fromOperationId ||
+      isStealable(db, existing, nowMs)
+    ) {
+      db.prepare(
+        `UPDATE utxo_locks SET operation_id = ?, locked_at = ?, expires_at = ?, kind = ?
+         WHERE lock_key = ?`,
+      ).run(toOperationId, lockedAt, expiresAt, scope, lockKey);
+      return ok({
+        lockKey,
+        operationId: toOperationId,
+        lockedAt,
+        expiresAt,
+        kind: scope,
+      });
+    }
+
+    return errCode(
+      resolveLockErrorCode(lockKey, scope),
+      `Resource "${lockKey}" is currently locked by operation "${existing.operation_id}".`,
+    );
+  });
+
+  return txn();
 }

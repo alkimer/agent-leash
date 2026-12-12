@@ -134,20 +134,22 @@ const ROUTE_RULES: readonly RouteRule[] = [
   { methods: ['GET'], path: '/missions/:id', roles: SCOPED_WORKERS, missionParam: 'id' },
   { methods: ['POST'], path: '/missions/:id/pay', roles: SCOPED_WORKERS, missionParam: 'id' },
   { methods: ['POST'], path: '/missions/:id/delegate', roles: SCOPED_WORKERS, missionParam: 'id' },
-  // Decision 1 revised (12/12/2026): a close affects EXACTLY ONE mission and may be ordered by
-  // the owning client, an authenticated admin, or the mission's own token (self-close, agent
-  // autonomy). The `missionParam` scope check below is what makes it safe: a mission token that
-  // targets any other mission — parent, child, sibling or foreign org — is refused here, before
-  // any wallet is resolved or any key is derived.
+  // ADR-003 §2.1 & §2.2 (AL-10): a close may be ordered by the owning client, an authenticated
+  // admin, or the mission's own token (self-close, agent autonomy). The `missionParam` scope
+  // check refuses any mission token targeting a parent, child, sibling, or foreign org before any
+  // wallet is resolved or key derived. When accepted, the service closes all pending descendants
+  // of that branch from leaves up to the target mission.
   { methods: ['POST'], path: '/missions/:id/close', roles: SCOPED_WORKERS, missionParam: 'id' },
+  { methods: ['POST'], path: '/missions/:id/reconcile', roles: CLIENT, missionParam: 'id' },
   { methods: ['POST'], path: '/missions/:id/token', roles: CLIENT, missionParam: 'id' },
   { methods: ['POST'], path: '/missions/:id/token/revoke', roles: CLIENT, missionParam: 'id' },
   { methods: ['POST'], path: '/missions/:id/purchase', roles: ADMIN_ONLY, missionParam: 'id' },
 
-  // --- reads ----------------------------------------------------------------
+  // --- reads & reconciliation -----------------------------------------------
   { methods: ['GET'], path: '/exposure', roles: SCOPED_WORKERS },
   { methods: ['GET'], path: '/operations', roles: SCOPED_WORKERS },
   { methods: ['GET'], path: '/operations/:operationId', roles: SCOPED_WORKERS },
+  { methods: ['POST'], path: '/operations/:operationId/reconcile', roles: CLIENT },
   { methods: ['GET'], path: '/providers', roles: SCOPED_WORKERS },
 
   // --- providers (operator catalogue) ---------------------------------------

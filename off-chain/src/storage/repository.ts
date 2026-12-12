@@ -4,7 +4,12 @@ import type { MissionStorePort } from '../shared/ports.js';
 import type {
   Address,
   ApiError,
+  CascadeAggregatePhase,
+  CascadeNodePhase,
+  CascadeNodeProgress,
+  CascadeProgress,
   Cip20Metadata,
+  CloseMode,
   KeyHash,
   Lovelace,
   MissionId,
@@ -12,7 +17,9 @@ import type {
   MissionView,
   Network,
   Operation,
+  OperationIntent,
   OperationKind,
+  OutRef,
   PaymentState,
   Policy,
   Result,
@@ -31,11 +38,14 @@ import {
 } from './key-roots-crypto.js';
 import {
   acquireLock,
+  getLock,
   listLockedKeys,
   listLocks,
   reclaimLocks,
   releaseLock,
   releaseLocksForOperation,
+  renewLock,
+  transferLock,
   type AcquireLockOptions,
   type LockKind,
   type LockReclaimResult,
@@ -86,7 +96,7 @@ export interface OperationStatePatch {
   amount?: Lovelace;
   rail?: 'direct' | 'x402';
   result?: { message: string };
-  error?: ApiError;
+  error?: ApiError | null;
   preparedTxCbor?: string;
   orgId?: string;
   agentLabel?: string;
@@ -826,18 +836,26 @@ export class SqliteMissionStore implements MissionStorePort {
   async listActiveDescendants(missionId: MissionId): Promise<MissionView[]> {
     const rows = this.database
       .prepare(
-        `WITH RECURSIVE sub(id) AS (
-           SELECT id FROM missions WHERE parent_id = ?
+        `WITH RECURSIVE sub(id, lvl) AS (
+           SELECT id, 1 FROM missions WHERE parent_id = ?
            UNION ALL
-           SELECT m.id FROM missions m JOIN sub s ON m.parent_id = s.id
+           SELECT m.id, s.lvl + 1 FROM missions m JOIN sub s ON m.parent_id = s.id
+           WHERE s.lvl < 16
          )
          SELECT m.* FROM missions m
-         JOIN sub s ON m.id = s.id
-         WHERE m.status != 'CLOSED'
+         JOIN (SELECT DISTINCT id FROM sub) s ON m.id = s.id
+         WHERE m.status != 'CLOSED' AND m.id != ?
          ORDER BY m.depth DESC, m.observed_at DESC, m.id ASC`,
       )
-      .all(missionId) as MissionRow[];
-    return rows.map(rowToMission);
+      .all(missionId, missionId) as MissionRow[];
+    const seen = new Set<string>([missionId]);
+    const unique: MissionView[] = [];
+    for (const row of rows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      unique.push(rowToMission(row));
+    }
+    return unique;
   }
 
   async getOperation(operationId: string): Promise<StoredOperation | null> {
@@ -1097,6 +1115,7 @@ export class SqliteMissionStore implements MissionStorePort {
       }
 
       const updatedAt = patch.updatedAt ?? new Date().toISOString();
+      const clearError = patch.error === null;
 
       this.database
         .prepare(
@@ -1110,7 +1129,7 @@ export class SqliteMissionStore implements MissionStorePort {
             amount = COALESCE(@amount, amount),
             rail = COALESCE(@rail, rail),
             result_json = COALESCE(@result_json, result_json),
-            error_json = COALESCE(@error_json, error_json),
+            error_json = CASE WHEN @clear_error = 1 THEN NULL ELSE COALESCE(@error_json, error_json) END,
             prepared_tx_cbor = COALESCE(@prepared_tx_cbor, prepared_tx_cbor),
             org_id = COALESCE(@org_id, org_id),
             agent_label = COALESCE(@agent_label, agent_label),
@@ -1136,8 +1155,11 @@ export class SqliteMissionStore implements MissionStorePort {
           rail: patch.rail ?? null,
           result_json:
             patch.result !== undefined ? JSON.stringify(patch.result) : null,
+          clear_error: clearError ? 1 : 0,
           error_json:
-            patch.error !== undefined ? JSON.stringify(patch.error) : null,
+            patch.error !== undefined && patch.error !== null
+              ? JSON.stringify(patch.error)
+              : null,
           prepared_tx_cbor: patch.preparedTxCbor ?? null,
           org_id: patch.orgId ?? null,
           agent_label: patch.agentLabel ?? null,
@@ -1201,7 +1223,7 @@ export class SqliteMissionStore implements MissionStorePort {
 
   /**
    * AL-08 lease reconciliation: drop locks whose holder settled or whose lease expired, keep the
-   * ones whose transaction may still be on chain (SUBMITTED/UNKNOWN). Safe to call at startup.
+   * ones whose transaction may still be on chain (SIGNED/SUBMITTED/UNKNOWN). Safe to call at startup.
    */
   reclaimLocks(options: { nowMs?: number } = {}): LockReclaimResult {
     return reclaimLocks(this.database, { nowMs: options.nowMs ?? this.now() });
@@ -1210,6 +1232,34 @@ export class SqliteMissionStore implements MissionStorePort {
   /** Full lock records (key, holder, lease, scope) for diagnostics. */
   listLocks(): LockRecord[] {
     return listLocks(this.database);
+  }
+
+  getLock(lockKey: string): LockRecord | null {
+    return getLock(this.database, lockKey);
+  }
+
+  renewLock(
+    lockKey: string,
+    operationId: string,
+    options: AcquireLockOptions = {},
+  ): boolean {
+    return renewLock(this.database, lockKey, operationId, {
+      nowMs: options.nowMs ?? this.now(),
+      ...(options.leaseMs !== undefined ? { leaseMs: options.leaseMs } : {}),
+    });
+  }
+
+  transferLock(
+    lockKey: string,
+    fromOperationId: string,
+    toOperationId: string,
+    kind?: LockKind,
+    options: AcquireLockOptions = {},
+  ): Result<LockRecord> {
+    return transferLock(this.database, lockKey, fromOperationId, toOperationId, kind, {
+      nowMs: options.nowMs ?? this.now(),
+      ...(options.leaseMs !== undefined ? { leaseMs: options.leaseMs } : {}),
+    });
   }
 
   releaseLock(
@@ -2358,4 +2408,1133 @@ export class SqliteMissionStore implements MissionStorePort {
       .run(providerId);
     return info.changes > 0;
   }
+
+  // ------------------------------------------------------------------ Durable close cascades (AL-10)
+
+  private mapNodePhaseToStatus(phase: CascadeNodePhase): CascadeNodeProgress['status'] {
+    switch (phase) {
+      case 'CONFIRMED':
+        return 'CONFIRMED';
+      case 'FAILED':
+        return 'FAILED';
+      case 'NEEDS_REVIEW':
+      case 'WAITING_INPUTS':
+      case 'SIGNED':
+      case 'SUBMITTING':
+      case 'VERIFYING':
+        return 'UNKNOWN';
+      default:
+        return 'PENDING';
+    }
+  }
+
+  private buildCascadeProgressSync(cascadeId: string): {
+    cascade: CloseCascadeRecord;
+    nodes: CloseCascadeNodeRecord[];
+    progress: CascadeProgress;
+  } | null {
+    const cRow = this.database
+      .prepare(`SELECT * FROM close_cascades WHERE cascade_id = ?`)
+      .get(cascadeId) as CloseCascadeRow | undefined;
+    if (!cRow) return null;
+
+    const nRows = this.database
+      .prepare(
+        `SELECT * FROM close_cascade_nodes WHERE cascade_id = ? ORDER BY node_order ASC`,
+      )
+      .all(cascadeId) as CloseCascadeNodeRow[];
+
+    const nodes = nRows.map(rowToCloseCascadeNode);
+    const progressNodes: CascadeNodeProgress[] = nodes.map((n) => ({
+      missionId: n.missionId,
+      depth: n.depth,
+      parentId: n.parentId,
+      operationId: n.nodeOperationId,
+      status: this.mapNodePhaseToStatus(n.phase),
+      phase: n.phase,
+      ...(n.txHash ? { txHash: n.txHash } : {}),
+      ...(n.returnedLovelace ? { returnedLovelace: n.returnedLovelace } : {}),
+      ...(n.feeLovelace ? { feeLovelace: n.feeLovelace } : {}),
+      ...(n.lastReason ? { reason: n.lastReason } : {}),
+      ...(n.attemptCount > 0 ? { attemptCount: n.attemptCount } : {}),
+      ...(n.nextCheckAt ? { nextCheckAt: n.nextCheckAt } : {}),
+    }));
+
+    const completedNodes = nodes.filter((n) => n.phase === 'CONFIRMED').length;
+    const blockingNode = nodes.find((n) => n.phase !== 'CONFIRMED');
+    const cascade = rowToCloseCascade(cRow);
+
+    const progress: CascadeProgress = {
+      cascadeId: cascade.cascadeId,
+      targetMissionId: cascade.targetMissionId,
+      phase: cascade.phase,
+      totalNodes: nodes.length,
+      completedNodes,
+      pendingNodes: nodes.length - completedNodes,
+      ...(blockingNode ? { blockingMissionId: blockingNode.missionId } : {}),
+      ...(blockingNode?.txHash ? { blockingTxHash: blockingNode.txHash } : {}),
+      ...(cascade.lastReason ? { lastReason: cascade.lastReason } : {}),
+      ...(cascade.nextCheckAt ? { nextCheckAt: cascade.nextCheckAt } : {}),
+      nodes: progressNodes,
+    };
+
+    return { cascade, nodes, progress };
+  }
+
+  private syncLinkedOperationsSync(cascadeId: string, nowIso: string): void {
+    const built = this.buildCascadeProgressSync(cascadeId);
+    if (!built) return;
+    const { cascade, nodes, progress } = built;
+
+    const linkedIds = new Set<string>([cascadeId]);
+    const linkRows = this.database
+      .prepare(`SELECT operation_id FROM close_cascade_links WHERE cascade_id = ?`)
+      .all(cascadeId) as Array<{ operation_id: string }>;
+    for (const r of linkRows) linkedIds.add(r.operation_id);
+
+    const targetNode = nodes.find((n) => n.missionId === cascade.targetMissionId);
+    const childIds = nodes
+      .filter((n) => n.missionId !== cascade.targetMissionId)
+      .map((n) => n.missionId);
+
+    const isConfirmed = cascade.phase === 'CONFIRMED';
+    const isFailed = cascade.phase === 'FAILED';
+    const isPaused = cascade.phase === 'WAITING' || cascade.phase === 'NEEDS_REVIEW';
+    const blockingTxHash = progress.blockingTxHash ?? targetNode?.txHash ?? null;
+
+    const message = isConfirmed
+      ? progress.totalNodes > 1
+        ? `Cascade close confirmed (${progress.completedNodes}/${progress.totalNodes} missions closed).`
+        : `Mission close confirmed (${targetNode?.returnedLovelace ?? '0'} lovelace returned).`
+      : isFailed
+        ? `Cascade close stopped (${progress.completedNodes}/${progress.totalNodes} closed): ${cascade.lastReason ?? 'failed'}`
+        : isPaused
+          ? `Cascade close paused (${progress.completedNodes}/${progress.totalNodes} closed): ${cascade.lastReason ?? 'pending reconciliation'}. Reconcile pending operations before retrying.`
+          : `Cascade close in progress (${progress.completedNodes}/${progress.totalNodes} closed).`;
+
+    for (const opId of linkedIds) {
+      const existing = this.database
+        .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+        .get(opId) as OperationRow | undefined;
+      if (!existing) continue;
+      const existingResult = existing.result_json
+        ? (JSON.parse(existing.result_json) as Record<string, unknown>)
+        : {};
+      const nextResult: Record<string, unknown> = {
+        ...existingResult,
+        message,
+        cascade: progress,
+      };
+      if (isConfirmed) {
+        delete nextResult.reconciliation;
+        if (targetNode?.txHash && typeof nextResult.intent === 'object' && nextResult.intent) {
+          nextResult.intent = {
+            ...(nextResult.intent as Record<string, unknown>),
+            txHash: targetNode.txHash,
+          };
+        }
+      } else if (isPaused) {
+        nextResult.reconciliation = {
+          required: true,
+          autoRetryBlocked: true,
+          reason: cascade.lastReason ?? 'Pending verification',
+          observed: blockingTxHash ? 'PENDING' : 'NOT_OBSERVED',
+          lastCheckedAt: nowIso,
+        };
+      }
+
+      const nextPaymentState: PaymentState = isConfirmed
+        ? 'CONFIRMED'
+        : isFailed
+          ? 'FAILED'
+          : isPaused
+            ? 'UNKNOWN'
+            : existing.payment_state === 'CONFIRMED'
+              ? 'CONFIRMED'
+              : 'CREATED';
+
+      const nextError = isConfirmed
+        ? null
+        : isFailed || isPaused
+          ? JSON.stringify({
+              code: isFailed ? ErrorCodes.POLICY_VIOLATION : ErrorCodes.TX_STATUS_UNKNOWN,
+              message: cascade.lastReason ?? message,
+              retryable: isPaused,
+            })
+          : existing.error_json;
+
+      const finalTxHash = isConfirmed
+        ? (targetNode?.txHash ?? existing.tx_hash)
+        : existing.tx_hash;
+
+      this.database
+        .prepare(
+          `UPDATE operations SET
+            payment_state = ?,
+            child_ids_json = COALESCE(?, child_ids_json),
+            tx_hash = COALESCE(?, tx_hash),
+            result_json = ?,
+            error_json = ?,
+            updated_at = ?
+           WHERE operation_id = ?`,
+        )
+        .run(
+          nextPaymentState,
+          childIds.length > 0 ? JSON.stringify(childIds) : null,
+          finalTxHash,
+          JSON.stringify(nextResult),
+          nextError,
+          nowIso,
+          opId,
+        );
+    }
+  }
+
+  /**
+   * Create a new durable close cascade plan (from leaves up to target) or attach cleanly to an
+   * already active branch plan. Enforces single active cascade per `(network, mission_id)` in DB.
+   */
+  createOrResumeCloseCascade(input: {
+    cascadeId: string;
+    orgId: string;
+    network: Network;
+    targetMissionId: string;
+    closeMode: CloseMode;
+    actorId: string;
+    sponsorAddress?: Address;
+    details?: OperationDetails;
+    orderedNodes: MissionView[];
+    requestHash: string;
+  }): Result<{ cascade: CloseCascadeRecord; nodes: CloseCascadeNodeRecord[]; created: boolean; progress: CascadeProgress }> {
+    const txn = this.database.transaction(() => {
+      const nowIso = new Date(this.now()).toISOString();
+
+      // 1. Exact cascadeId replay or linked operation replay.
+      const linkRow = this.database
+        .prepare(`SELECT cascade_id FROM close_cascade_links WHERE operation_id = ?`)
+        .get(input.cascadeId) as { cascade_id: string } | undefined;
+      const existingById = this.database
+        .prepare(`SELECT * FROM close_cascades WHERE cascade_id = ?`)
+        .get(linkRow?.cascade_id ?? input.cascadeId) as CloseCascadeRow | undefined;
+
+      if (existingById) {
+        const built = this.buildCascadeProgressSync(existingById.cascade_id)!;
+        return ok({ ...built, created: false });
+      }
+
+      // 2. Check if targetMissionId (or any node in branch) is already in an active cascade.
+      for (const node of input.orderedNodes) {
+        const activeNode = this.database
+          .prepare(
+            `SELECT cn.cascade_id, cc.target_mission_id, cc.org_id, cc.close_mode
+             FROM close_cascade_nodes cn
+             JOIN close_cascades cc ON cc.cascade_id = cn.cascade_id
+             WHERE cn.network = ? AND cn.mission_id = ? AND cn.phase NOT IN ('CONFIRMED', 'FAILED')`,
+          )
+          .get(input.network, node.id) as
+          | { cascade_id: string; target_mission_id: string; org_id: string; close_mode: string }
+          | undefined;
+
+        if (activeNode) {
+          if (
+            activeNode.org_id !== input.orgId ||
+            activeNode.target_mission_id !== input.targetMissionId ||
+            activeNode.close_mode !== input.closeMode
+          ) {
+            return errCode(
+              ErrorCodes.UTXO_LOCKED,
+              `Mission '${node.id}' already belongs to active close cascade '${activeNode.cascade_id}'`,
+              true,
+            );
+          }
+
+          // Authorized compatible retry with a fresh UUID: link this operationId to the active cascade
+          // so both IDs reflect the same progress and recovery!
+          const childIds = input.orderedNodes
+            .filter((n) => n.id !== input.targetMissionId)
+            .map((n) => n.id);
+          const idem = this.ensureOperationSync(
+            input.actorId,
+            {
+              operationId: input.cascadeId,
+              orgId: input.orgId,
+              kind: 'CLOSE',
+              missionId: input.targetMissionId,
+              ...(childIds.length > 0 ? { childIds } : {}),
+              paymentState: 'CREATED',
+              serviceState: 'NOT_REQUESTED',
+              ...(input.details ? { details: input.details } : {}),
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+            input.requestHash,
+          );
+          if (!idem.ok) return idem;
+
+          this.database
+            .prepare(
+              `INSERT OR IGNORE INTO close_cascade_links (operation_id, cascade_id, created_at)
+               VALUES (?, ?, ?)`,
+            )
+            .run(input.cascadeId, activeNode.cascade_id, nowIso);
+          this.syncLinkedOperationsSync(activeNode.cascade_id, nowIso);
+          const built = this.buildCascadeProgressSync(activeNode.cascade_id)!;
+          return ok({ ...built, created: false });
+        }
+      }
+
+      // 3. Create new durable cascade plan + node rows + root operation + link.
+      const childIds = input.orderedNodes
+        .filter((n) => n.id !== input.targetMissionId)
+        .map((n) => n.id);
+      const idem = this.ensureOperationSync(
+        input.actorId,
+        {
+          operationId: input.cascadeId,
+          orgId: input.orgId,
+          kind: 'CLOSE',
+          missionId: input.targetMissionId,
+          ...(childIds.length > 0 ? { childIds } : {}),
+          paymentState: 'CREATED',
+          serviceState: 'NOT_REQUESTED',
+          ...(input.details ? { details: input.details } : {}),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        input.requestHash,
+      );
+      if (!idem.ok) return idem;
+
+      this.database
+        .prepare(
+          `INSERT INTO close_cascades (
+            cascade_id, org_id, network, target_mission_id, close_mode, actor_id,
+            sponsor_address, phase, version, next_check_at, details_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.cascadeId,
+          input.orgId,
+          input.network,
+          input.targetMissionId,
+          input.closeMode,
+          input.actorId,
+          input.sponsorAddress ?? null,
+          nowIso,
+          input.details ? JSON.stringify(input.details) : null,
+          nowIso,
+          nowIso,
+        );
+
+      const insertNode = this.database.prepare(
+        `INSERT INTO close_cascade_nodes (
+          cascade_id, mission_id, network, node_order, parent_id, depth, phase,
+          node_operation_id, expected_utxo_tx_hash, expected_utxo_index,
+          reserved_lovelace, owner_return_address, attempt_count, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, 0, ?)`,
+      );
+
+      for (let i = 0; i < input.orderedNodes.length; i += 1) {
+        const node = input.orderedNodes[i]!;
+        const nodeOpId =
+          node.id === input.targetMissionId
+            ? input.cascadeId
+            : `${input.cascadeId}:cascade:${node.id}`;
+        insertNode.run(
+          input.cascadeId,
+          node.id,
+          input.network,
+          i,
+          node.parentId,
+          node.depth,
+          nodeOpId,
+          node.utxo?.txHash ?? null,
+          node.utxo?.outputIndex ?? null,
+          node.reserved,
+          node.ownerReturnAddress,
+          nowIso,
+        );
+      }
+
+      this.database
+        .prepare(
+          `INSERT OR IGNORE INTO close_cascade_links (operation_id, cascade_id, created_at)
+           VALUES (?, ?, ?)`,
+        )
+        .run(input.cascadeId, input.cascadeId, nowIso);
+
+      this.syncLinkedOperationsSync(input.cascadeId, nowIso);
+      const built = this.buildCascadeProgressSync(input.cascadeId)!;
+      return ok({ ...built, created: true });
+    });
+
+    return txn();
+  }
+
+  private ensureOperationSync(
+    actorId: string,
+    op: Operation & { orgId?: string; agentLabel?: string; details?: OperationDetails },
+    reqHash: string,
+  ): Result<{ created: boolean; operation: StoredOperation }> {
+    const existing = this.database
+      .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+      .get(op.operationId) as OperationRow | undefined;
+    if (existing) {
+      if (existing.request_hash !== reqHash) {
+        return errCode(
+          ErrorCodes.IDEMPOTENCY_CONFLICT,
+          `Operation "${op.operationId}" already exists with different parameters.`,
+        );
+      }
+      return ok({ created: false, operation: rowToOperation(existing) });
+    }
+    if (op.orgId) this.ensureOrganizationSync(op.orgId);
+    this.database
+      .prepare(
+        `INSERT INTO operations (
+          operation_id, actor_id, org_id, agent_label, kind, request_hash,
+          mission_id, child_ids_json, payment_state, service_state,
+          tx_hash, fee, amount, rail, result_json, error_json, prepared_tx_cbor,
+          details_json, publication_requested, publication_state,
+          confirmed_fee_lovelace, metadata_verified_at, published_metadata_json,
+          created_at, updated_at
+        ) VALUES (
+          @operation_id, @actor_id, @org_id, @agent_label, @kind, @request_hash,
+          @mission_id, @child_ids_json, @payment_state, @service_state,
+          @tx_hash, @fee, @amount, @rail, @result_json, @error_json, @prepared_tx_cbor,
+          @details_json, @publication_requested, @publication_state,
+          @confirmed_fee_lovelace, @metadata_verified_at, @published_metadata_json,
+          @created_at, @updated_at
+        )`,
+      )
+      .run({
+        operation_id: op.operationId,
+        actor_id: actorId,
+        org_id: op.orgId ?? null,
+        agent_label: op.agentLabel ?? null,
+        kind: op.kind,
+        request_hash: reqHash,
+        mission_id: op.missionId ?? null,
+        child_ids_json: op.childIds ? JSON.stringify(op.childIds) : null,
+        payment_state: op.paymentState,
+        service_state: op.serviceState,
+        tx_hash: op.txHash ?? null,
+        fee: op.fee ?? null,
+        amount: op.amount ?? null,
+        rail: op.rail ?? null,
+        result_json: op.result ? JSON.stringify(op.result) : null,
+        error_json: op.error ? JSON.stringify(op.error) : null,
+        prepared_tx_cbor: null,
+        details_json: op.details ? JSON.stringify(op.details) : null,
+        publication_requested: op.publicationRequested ? 1 : 0,
+        publication_state: op.publicationState ?? 'NOT_REQUESTED',
+        confirmed_fee_lovelace: op.confirmedFeeLovelace ?? null,
+        metadata_verified_at: op.metadataVerifiedAt ?? null,
+        published_metadata_json: op.publishedMetadata ? JSON.stringify(op.publishedMetadata) : null,
+        created_at: op.createdAt,
+        updated_at: op.updatedAt,
+      });
+    const inserted = this.database
+      .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+      .get(op.operationId) as OperationRow;
+    return ok({ created: true, operation: rowToOperation(inserted) });
+  }
+
+  getCloseCascade(
+    cascadeId: string,
+  ): { cascade: CloseCascadeRecord; nodes: CloseCascadeNodeRecord[]; progress: CascadeProgress } | null {
+    return this.buildCascadeProgressSync(cascadeId);
+  }
+
+  getCloseCascadeByOperationId(
+    operationId: string,
+  ): { cascade: CloseCascadeRecord; nodes: CloseCascadeNodeRecord[]; progress: CascadeProgress } | null {
+    const direct = this.buildCascadeProgressSync(operationId);
+    if (direct) return direct;
+    const link = this.database
+      .prepare(`SELECT cascade_id FROM close_cascade_links WHERE operation_id = ?`)
+      .get(operationId) as { cascade_id: string } | undefined;
+    if (link) return this.buildCascadeProgressSync(link.cascade_id);
+    const node = this.database
+      .prepare(`SELECT cascade_id FROM close_cascade_nodes WHERE node_operation_id = ?`)
+      .get(operationId) as { cascade_id: string } | undefined;
+    if (node) return this.buildCascadeProgressSync(node.cascade_id);
+    return null;
+  }
+
+  listDueCloseCascades(nowIso = new Date(this.now()).toISOString()): CloseCascadeRecord[] {
+    const rows = this.database
+      .prepare(
+        `SELECT * FROM close_cascades
+         WHERE phase IN ('QUEUED', 'RUNNING', 'WAITING')
+           AND (next_check_at IS NULL OR next_check_at <= ?)
+           AND (executor_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
+         ORDER BY created_at ASC`,
+      )
+      .all(nowIso, nowIso) as CloseCascadeRow[];
+    return rows.map(rowToCloseCascade);
+  }
+
+  listActiveCloseCascades(orgId?: string, network?: Network): CloseCascadeRecord[] {
+    const clauses = [`phase IN ('QUEUED', 'RUNNING', 'WAITING', 'NEEDS_REVIEW')`];
+    const params: unknown[] = [];
+    if (orgId) {
+      clauses.push(`org_id = ?`);
+      params.push(orgId);
+    }
+    if (network) {
+      clauses.push(`network = ?`);
+      params.push(network);
+    }
+    const rows = this.database
+      .prepare(`SELECT * FROM close_cascades WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC`)
+      .all(...params) as CloseCascadeRow[];
+    return rows.map(rowToCloseCascade);
+  }
+
+  claimCascadeTurn(
+    cascadeId: string,
+    executorId: string,
+    leaseMs = 60_000,
+    nowMs = this.now(),
+  ): { claimed: boolean; cascade?: CloseCascadeRecord; nodes?: CloseCascadeNodeRecord[] } {
+    const txn = this.database.transaction(() => {
+      const nowIso = new Date(nowMs).toISOString();
+      const leaseIso = new Date(nowMs + leaseMs).toISOString();
+      const info = this.database
+        .prepare(
+          `UPDATE close_cascades
+           SET phase = 'RUNNING',
+               executor_id = ?,
+               lease_expires_at = ?,
+               version = version + 1,
+               updated_at = ?
+           WHERE cascade_id = ?
+             AND phase IN ('QUEUED', 'RUNNING', 'WAITING', 'NEEDS_REVIEW')
+             AND (executor_id IS NULL OR executor_id = ? OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+        )
+        .run(executorId, leaseIso, nowIso, cascadeId, executorId, nowIso);
+      if (info.changes === 0) {
+        return { claimed: false };
+      }
+      const built = this.buildCascadeProgressSync(cascadeId);
+      if (!built) return { claimed: false };
+      return { claimed: true, cascade: built.cascade, nodes: built.nodes };
+    });
+    return txn();
+  }
+
+  renewCascadeTurn(
+    cascadeId: string,
+    executorId: string,
+    expectedVersion: number,
+    leaseMs = 60_000,
+    nowMs = this.now(),
+  ): boolean {
+    const nowIso = new Date(nowMs).toISOString();
+    const leaseIso = new Date(nowMs + leaseMs).toISOString();
+    const info = this.database
+      .prepare(
+        `UPDATE close_cascades
+         SET lease_expires_at = ?, updated_at = ?
+         WHERE cascade_id = ? AND executor_id = ? AND version = ? AND phase = 'RUNNING'`,
+      )
+      .run(leaseIso, nowIso, cascadeId, executorId, expectedVersion);
+    return info.changes > 0;
+  }
+
+  parkCascadeTurn(
+    cascadeId: string,
+    executorId: string,
+    expectedVersion: number,
+    params: {
+      phase: CascadeAggregatePhase;
+      nextCheckAt?: string | null;
+      lastReason?: string | null;
+    },
+  ): boolean {
+    const txn = this.database.transaction((): boolean => {
+      const nowIso = new Date(this.now()).toISOString();
+      const info = this.database
+        .prepare(
+          `UPDATE close_cascades
+           SET phase = ?,
+               executor_id = NULL,
+               lease_expires_at = NULL,
+               next_check_at = ?,
+               last_reason = ?,
+               version = version + 1,
+               updated_at = ?
+           WHERE cascade_id = ? AND executor_id = ? AND version = ?`,
+        )
+        .run(
+          params.phase,
+          params.nextCheckAt ?? null,
+          params.lastReason ?? null,
+          nowIso,
+          cascadeId,
+          executorId,
+          expectedVersion,
+        );
+      if (info.changes === 0) return false;
+      this.syncLinkedOperationsSync(cascadeId, nowIso);
+      return true;
+    });
+    return txn();
+  }
+
+  updateCascadeNodeStep(
+    cascadeId: string,
+    missionId: string,
+    patch: {
+      phase?: CascadeNodePhase;
+      nodeOperationId?: string;
+      txHash?: string;
+      returnedLovelace?: Lovelace;
+      feeLovelace?: Lovelace;
+      incrementAttempt?: boolean;
+      nextCheckAt?: string | null;
+      lastReason?: string | null;
+      evidenceJson?: string | null;
+      cascadeLastReason?: string | null;
+      cascadeNextCheckAt?: string | null;
+    },
+  ): boolean {
+    const txn = this.database.transaction((): boolean => {
+      const nowIso = new Date(this.now()).toISOString();
+      const info = this.database
+        .prepare(
+          `UPDATE close_cascade_nodes SET
+            phase = COALESCE(?, phase),
+            node_operation_id = COALESCE(?, node_operation_id),
+            tx_hash = COALESCE(?, tx_hash),
+            returned_lovelace = COALESCE(?, returned_lovelace),
+            fee_lovelace = COALESCE(?, fee_lovelace),
+            attempt_count = attempt_count + ?,
+            next_check_at = ?,
+            last_reason = ?,
+            evidence_json = COALESCE(?, evidence_json),
+            updated_at = ?
+           WHERE cascade_id = ? AND mission_id = ?`,
+        )
+        .run(
+          patch.phase ?? null,
+          patch.nodeOperationId ?? null,
+          patch.txHash ?? null,
+          patch.returnedLovelace ?? null,
+          patch.feeLovelace ?? null,
+          patch.incrementAttempt ? 1 : 0,
+          patch.nextCheckAt !== undefined ? patch.nextCheckAt : null,
+          patch.lastReason !== undefined ? patch.lastReason : null,
+          patch.evidenceJson ?? null,
+          nowIso,
+          cascadeId,
+          missionId,
+        );
+      if (info.changes === 0) return false;
+
+      if (patch.cascadeLastReason !== undefined || patch.cascadeNextCheckAt !== undefined) {
+        this.database
+          .prepare(
+            `UPDATE close_cascades
+             SET last_reason = COALESCE(?, last_reason),
+                 next_check_at = COALESCE(?, next_check_at),
+                 updated_at = ?
+             WHERE cascade_id = ?`,
+          )
+          .run(
+            patch.cascadeLastReason ?? null,
+            patch.cascadeNextCheckAt ?? null,
+            nowIso,
+            cascadeId,
+          );
+      }
+
+      this.syncLinkedOperationsSync(cascadeId, nowIso);
+      return true;
+    });
+    return txn();
+  }
+
+  /**
+   * Synchronous single-transaction close finalization (AL-10 / Plan §1.4).
+   * Never performs network I/O inside the transaction.
+   * Atomically updates mission status -> CLOSED, revokes only this mission's credentials,
+   * records deduplicated fee, settles operation -> CONFIRMED (clearing error_json),
+   * updates cascade progress & linked operations, records consumed sponsor inputs, and frees node locks.
+   */
+  finalizeCloseNode(input: FinalizeCloseNodeInput): Result<{
+    mission: MissionView;
+    operation: StoredOperation | null;
+    cascadeProgress?: CascadeProgress;
+  }> {
+    const txn = this.database.transaction(() => {
+      const nowIso = input.observedAt ?? new Date(this.now()).toISOString();
+      const missionRow = this.database
+        .prepare(`SELECT * FROM missions WHERE id = ?`)
+        .get(input.missionId) as MissionRow | undefined;
+
+      if (!missionRow) {
+        return errCode(
+          ErrorCodes.MISSION_NOT_FOUND,
+          `Mission '${input.missionId}' not found while finalizing close`,
+        );
+      }
+
+      if (
+        input.expectedMissionUtxo &&
+        missionRow.status !== 'CLOSED' &&
+        (missionRow.utxo_tx_hash !== input.expectedMissionUtxo.txHash ||
+          missionRow.utxo_output_index !== input.expectedMissionUtxo.outputIndex)
+      ) {
+        return errCode(
+          ErrorCodes.POLICY_VIOLATION,
+          `Mission '${input.missionId}' UTxO changed before close finalization`,
+        );
+      }
+
+      const opRow = input.operationId
+        ? (this.database
+            .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+            .get(input.operationId) as OperationRow | undefined)
+        : undefined;
+
+      if (opRow && opRow.tx_hash && opRow.tx_hash.toLowerCase() !== input.txHash.toLowerCase()) {
+        return errCode(
+          ErrorCodes.POLICY_VIOLATION,
+          `Operation '${input.operationId}' txHash mismatch during close finalization`,
+        );
+      }
+
+      // 1. Mark mission CLOSED (idempotent if already CLOSED).
+      this.database
+        .prepare(
+          `UPDATE missions
+           SET reserved = '0', spendable = '0', utxo_tx_hash = NULL, utxo_output_index = NULL,
+               status = 'CLOSED', observed_at = ?
+           WHERE id = ?`,
+        )
+        .run(nowIso, input.missionId);
+
+      // 2. Revoke only this mission's credentials.
+      this.database
+        .prepare(
+          `UPDATE api_credentials
+           SET revoked_at = COALESCE(revoked_at, ?)
+           WHERE org_id = ? AND mission_id = ? AND kind = 'mission'`,
+        )
+        .run(nowIso, input.orgId, input.missionId);
+
+      // 3. Record fee once via UNIQUE(network, tx_hash, cost_type). Never fabricate a zero fee.
+      const feeAmount = input.confirmedFeeLovelace ?? input.fee;
+      const feePending = !input.confirmedFeeLovelace;
+      if (feeAmount && BigInt(feeAmount) > 0n) {
+        this.ensureOrganizationSync(input.orgId);
+        this.database
+          .prepare(
+            `INSERT OR IGNORE INTO fee_records (
+              org_id, network, tx_hash, cost_type, amount,
+              operation_id, mission_id, sponsor_address, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.orgId,
+            input.network,
+            input.txHash,
+            input.costType,
+            feeAmount,
+            input.operationId ?? null,
+            input.missionId,
+            input.sponsorAddress ?? null,
+            nowIso,
+          );
+      }
+
+      // 4. Confirm the node operation and explicitly clear error_json and reconciliation block.
+      if (opRow) {
+        const existingRes = opRow.result_json
+          ? (JSON.parse(opRow.result_json) as Record<string, unknown>)
+          : {};
+        const nextRes: Record<string, unknown> = {
+          ...existingRes,
+          message:
+            input.message ??
+            `Mission close confirmed (${input.returnedLovelace} lovelace returned).`,
+          ...(input.intent ? { intent: input.intent } : {}),
+          ...(feePending ? { feePendingReconciliation: true } : {}),
+          ...(input.evidence ? { closeEvidence: input.evidence } : {}),
+        };
+        delete nextRes.reconciliation;
+
+        this.database
+          .prepare(
+            `UPDATE operations SET
+              payment_state = 'CONFIRMED',
+              mission_id = COALESCE(mission_id, ?),
+              tx_hash = ?,
+              fee = COALESCE(?, fee),
+              amount = COALESCE(?, amount),
+              rail = COALESCE(rail, 'direct'),
+              result_json = ?,
+              error_json = NULL,
+              publication_state = COALESCE(?, publication_state),
+              confirmed_fee_lovelace = COALESCE(?, confirmed_fee_lovelace),
+              metadata_verified_at = COALESCE(?, metadata_verified_at),
+              published_metadata_json = COALESCE(?, published_metadata_json),
+              updated_at = ?
+             WHERE operation_id = ?`,
+          )
+          .run(
+            input.missionId,
+            input.txHash,
+            feeAmount ?? null,
+            input.returnedLovelace,
+            JSON.stringify(nextRes),
+            input.publicationState ?? null,
+            input.confirmedFeeLovelace ?? null,
+            input.metadataVerifiedAt ?? null,
+            input.publishedMetadata ? JSON.stringify(input.publishedMetadata) : null,
+            nowIso,
+            input.operationId,
+          );
+      }
+
+      // 5. Record consumed sponsor inputs so the next close never picks stale inputs from a lagging indexer.
+      if (input.sponsorAddress && input.sponsorFundingRefs && input.sponsorFundingRefs.length > 0) {
+        const expiresIso = new Date(this.now() + 10 * 60_000).toISOString();
+        const insertConsumed = this.database.prepare(
+          `INSERT OR REPLACE INTO sponsor_consumed_inputs (
+            network, sponsor_address, utxo_key, operation_id, consumed_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        for (const ref of input.sponsorFundingRefs) {
+          insertConsumed.run(
+            input.network,
+            input.sponsorAddress,
+            `${ref.txHash.toLowerCase()}#${ref.outputIndex}`,
+            input.operationId ?? input.txHash,
+            nowIso,
+            expiresIso,
+          );
+        }
+      }
+
+      // 6. Release node locks belonging to this operation (or explicitly transferred locks).
+      if (input.operationId) {
+        this.database
+          .prepare(`DELETE FROM utxo_locks WHERE lock_key = ? AND operation_id = ?`)
+          .run(`mission:${input.missionId}`, input.operationId);
+      }
+      for (const extraOpId of input.lockOperationIdsToRelease ?? []) {
+        this.database
+          .prepare(`DELETE FROM utxo_locks WHERE lock_key = ? AND operation_id = ?`)
+          .run(`mission:${input.missionId}`, extraOpId);
+      }
+
+      // 7. Update any active close_cascade_nodes referencing this mission/operation and sync root/linked ops.
+      const affectedCascades = new Set<string>();
+      if (input.cascadeId) affectedCascades.add(input.cascadeId);
+      const activeNodes = this.database
+        .prepare(
+          `SELECT cascade_id FROM close_cascade_nodes
+           WHERE (network = ? AND mission_id = ? AND phase != 'CONFIRMED')
+              OR node_operation_id = ?`,
+        )
+        .all(input.network, input.missionId, input.operationId ?? '') as Array<{
+        cascade_id: string;
+      }>;
+      for (const row of activeNodes) {
+        affectedCascades.add(row.cascade_id);
+      }
+
+      let primaryProgress: CascadeProgress | undefined;
+      for (const cId of affectedCascades) {
+        this.database
+          .prepare(
+            `UPDATE close_cascade_nodes
+             SET phase = 'CONFIRMED',
+                 tx_hash = ?,
+                 returned_lovelace = ?,
+                 fee_lovelace = COALESCE(?, fee_lovelace),
+                 last_reason = NULL,
+                 next_check_at = NULL,
+                 evidence_json = ?,
+                 updated_at = ?
+             WHERE cascade_id = ? AND mission_id = ?`,
+          )
+          .run(
+            input.txHash,
+            input.returnedLovelace,
+            feeAmount ?? null,
+            input.evidence ? JSON.stringify(input.evidence) : null,
+            nowIso,
+            cId,
+            input.missionId,
+          );
+
+        const remaining = this.database
+          .prepare(
+            `SELECT COUNT(*) AS n FROM close_cascade_nodes
+             WHERE cascade_id = ? AND phase != 'CONFIRMED'`,
+          )
+          .get(cId) as { n: number };
+
+        if (remaining.n === 0) {
+          this.database
+            .prepare(
+              `UPDATE close_cascades
+               SET phase = 'CONFIRMED',
+                   executor_id = NULL,
+                   lease_expires_at = NULL,
+                   next_check_at = NULL,
+                   last_reason = NULL,
+                   version = version + 1,
+                   updated_at = ?
+               WHERE cascade_id = ?`,
+            )
+            .run(nowIso, cId);
+          // Release all branch/sponsor locks owned by the finished cascade.
+          this.database
+            .prepare(`DELETE FROM utxo_locks WHERE operation_id = ?`)
+            .run(cId);
+          const links = this.database
+            .prepare(`SELECT operation_id FROM close_cascade_links WHERE cascade_id = ?`)
+            .all(cId) as Array<{ operation_id: string }>;
+          for (const l of links) {
+            this.database
+              .prepare(`DELETE FROM utxo_locks WHERE operation_id = ?`)
+              .run(l.operation_id);
+          }
+        }
+
+        this.syncLinkedOperationsSync(cId, nowIso);
+        if (!primaryProgress || cId === input.cascadeId) {
+          primaryProgress = this.buildCascadeProgressSync(cId)?.progress;
+        }
+      }
+
+      const finalMission = rowToMission(
+        this.database
+          .prepare(`SELECT * FROM missions WHERE id = ?`)
+          .get(input.missionId) as MissionRow,
+      );
+      const finalOpRow = input.operationId
+        ? (this.database
+            .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+            .get(input.operationId) as OperationRow | undefined)
+        : undefined;
+
+      return ok({
+        mission: finalMission,
+        operation: finalOpRow ? rowToOperation(finalOpRow) : null,
+        ...(primaryProgress ? { cascadeProgress: primaryProgress } : {}),
+      });
+    });
+
+    return txn();
+  }
+
+  markSponsorInputsConsumed(input: {
+    network: Network;
+    sponsorAddress: Address;
+    refs: OutRef[];
+    operationId: string;
+    ttlMs?: number;
+  }): void {
+    if (input.refs.length === 0) return;
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + (input.ttlMs ?? 10 * 60_000)).toISOString();
+    const stmt = this.database.prepare(
+      `INSERT OR REPLACE INTO sponsor_consumed_inputs (
+        network, sponsor_address, utxo_key, operation_id, consumed_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    const txn = this.database.transaction(() => {
+      for (const ref of input.refs) {
+        stmt.run(
+          input.network,
+          input.sponsorAddress,
+          `${ref.txHash.toLowerCase()}#${ref.outputIndex}`,
+          input.operationId,
+          nowIso,
+          expiresIso,
+        );
+      }
+    });
+    txn();
+  }
+
+  listSponsorConsumedInputKeys(
+    network: Network,
+    sponsorAddress: Address,
+    nowMs = this.now(),
+  ): Set<string> {
+    const nowIso = new Date(nowMs).toISOString();
+    this.database
+      .prepare(`DELETE FROM sponsor_consumed_inputs WHERE expires_at <= ?`)
+      .run(nowIso);
+    const rows = this.database
+      .prepare(
+        `SELECT utxo_key FROM sponsor_consumed_inputs
+         WHERE network = ? AND sponsor_address = ? AND expires_at > ?`,
+      )
+      .all(network, sponsorAddress, nowIso) as Array<{ utxo_key: string }>;
+    return new Set(rows.map((r) => r.utxo_key));
+  }
+}
+
+export interface CloseCascadeRecord {
+  cascadeId: string;
+  orgId: string;
+  network: Network;
+  targetMissionId: MissionId;
+  closeMode: CloseMode;
+  actorId: string;
+  sponsorAddress?: Address;
+  phase: CascadeAggregatePhase;
+  version: number;
+  executorId?: string;
+  leaseExpiresAt?: string;
+  nextCheckAt?: string;
+  lastReason?: string;
+  details?: OperationDetails;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CloseCascadeNodeRecord {
+  cascadeId: string;
+  missionId: MissionId;
+  network: Network;
+  nodeOrder: number;
+  parentId: MissionId | null;
+  depth: number;
+  phase: CascadeNodePhase;
+  nodeOperationId: string;
+  expectedUtxo: OutRef | null;
+  reservedLovelace: Lovelace;
+  ownerReturnAddress: Address;
+  txHash?: string;
+  returnedLovelace?: Lovelace;
+  feeLovelace?: Lovelace;
+  attemptCount: number;
+  nextCheckAt?: string;
+  lastReason?: string;
+  evidenceJson?: string;
+  updatedAt: string;
+}
+
+export interface FinalizeCloseNodeInput {
+  operationId: string;
+  missionId: string;
+  orgId: string;
+  network: Network;
+  txHash: string;
+  returnedLovelace: Lovelace;
+  costType: 'NETWORK_FEE' | 'SOVEREIGN_FEE';
+  confirmedFeeLovelace?: Lovelace;
+  fee?: Lovelace;
+  publicationState?: PublicationState;
+  metadataVerifiedAt?: string;
+  publishedMetadata?: Cip20Metadata;
+  intent?: OperationIntent;
+  sponsorAddress?: Address;
+  sponsorFundingRefs?: OutRef[];
+  expectedMissionUtxo?: OutRef | null;
+  observedAt?: string;
+  cascadeId?: string;
+  message?: string;
+  evidence?: Record<string, unknown>;
+  lockOperationIdsToRelease?: string[];
+}
+
+interface CloseCascadeRow {
+  cascade_id: string;
+  org_id: string;
+  network: string;
+  target_mission_id: string;
+  close_mode: string;
+  actor_id: string;
+  sponsor_address: string | null;
+  phase: string;
+  version: number;
+  executor_id: string | null;
+  lease_expires_at: string | null;
+  next_check_at: string | null;
+  last_reason: string | null;
+  details_json: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface CloseCascadeNodeRow {
+  cascade_id: string;
+  mission_id: string;
+  network: string;
+  node_order: number;
+  parent_id: string | null;
+  depth: number;
+  phase: string;
+  node_operation_id: string;
+  expected_utxo_tx_hash: string | null;
+  expected_utxo_index: number | null;
+  reserved_lovelace: string;
+  owner_return_address: string;
+  tx_hash: string | null;
+  returned_lovelace: string | null;
+  fee_lovelace: string | null;
+  attempt_count: number;
+  next_check_at: string | null;
+  last_reason: string | null;
+  evidence_json: string | null;
+  updated_at: string;
+}
+
+function rowToCloseCascade(row: CloseCascadeRow): CloseCascadeRecord {
+  return {
+    cascadeId: row.cascade_id,
+    orgId: row.org_id,
+    network: row.network as Network,
+    targetMissionId: row.target_mission_id,
+    closeMode: row.close_mode as CloseMode,
+    actorId: row.actor_id,
+    ...(row.sponsor_address ? { sponsorAddress: row.sponsor_address } : {}),
+    phase: row.phase as CascadeAggregatePhase,
+    version: row.version,
+    ...(row.executor_id ? { executorId: row.executor_id } : {}),
+    ...(row.lease_expires_at ? { leaseExpiresAt: row.lease_expires_at } : {}),
+    ...(row.next_check_at ? { nextCheckAt: row.next_check_at } : {}),
+    ...(row.last_reason ? { lastReason: row.last_reason } : {}),
+    ...(row.details_json ? { details: JSON.parse(row.details_json) as OperationDetails } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToCloseCascadeNode(row: CloseCascadeNodeRow): CloseCascadeNodeRecord {
+  return {
+    cascadeId: row.cascade_id,
+    missionId: row.mission_id,
+    network: row.network as Network,
+    nodeOrder: row.node_order,
+    parentId: row.parent_id,
+    depth: row.depth,
+    phase: row.phase as CascadeNodePhase,
+    nodeOperationId: row.node_operation_id,
+    expectedUtxo:
+      row.expected_utxo_tx_hash !== null && row.expected_utxo_index !== null
+        ? { txHash: row.expected_utxo_tx_hash, outputIndex: row.expected_utxo_index }
+        : null,
+    reservedLovelace: row.reserved_lovelace,
+    ownerReturnAddress: row.owner_return_address,
+    ...(row.tx_hash ? { txHash: row.tx_hash } : {}),
+    ...(row.returned_lovelace ? { returnedLovelace: row.returned_lovelace } : {}),
+    ...(row.fee_lovelace ? { feeLovelace: row.fee_lovelace } : {}),
+    attemptCount: row.attempt_count,
+    ...(row.next_check_at ? { nextCheckAt: row.next_check_at } : {}),
+    ...(row.last_reason ? { lastReason: row.last_reason } : {}),
+    ...(row.evidence_json ? { evidenceJson: row.evidence_json } : {}),
+    updatedAt: row.updated_at,
+  };
 }

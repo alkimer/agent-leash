@@ -2,10 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  DEFAULT_POLICY_ID,
   InMemoryChainProvider,
   LocalKeyRegistry,
+  buildCloseTx,
   encodeEnterpriseTestnetAddress,
   registerTestActorFixtures,
+  signAsOwnerDemo,
+  signAsSponsor,
 } from '../chain/index.js';
 import { TEST_ACTORS } from '../cli/fixtures.js';
 import { SqliteMissionStore } from '../storage/index.js';
@@ -472,21 +476,13 @@ describe('C04 Express REST API', () => {
   });
 
   /**
-   * Individual Close (decision of 12/12/2026, audit §9).
+   * Cascading Close (AL-10 / ADR-003 §2.2).
    *
-   * This case used to require a cascade: closing the root also closed every active descendant.
-   * That contradicted the approved design and was removed:
-   *   - F05 (close design) and DB-12: Close takes exactly one mission input and returns that
-   *     mission's lovelace to `owner_return_address`; there is no tree-close transaction.
-   *   - E2E-07: after closing the root, the child missions stay usable with their own budget.
-   *   - ADR-002 §2.4: the mission credential of a child is revoked only when *its own* Close
-   *     confirms; a parent Close must not revoke it.
-   *   - Decision of 12/12/2026 (AL-04 effect, AL-10): closing a mission affects only that
-   *     mission. Self-close and tree-close remain documented future decisions, not implemented.
-   *
-   * So the expectation is inverted on purpose: root CLOSED, descendants untouched and payable.
+   * Closing a mission automatically closes all active/pending descendants from the leaves
+   * up to the target mission, one transaction per node, returning each remainder to
+   * `owner_return_address`, burning each mission token, and revoking each credential.
    */
-  it('closes only the target mission and leaves active descendants intact', async () => {
+  it('cascade-closes all active descendants when closing the root mission', async () => {
     const ownerAddress =
       'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq000009';
     const recipient1 =
@@ -545,24 +541,29 @@ describe('C04 Express REST API', () => {
     const childIds = ((await delRes.json()) as { data: { childIds: string[] } }).data.childIds;
     expect(childIds).toHaveLength(2);
 
-    const childrenBefore = await Promise.all(
-      childIds.map(async (id) => {
-        const r = await fetch(`${baseUrl}/api/missions/${id}`);
-        return ((await r.json()) as { data: { status: string; reserved: string } }).data;
-      }),
-    );
-
     const closeRes = await fetch(`${baseUrl}/api/missions/${rootId}/close`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ operationId: randomUUID() }),
     });
     expect(closeRes.status).toBe(200);
-    const closeJson = (await closeRes.json()) as { ok: boolean; data: { paymentState: string } };
+    const closeJson = (await closeRes.json()) as {
+      ok: boolean;
+      data: {
+        paymentState: string;
+        childIds?: string[];
+        result?: { cascade?: { totalNodes: number; completedNodes: number; pendingNodes: number } };
+      };
+    };
     expect(closeJson.ok).toBe(true);
     expect(closeJson.data.paymentState).toBe('CONFIRMED');
+    expect(closeJson.data.childIds).toHaveLength(2);
+    expect(closeJson.data.result?.cascade).toMatchObject({
+      totalNodes: 3,
+      completedNodes: 3,
+      pendingNodes: 0,
+    });
 
-    // Only the closed mission changes state, and only after burn + return were observed.
     const rootAfterRes = await fetch(`${baseUrl}/api/missions/${rootId}`);
     const rootAfter = (
       (await rootAfterRes.json()) as {
@@ -573,20 +574,17 @@ describe('C04 Express REST API', () => {
     expect(rootAfter.reserved).toBe('0');
     expect(rootAfter.spendable).toBe('0');
 
-    // Descendants keep status, balance and credential: nothing cascaded.
-    for (let i = 0; i < childIds.length; i += 1) {
-      const id = childIds[i]!;
+    for (const id of childIds) {
       const mRes = await fetch(`${baseUrl}/api/missions/${id}`);
       expect(mRes.status).toBe(200);
       const mJson = (await mRes.json()) as {
         data: { status: string; reserved: string; utxo: unknown };
       };
-      expect(mJson.data.status).toBe('ACTIVE');
-      expect(mJson.data.reserved).toBe(childrenBefore[i]!.reserved);
-      expect(mJson.data.utxo).not.toBeNull();
+      expect(mJson.data.status).toBe('CLOSED');
+      expect(mJson.data.reserved).toBe('0');
+      expect(mJson.data.utxo).toBeNull();
     }
 
-    // And a child can still spend after its parent was closed (ADR-002 §2.4 / E2E-07).
     const payRes = await fetch(`${baseUrl}/api/missions/${childIds[0]}/pay`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -596,10 +594,7 @@ describe('C04 Express REST API', () => {
         amount: '5000000',
       }),
     });
-    expect(payRes.status).toBe(200);
-    const payJson = (await payRes.json()) as { ok: boolean; data: { paymentState: string } };
-    expect(payJson.ok).toBe(true);
-    expect(payJson.data.paymentState).toBe('CONFIRMED');
+    expect(payRes.status).toBe(409);
   });
 });
 
@@ -732,6 +727,15 @@ describe('Self-close by TOKEN_MISSION (ADR-003)', () => {
     const before = await get(`/api/missions/${missionId}`);
     const remaining = BigInt(before.json.data.reserved);
     expect(remaining).toBe(30000000n); // 100 - 40 - 30
+    const childTotals = await Promise.all(
+      childIds.map(async (id) => {
+        const res = await get(`/api/missions/${id}`);
+        return BigInt(res.json.data.reserved);
+      }),
+    );
+    const totalBranchRemaining =
+      remaining + childTotals.reduce((acc, v) => acc + v, 0n);
+    expect(totalBranchRemaining).toBe(100000000n);
     const beneficiary = before.json.data.ownerReturnAddress as string;
     expect(beneficiary).toBe(ownerAddress);
 
@@ -741,6 +745,7 @@ describe('Self-close by TOKEN_MISSION (ADR-003)', () => {
     );
 
     // The agent closes its own mission with its own TOKEN_MISSION. No client token involved.
+    // ADR-003 §2.2: the service cascades bottom-up to close both children and then the target.
     const close = await post(
       `/api/missions/${missionId}/close`,
       { operationId: randomUUID() },
@@ -749,8 +754,9 @@ describe('Self-close by TOKEN_MISSION (ADR-003)', () => {
     expect(close.status).toBe(200);
     expect(close.json.ok).toBe(true);
     expect(close.json.data.paymentState).toBe('CONFIRMED');
+    expect(close.json.data.result?.cascade?.completedNodes).toBe(3);
 
-    // 1. The remainder reached the datum beneficiary, in full.
+    // 1. Every node's remainder reached the datum beneficiary, in full.
     const confirmedTx = await chain.getConfirmedTx(close.json.data.txHash as string);
     expect(confirmedTx).not.toBeNull();
     const toBeneficiary = confirmedTx!.outputs
@@ -763,9 +769,9 @@ describe('Self-close by TOKEN_MISSION (ADR-003)', () => {
       (acc, u) => acc + BigInt(u.lovelace),
       0n,
     );
-    expect(ownerAfter - ownerBefore).toBe(remaining);
+    expect(ownerAfter - ownerBefore).toBe(totalBranchRemaining);
 
-    // 2. The mission token was burned: no output of the close carries it.
+    // 2. Every mission token in the branch was burned.
     const missionUnits = confirmedTx!.outputs.flatMap((o) =>
       Object.keys(o.assets).filter((unit) => unit.endsWith(missionId)),
     );
@@ -778,21 +784,22 @@ describe('Self-close by TOKEN_MISSION (ADR-003)', () => {
     const withRevoked = await get(`/api/missions/${missionId}`, missionToken);
     expect(withRevoked.status).toBe(401);
 
-    // 4. The children are untouched: ACTIVE, same balance, own credential still valid,
-    //    and still able to spend (ADR-003 §2.2).
+    // 4. Both children were closed by the cascade, their tokens revoked, and they cannot pay.
     for (let i = 0; i < childIds.length; i += 1) {
-      const child = await get(`/api/missions/${childIds[i]}`, childTokens[i]);
+      const child = await get(`/api/missions/${childIds[i]}`);
       expect(child.status).toBe(200);
-      expect(child.json.data.status).toBe('ACTIVE');
-      expect(child.json.data.utxo).not.toBeNull();
+      expect(child.json.data.status).toBe('CLOSED');
+      expect(child.json.data.reserved).toBe('0');
+      expect(child.json.data.utxo).toBeNull();
+
+      const childAuth = await get(`/api/missions/${childIds[i]}`, childTokens[i]);
+      expect(childAuth.status).toBe(401);
     }
     const childPay = await post(
       `/api/missions/${childIds[0]}/pay`,
       { operationId: randomUUID(), recipient, amount: '5000000' },
-      childTokens[0],
     );
-    expect(childPay.status).toBe(200);
-    expect(childPay.json.data.paymentState).toBe('CONFIRMED');
+    expect(childPay.status).toBe(409);
   });
 
   it('T10 adversarial: a mission token cannot redirect, resize or re-route the remainder of its own close', async () => {
@@ -1283,5 +1290,437 @@ describe('AL-35 Delegate execution-budget ceiling', () => {
     expect(fourByEight.status).toBe(200);
     expect(fourByEight.json.data.paymentState).toBe('CONFIRMED');
     expect(fourByEight.json.data.childIds).toHaveLength(4);
+  });
+});
+
+/**
+ * AL-10 / T10 — cascade close partial failure, missing-data safety, idempotent resumption,
+ * concurrent spend rejection, and individual reconciliation of external CLI closes.
+ */
+describe('AL-10 / T10 cascade recovery, missing data and external close reconciliation', () => {
+  const ownerAddress = 'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq000009';
+  const recipient = 'addr_test1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0000f3';
+
+  let baseUrl = '';
+  let closeServer: () => Promise<void>;
+  let store: SqliteMissionStore;
+  let inner: InMemoryChainProvider;
+  let registry: LocalKeyRegistry;
+
+  const sw = {
+    missingReadback: false,
+    hideOutputsForTxNumber: 0,
+    txCount: 0,
+    unknownUtxoRefKey: '' as string,
+  };
+
+  const resetSwitches = () => {
+    sw.missingReadback = false;
+    sw.hideOutputsForTxNumber = 0;
+    sw.txCount = 0;
+    sw.unknownUtxoRefKey = '';
+  };
+
+  const post = async (path: string, body: unknown, token?: string) => {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: (await res.json()) as any };
+  };
+  const get = async (path: string, token?: string) => {
+    const res = await fetch(`${baseUrl}${path}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    return { status: res.status, json: (await res.json()) as any };
+  };
+
+  const createTree = async () => {
+    const baseExpiry = Date.now();
+    const rootRes = await post('/api/missions/root', {
+      operationId: randomUUID(),
+      ownerAddress,
+      amount: '50000000',
+      policy: {
+        maxPayment: '10000000',
+        recipients: [recipient],
+        expiryMs: baseExpiry + 7_200_000,
+        mayDelegate: true,
+        maxDepth: 2,
+      },
+    });
+    expect(rootRes.status).toBe(201);
+    const rootId = rootRes.json.data.mission.id as string;
+
+    const delB = await post(`/api/missions/${rootId}/delegate`, {
+      operationId: randomUUID(),
+      children: [
+        {
+          amount: '25000000',
+          policy: {
+            maxPayment: '5000000',
+            recipients: [recipient],
+            expiryMs: baseExpiry + 3_600_000,
+            mayDelegate: true,
+          },
+        },
+      ],
+    });
+    expect(delB.status).toBe(200);
+    const childBId = delB.json.data.childIds[0] as string;
+    const childBToken = delB.json.data.childMissions[0].missionToken as string;
+
+    const delD = await post(`/api/missions/${childBId}/delegate`, {
+      operationId: randomUUID(),
+      children: [
+        {
+          amount: '10000000',
+          policy: {
+            maxPayment: '5000000',
+            recipients: [recipient],
+            expiryMs: baseExpiry + 1_800_000,
+            mayDelegate: false,
+          },
+        },
+      ],
+    });
+    expect(delD.status).toBe(200);
+    const grandchildDId = delD.json.data.childIds[0] as string;
+    const grandchildDToken = delD.json.data.childMissions[0].missionToken as string;
+
+    return { rootId, childBId, childBToken, grandchildDId, grandchildDToken };
+  };
+
+  beforeAll(async () => {
+    inner = new InMemoryChainProvider({ network: 'devnet', initialTimeMs: Date.now() });
+    inner.seedAddressUtxo(ownerAddress, '500000000000');
+    for (let i = 0; i < 10; i += 1) {
+      inner.seedAddressUtxo(TEST_ACTORS.S0.address, '100000000000');
+    }
+
+    const hiddenTxHashes = new Set<string>();
+    const chain = {
+      getUtxo: (ref: any) => {
+        if (sw.unknownUtxoRefKey === `${ref.txHash}#${ref.outputIndex}`) return Promise.resolve(null);
+        return inner.getUtxo(ref);
+      },
+      getOutputState: (ref: any) => {
+        if (sw.unknownUtxoRefKey === `${ref.txHash}#${ref.outputIndex}`) {
+          return Promise.resolve({ state: 'UNKNOWN' as const, utxo: null });
+        }
+        return inner.getOutputState(ref);
+      },
+      listScriptUtxos: () => inner.listScriptUtxos(),
+      listAddressUtxos: (addr: any) => inner.listAddressUtxos(addr),
+      protocolParams: () => inner.protocolParams(),
+      chainTip: () => inner.chainTip(),
+      evaluate: (cbor: string) => inner.evaluate(cbor),
+      async submit(cbor: string) {
+        sw.txCount += 1;
+        const hash = await inner.submit(cbor);
+        if (sw.hideOutputsForTxNumber === sw.txCount) {
+          hiddenTxHashes.add(hash);
+        }
+        return hash;
+      },
+      transactionStatus: (hash: string) => inner.transactionStatus(hash),
+      async getConfirmedTx(hash: string) {
+        const tx = await inner.getConfirmedTx(hash);
+        if (sw.missingReadback) return null;
+        if (tx && hiddenTxHashes.has(hash)) {
+          return { ...tx, outputs: [] };
+        }
+        return tx;
+      },
+      clearHidden() {
+        hiddenTxHashes.clear();
+      },
+    };
+    (chain as any)._clearHidden = () => hiddenTxHashes.clear();
+
+    registry = new LocalKeyRegistry();
+    registerTestActorFixtures(registry);
+    registry.registerActor({
+      actorId: 'O',
+      role: 'owner',
+      keyHash: TEST_ACTORS.O.keyHash,
+      address: ownerAddress,
+      keyTag: 'test-owner',
+    });
+
+    store = new SqliteMissionStore(':memory:');
+    const app = createApp({
+      network: 'devnet',
+      mode: 'memory',
+      chain,
+      store,
+      registry,
+      sponsorId: 'S0',
+      defaultOrgId: 'org-t10',
+    });
+    await store.linkClientTreasury({
+      orgId: 'org-t10',
+      network: 'devnet',
+      ownerPkh: TEST_ACTORS.O.keyHash,
+      returnAddress: ownerAddress,
+    });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+    closeServer = () => new Promise<void>((resolve) => server.close(() => resolve()));
+    (sw as any).clearHidden = () => hiddenTxHashes.clear();
+  });
+
+  afterAll(async () => {
+    await closeServer();
+    store.close();
+  });
+
+  it('Audit: reconciliation stays pending if confirmed transaction detail is unavailable', async () => {
+    resetSwitches();
+    (sw as any).clearHidden();
+    const { rootId, childBId, childBToken } = await createTree();
+    sw.txCount = 0;
+    sw.hideOutputsForTxNumber = 2;
+    const operationId = randomUUID();
+    const first = await post(`/api/missions/${rootId}/close`, { operationId });
+    const node = first.json.data.result.cascade.nodes[1];
+    expect(node.missionId).toBe(childBId);
+    expect(node.status).toBe('UNKNOWN');
+    const root = await post(`/api/operations/${operationId}/reconcile`, {});
+    sw.missingReadback = true;
+    const lookup = await post(`/api/operations/${node.operationId}/reconcile`, {});
+    sw.missingReadback = false;
+    (sw as any).clearHidden();
+    const lock = store.db.prepare('SELECT count(*) AS n FROM utxo_locks WHERE operation_id=?')
+      .get(node.operationId) as { n: number };
+    const pending = (await store.getMission(childBId))?.status;
+    const auth = await get(`/api/missions/${childBId}`, childBToken);
+    const final = await post(`/api/operations/${node.operationId}/reconcile`, {});
+    const after = (await store.getMission(childBId))?.status;
+    console.log('Audit: root HTTP', root.status, 'node', lookup.json.data?.paymentState,
+      'mission', pending, 'locks', lock.n, 'token HTTP', auth.status,
+      'recheck', final.json.data?.paymentState, 'mission after', after, 'submits', sw.txCount);
+    expect.soft(lookup.json.data.paymentState).toBe('UNKNOWN');
+    expect.soft(lock.n).toBeGreaterThan(0);
+    expect.soft(after).toBe('CLOSED');
+    expect(sw.txCount).toBe(2);
+  });
+
+  it('Audit: a missing pre-submit UTxO read is recoverable when the provider recovers', async () => {
+    resetSwitches();
+    (sw as any).clearHidden();
+    const { rootId, grandchildDId } = await createTree();
+    const d = (await get(`/api/missions/${grandchildDId}`)).json.data;
+    sw.txCount = 0;
+    sw.unknownUtxoRefKey = `${d.utxo.txHash}#${d.utxo.outputIndex}`;
+    const first = await post(`/api/missions/${rootId}/close`, { operationId: randomUUID() });
+    expect(first.json.data.paymentState).toBe('UNKNOWN');
+    expect(sw.txCount).toBe(0);
+    sw.unknownUtxoRefKey = '';
+    const retry = await post(`/api/missions/${rootId}/close`, { operationId: randomUUID() });
+    console.log('Audit: recovered indexer', retry.status, retry.json.data?.paymentState,
+      retry.json.error?.code, 'submits', sw.txCount);
+    expect(retry.json.data?.paymentState).toBe('CONFIRMED');
+    expect(sw.txCount).toBe(3);
+  });
+
+  it('Audit: initial operation tracks later recovery of its child', async () => {
+    resetSwitches();
+    (sw as any).clearHidden();
+    const { rootId } = await createTree();
+    sw.txCount = 0;
+    sw.hideOutputsForTxNumber = 2;
+    const operationId = randomUUID();
+    const first = await post(`/api/missions/${rootId}/close`, { operationId });
+    expect(first.json.data.paymentState).toBe('UNKNOWN');
+    (sw as any).clearHidden();
+    sw.hideOutputsForTxNumber = 0;
+    const same = await post(`/api/missions/${rootId}/close`, { operationId });
+    const retry = await post(`/api/missions/${rootId}/close`, { operationId: randomUUID() });
+    const original = await store.getOperation(operationId);
+    console.log('Audit: same UUID', same.json.data?.paymentState,
+      'new UUID', retry.json.data?.paymentState, 'total nodes', retry.json.data?.result?.cascade?.totalNodes,
+      'original', original?.paymentState, original?.result?.cascade?.completedNodes, 'of',
+      original?.result?.cascade?.totalNodes, 'submits', sw.txCount);
+    expect(sw.txCount).toBe(3);
+    expect(original?.result?.cascade?.completedNodes).toBe(3);
+  });
+
+  it('T10: pauses on uncertain second close without closing/revoking B, resumes only pending nodes without duplicate fees/returns', async () => {
+    resetSwitches();
+    (sw as any).clearHidden();
+    const { rootId, childBId, childBToken, grandchildDId, grandchildDToken } = await createTree();
+    const ownerBefore = (await inner.listAddressUtxos(ownerAddress)).reduce(
+      (acc, u) => acc + BigInt(u.lovelace),
+      0n,
+    );
+
+    // Let close #1 (D) succeed and prove burn/return, but hide outputs on close #2 (B).
+    sw.txCount = 0;
+    sw.hideOutputsForTxNumber = 2;
+    const firstCloseOpId = randomUUID();
+    const firstClose = await post(`/api/missions/${rootId}/close`, {
+      operationId: firstCloseOpId,
+    });
+    expect(firstClose.status).toBe(200);
+    expect(firstClose.json.data.paymentState).toBe('UNKNOWN');
+    expect(firstClose.json.data.result.cascade).toMatchObject({
+      totalNodes: 3,
+      completedNodes: 1,
+      pendingNodes: 2,
+    });
+    expect(firstClose.json.data.result.cascade.nodes.map((n: any) => n.status)).toEqual([
+      'CONFIRMED',
+      'UNKNOWN',
+      'PENDING',
+    ]);
+
+    // D was proven closed and its credential was revoked; B is NOT CLOSED and keeps its credential; A stays ACTIVE.
+    expect((await get(`/api/missions/${grandchildDId}`)).json.data.status).toBe('CLOSED');
+    expect((await get(`/api/missions/${grandchildDId}`, grandchildDToken)).status).toBe(401);
+    expect((await get(`/api/missions/${childBId}`)).json.data.status).toBe('UNKNOWN');
+    expect((await get(`/api/missions/${childBId}`, childBToken)).status).toBe(200);
+    expect((await get(`/api/missions/${rootId}`)).json.data.status).toBe('ACTIVE');
+
+    // Retrying while B's outputs are still hidden does NOT submit a duplicate tx for D or B.
+    const submitsBeforeRetry = sw.txCount;
+    const retryWhileHidden = await post(`/api/missions/${rootId}/close`, {
+      operationId: randomUUID(),
+    });
+    expect(retryWhileHidden.status).toBe(200);
+    expect(retryWhileHidden.json.data.paymentState).toBe('UNKNOWN');
+    expect(sw.txCount).toBe(submitsBeforeRetry);
+
+    // Once outputs become readable, retrying close reconciles B (without re-sending B!) and closes only A.
+    (sw as any).clearHidden();
+    sw.hideOutputsForTxNumber = 0;
+    const resumeClose = await post(`/api/missions/${rootId}/close`, {
+      operationId: randomUUID(),
+    });
+    expect(resumeClose.status).toBe(200);
+    expect(resumeClose.json.data.paymentState).toBe('CONFIRMED');
+    expect(sw.txCount).toBe(submitsBeforeRetry + 1); // Only A's tx was newly submitted.
+
+    expect((await get(`/api/missions/${childBId}`)).json.data.status).toBe('CLOSED');
+    expect((await get(`/api/missions/${childBId}`, childBToken)).status).toBe(401);
+    expect((await get(`/api/missions/${rootId}`)).json.data.status).toBe('CLOSED');
+
+    // Exact accounting: 50 tADA returned in total across D (10), B (15), A (25), and 1 fee per node.
+    const ownerAfter = (await inner.listAddressUtxos(ownerAddress)).reduce(
+      (acc, u) => acc + BigInt(u.lovelace),
+      0n,
+    );
+    expect(ownerAfter - ownerBefore).toBe(50000000n);
+
+    const fees = await store.listFees('org-t10', 'devnet');
+    const branchFees = fees.filter(
+      (f) =>
+        f.missionId === grandchildDId || f.missionId === childBId || f.missionId === rootId,
+    );
+    // 3 fees from CreateRoot + Delegate(B) + Delegate(D), and 3 fees from Close(D) + Close(B) + Close(A).
+    expect(branchFees).toHaveLength(6);
+    const closeOpFees = branchFees.filter(
+      (f) =>
+        f.operationId === `${firstCloseOpId}:cascade:${grandchildDId}` ||
+        f.operationId === `${firstCloseOpId}:cascade:${childBId}` ||
+        f.operationId === resumeClose.json.data.operationId,
+    );
+    expect(closeOpFees).toHaveLength(3);
+  });
+
+  it('T10: missing UTxO data (UNKNOWN) on a descendant never marks it CLOSED, revokes its token, or closes parent', async () => {
+    resetSwitches();
+    (sw as any).clearHidden();
+    const { rootId, childBId, childBToken, grandchildDId, grandchildDToken } = await createTree();
+    const dView = (await get(`/api/missions/${grandchildDId}`)).json.data;
+    sw.unknownUtxoRefKey = `${dView.utxo.txHash}#${dView.utxo.outputIndex}`;
+
+    const submitsBefore = sw.txCount;
+    const res = await post(`/api/missions/${rootId}/close`, { operationId: randomUUID() });
+    expect(res.status).toBe(200);
+    expect(res.json.data.paymentState).toBe('UNKNOWN');
+    expect(res.json.data.result.cascade.completedNodes).toBe(0);
+    expect(sw.txCount).toBe(submitsBefore);
+
+    // Neither D nor B nor A was closed, and credentials survive.
+    expect((await get(`/api/missions/${grandchildDId}`)).json.data.status).toBe('ACTIVE');
+    expect((await get(`/api/missions/${grandchildDId}`, grandchildDToken)).status).toBe(200);
+    expect((await get(`/api/missions/${childBId}`)).json.data.status).toBe('ACTIVE');
+    expect((await get(`/api/missions/${childBId}`, childBToken)).status).toBe(200);
+    expect((await get(`/api/missions/${rootId}`)).json.data.status).toBe('ACTIVE');
+  });
+
+  it('T10: an external CLI close on D halts cascade until D is individually reconciled, then resumes B and A', async () => {
+    resetSwitches();
+    (sw as any).clearHidden();
+    const { rootId, childBId, grandchildDId, grandchildDToken } = await createTree();
+    const dMission = (await get(`/api/missions/${grandchildDId}`)).json.data;
+    const dUtxo = (await inner.getUtxo(dMission.utxo))!;
+    const sponsorUtxos = await inner.listAddressUtxos(TEST_ACTORS.S0.address);
+    const tip = await inner.chainTip();
+
+    // Simulate external close-mission CLI spending D directly on-chain without touching SQLite.
+    const cliBuilt = buildCloseTx({
+      mission: dMission,
+      missionUtxo: dUtxo,
+      mode: 'sponsored',
+      sponsorPkh: TEST_ACTORS.S0.keyHash,
+      sponsorUtxos,
+      currentSlot: tip.slot,
+      policyId: DEFAULT_POLICY_ID,
+      feeLovelace: '250000',
+      operationId: `cli-${randomUUID()}`,
+    });
+    expect(cliBuilt.ok).toBe(true);
+    if (!cliBuilt.ok) return;
+    const ownerSig = signAsOwnerDemo(cliBuilt.data.txCbor, 'O', registry);
+    expect(ownerSig.ok).toBe(true);
+    if (!ownerSig.ok) return;
+    const spSig = signAsSponsor(ownerSig.data.txCbor, 'S0', registry);
+    expect(spSig.ok).toBe(true);
+    if (!spSig.ok) return;
+    const cliTxHash = await inner.submit(spSig.data.txCbor);
+
+    // Cascade close on A must NOT silently assume D is closed; it stops at D asking for individual reconciliation.
+    const closeBeforeRecon = await post(`/api/missions/${rootId}/close`, {
+      operationId: randomUUID(),
+    });
+    expect(closeBeforeRecon.status).toBe(200);
+    expect(closeBeforeRecon.json.data.paymentState).toBe('UNKNOWN');
+    expect((await get(`/api/missions/${grandchildDId}`)).json.data.status).toBe('ACTIVE');
+    expect((await get(`/api/missions/${grandchildDId}`, grandchildDToken)).status).toBe(200);
+    expect((await get(`/api/missions/${childBId}`)).json.data.status).toBe('ACTIVE');
+    expect((await get(`/api/missions/${rootId}`)).json.data.status).toBe('ACTIVE');
+
+    // Individual reconciliation of D verifies burn + return and closes ONLY D.
+    const reconD = await post(`/api/missions/${grandchildDId}/reconcile`, { txHash: cliTxHash });
+    expect(reconD.status).toBe(200);
+    expect(reconD.json.data.reconciled).toBe(true);
+    expect(reconD.json.data.mission.status).toBe('CLOSED');
+    expect((await get(`/api/missions/${grandchildDId}`, grandchildDToken)).status).toBe(401);
+    expect((await get(`/api/missions/${childBId}`)).json.data.status).toBe('ACTIVE');
+    expect((await get(`/api/missions/${rootId}`)).json.data.status).toBe('ACTIVE');
+
+    // Now resuming cascade close on A closes the remaining B and A cleanly.
+    const closeAfterRecon = await post(`/api/missions/${rootId}/close`, {
+      operationId: randomUUID(),
+    });
+    expect(closeAfterRecon.status).toBe(200);
+    expect(closeAfterRecon.json.data.paymentState).toBe('CONFIRMED');
+    expect(closeAfterRecon.json.data.result.cascade).toMatchObject({
+      totalNodes: 2,
+      completedNodes: 2,
+      pendingNodes: 0,
+    });
+    expect((await get(`/api/missions/${childBId}`)).json.data.status).toBe('CLOSED');
+    expect((await get(`/api/missions/${rootId}`)).json.data.status).toBe('CLOSED');
   });
 });

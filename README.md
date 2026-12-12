@@ -120,9 +120,10 @@ No credential is published in this repository. An evaluator supplies their own
           │    token burned        (ADR-003)          │ owner_return_address in the datum
 ```
 
-- **One mission input per transition.** A close affects exactly one mission; closing a root
-  does **not** close its children — they keep their budget, token and credential and are
-  closed individually ([ADR-003](docs/adr/ADR-003-autocierre-de-mision.md) §2.2).
+- **One mission input per transaction.** At `94a9a9b`, closing a parent leaves its children
+  active and able to spend. Automatic branch closure is pending restoration (AL-10).
+  [ADR-003 §2.2](docs/adr/ADR-003-autocierre-de-mision.md) calls for the service to close
+  descendants first, with a separate confirmed transaction for each mission.
 - **Self-close is deliberate** and is the product's differentiator: an autonomous agent
   finishes its own mission without a human in the loop, while the destination of the funds
   stays fixed by the datum.

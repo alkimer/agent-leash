@@ -80,7 +80,6 @@ CREATE TABLE IF NOT EXISTS utxo_locks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_utxo_locks_operation_id ON utxo_locks(operation_id);
-CREATE INDEX IF NOT EXISTS idx_utxo_locks_expires_at ON utxo_locks(expires_at);
 
 CREATE TABLE IF NOT EXISTS organizations (
   org_id TEXT PRIMARY KEY,
@@ -291,6 +290,7 @@ const CLIENT_MISSION_TOKENS_MIGRATION_VERSION = '009_client_and_mission_tokens';
 const PROVIDERS_MIGRATION_VERSION = '010_providers';
 const PROVIDERS_X402_MIGRATION_VERSION = '011_providers_x402_fields';
 const LOCK_LEASES_MIGRATION_VERSION = '012_lock_leases';
+const CLOSE_CASCADES_MIGRATION_VERSION = '013_close_cascades';
 
 function addMissingColumns(
   db: SqliteDatabase,
@@ -485,6 +485,82 @@ export function applySchema(db: SqliteDatabase): void {
   ]);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_utxo_locks_expires_at ON utxo_locks(expires_at)`);
 
+  // 013_close_cascades (AL-10): durable branch close plans, per-node execution/reconciliation
+  // state, operation links across retries, and consumed sponsor input tracking.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS close_cascades (
+      cascade_id TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
+      network TEXT NOT NULL,
+      target_mission_id TEXT NOT NULL,
+      close_mode TEXT NOT NULL CHECK (close_mode IN ('sponsored', 'sovereign')),
+      actor_id TEXT NOT NULL,
+      sponsor_address TEXT,
+      phase TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 0,
+      executor_id TEXT,
+      lease_expires_at TEXT,
+      next_check_at TEXT,
+      last_reason TEXT,
+      details_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_close_cascades_schedule
+      ON close_cascades(phase, next_check_at);
+
+    CREATE TABLE IF NOT EXISTS close_cascade_nodes (
+      cascade_id TEXT NOT NULL REFERENCES close_cascades(cascade_id),
+      mission_id TEXT NOT NULL,
+      network TEXT NOT NULL,
+      node_order INTEGER NOT NULL,
+      parent_id TEXT,
+      depth INTEGER NOT NULL,
+      phase TEXT NOT NULL,
+      node_operation_id TEXT NOT NULL,
+      expected_utxo_tx_hash TEXT,
+      expected_utxo_index INTEGER,
+      reserved_lovelace TEXT NOT NULL,
+      owner_return_address TEXT NOT NULL,
+      tx_hash TEXT,
+      returned_lovelace TEXT,
+      fee_lovelace TEXT,
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      next_check_at TEXT,
+      last_reason TEXT,
+      evidence_json TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (cascade_id, mission_id)
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_cascade_active_node
+      ON close_cascade_nodes(network, mission_id)
+      WHERE phase NOT IN ('CONFIRMED', 'FAILED');
+
+    CREATE INDEX IF NOT EXISTS idx_cascade_nodes_op
+      ON close_cascade_nodes(node_operation_id);
+
+    CREATE TABLE IF NOT EXISTS close_cascade_links (
+      operation_id TEXT PRIMARY KEY,
+      cascade_id TEXT NOT NULL REFERENCES close_cascades(cascade_id),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_close_cascade_links_cascade
+      ON close_cascade_links(cascade_id);
+
+    CREATE TABLE IF NOT EXISTS sponsor_consumed_inputs (
+      network TEXT NOT NULL,
+      sponsor_address TEXT NOT NULL,
+      utxo_key TEXT NOT NULL,
+      operation_id TEXT NOT NULL,
+      consumed_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY (network, sponsor_address, utxo_key)
+    );
+  `);
+
   const insertMigration = db.prepare(
     `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
   );
@@ -500,6 +576,7 @@ export function applySchema(db: SqliteDatabase): void {
   insertMigration.run(PROVIDERS_MIGRATION_VERSION, now);
   insertMigration.run(PROVIDERS_X402_MIGRATION_VERSION, now);
   insertMigration.run(LOCK_LEASES_MIGRATION_VERSION, now);
+  insertMigration.run(CLOSE_CASCADES_MIGRATION_VERSION, now);
 
   const insertConfig = db.prepare(
     `INSERT OR IGNORE INTO runtime_config (key, value, description, updated_at) VALUES (?, ?, ?, ?)`,

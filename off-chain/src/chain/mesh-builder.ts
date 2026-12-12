@@ -58,7 +58,26 @@ import {
   plutusPayRedeemer,
   preprodMsToSlot,
 } from './mesh-codec.js';
-import { DemeterBlockfrostProvider } from './provider.js';
+import { ChainAdapterError, DemeterBlockfrostProvider, extractMissingInputRefs } from './provider.js';
+
+export type MeshEvalFailureKind = 'MISSING_INPUT' | 'SCRIPT_FAILURE' | 'TRANSPORT';
+
+/** Structured evaluation error thrown inside MeshTxBuilder so builders never lose phase/missing input details. */
+export class MeshEvaluationError extends Error {
+  readonly failureKind: MeshEvalFailureKind;
+  readonly missingInputs: OutRef[];
+
+  constructor(
+    message: string,
+    failureKind: MeshEvalFailureKind = 'SCRIPT_FAILURE',
+    missingInputs: OutRef[] = [],
+  ) {
+    super(message);
+    this.name = 'MeshEvaluationError';
+    this.failureKind = failureKind;
+    this.missingInputs = missingInputs;
+  }
+}
 
 
 function toMeshAssets(lovelace: Lovelace, assets: Record<string, Lovelace>): Asset[] {
@@ -196,7 +215,11 @@ export class DemeterMeshProvider implements IFetcher, IEvaluator, ISubmitter {
   async evaluateTx(tx: string) {
     const res = await this.blockfrost.evaluate(tx);
     if (!res.ok) {
-      throw new Error(res.error ?? 'Script evaluation failed');
+      throw new MeshEvaluationError(
+        res.error ?? 'Script evaluation failed',
+        res.failureKind ?? 'SCRIPT_FAILURE',
+        res.missingInputs ?? extractMissingInputRefs(res.error ?? ''),
+      );
     }
     return (res.exUnits ?? []).map((eu) => ({
       index: eu.index,
@@ -218,6 +241,7 @@ export interface MeshBuiltTx {
   missionId: MissionId;
   childIds?: MissionId[];
   datum?: MissionDatum;
+  sponsorFundingRefs?: OutRef[];
 }
 
 /**
@@ -1033,6 +1057,8 @@ export interface MeshCloseParams {
   missionUtxo: ChainUtxo;
   sponsorAddress: Address;
   sponsorUtxos: ChainUtxo[];
+  /** Sponsor UTxO keys (`txHash#outputIndex`) known to be recently spent or reserved. */
+  excludedSponsorInputs?: ReadonlySet<string>;
   operationId?: string;
   publicDescription?: string;
   publishOnChain?: boolean;
@@ -1042,22 +1068,106 @@ export interface MeshCloseParams {
   caps?: OperationalCaps;
 }
 
+export type MeshBuildFailure = {
+  ok: false;
+  error: { code: string; message: string; retryable: boolean };
+  failureKind: MeshEvalFailureKind;
+  missingInputs: OutRef[];
+};
+
+/** Classify errors thrown by `MeshTxBuilder.complete()` without leaking sensitive payloads. */
+export function classifyMeshBuildError(error: unknown): MeshBuildFailure {
+  if (error instanceof MeshEvaluationError) {
+    const code =
+      error.failureKind === 'TRANSPORT'
+        ? ErrorCodes.CHAIN_UNAVAILABLE
+        : ErrorCodes.TX_EVAL_FAILED;
+    return {
+      ok: false,
+      error: {
+        code,
+        message: error.message,
+        retryable: error.failureKind === 'TRANSPORT' || error.failureKind === 'MISSING_INPUT',
+      },
+      failureKind: error.failureKind,
+      missingInputs: error.missingInputs,
+    };
+  }
+  if (error instanceof ChainAdapterError) {
+    return {
+      ok: false,
+      error: error.apiError,
+      failureKind: error.apiError.retryable ? 'TRANSPORT' : 'SCRIPT_FAILURE',
+      missingInputs: [],
+    };
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  const missingInputs = extractMissingInputRefs(message);
+  const failureKind: MeshEvalFailureKind =
+    missingInputs.length > 0
+      ? 'MISSING_INPUT'
+      : /timeout|abort|ECONN|ENOTFOUND|fetch failed/i.test(message)
+        ? 'TRANSPORT'
+        : 'SCRIPT_FAILURE';
+  return {
+    ok: false,
+    error: {
+      code:
+        failureKind === 'TRANSPORT'
+          ? ErrorCodes.CHAIN_UNAVAILABLE
+          : ErrorCodes.TX_EVAL_FAILED,
+      message:
+        failureKind === 'MISSING_INPUT' || failureKind === 'SCRIPT_FAILURE'
+          ? `script evaluation failed: ${message}`
+          : message,
+      retryable: failureKind === 'TRANSPORT' || failureKind === 'MISSING_INPUT',
+    },
+    failureKind,
+    missingInputs,
+  };
+}
+
 /**
  * Build an unsigned real Plutus V3 `Close` transaction (burns mission token and
  * returns all mission ADA to `owner_return_address`).
  * Requires signatures from `owner` and `sponsor`.
  */
-export async function buildMeshCloseTx(params: MeshCloseParams): Promise<Result<MeshBuiltTx>> {
+export async function buildMeshCloseTx(
+  params: MeshCloseParams,
+): Promise<Result<MeshBuiltTx> | MeshBuildFailure> {
   const script = getAppliedMissionScript(params.blueprintPath);
   const sponsorPkh = extractPaymentKeyHash(params.sponsorAddress);
 
   const caps = params.caps ?? effectiveOperationalCaps();
+  const excluded = params.excludedSponsorInputs;
+  const candidateSponsorUtxos =
+    excluded && excluded.size > 0
+      ? params.sponsorUtxos.filter(
+          (u) => !excluded.has(`${u.ref.txHash.toLowerCase()}#${u.ref.outputIndex}`),
+        )
+      : params.sponsorUtxos;
+
+  if (params.sponsorUtxos.length > 0 && candidateSponsorUtxos.length === 0) {
+    return errCode(
+      ErrorCodes.CHAIN_UNAVAILABLE,
+      'Sponsor UTxO listing only returned recently spent inputs; waiting for indexer refresh',
+      true,
+    );
+  }
+
   const sponsorSelection = selectSponsorInputs({
-    utxos: params.sponsorUtxos,
+    utxos: candidateSponsorUtxos,
     minFundingLovelace: SPONSOR_FEE_FUNDING_LOVELACE,
     maxCollateralLovelace: BigInt(caps.maxCollateralLovelace),
   });
   if (!sponsorSelection.ok) {
+    if (excluded && excluded.size > 0 && params.sponsorUtxos.length > candidateSponsorUtxos.length) {
+      return errCode(
+        ErrorCodes.CHAIN_UNAVAILABLE,
+        `Sponsor change UTxO not yet visible after excluding spent input(s): ${sponsorSelection.error.message}`,
+        true,
+      );
+    }
     return sponsorSelection;
   }
   const { collateral, funding: sponsorFunding } = sponsorSelection.data;
@@ -1103,12 +1213,21 @@ export async function buildMeshCloseTx(params: MeshCloseParams): Promise<Result<
     .requiredSignerHash(sponsorPkh)
     .changeAddress(params.sponsorAddress);
 
-  const txHex = await tx.complete();
+  let txHex: string;
+  try {
+    txHex = await tx.complete();
+  } catch (error) {
+    return classifyMeshBuildError(error);
+  }
   const guard = assertBuiltTxWithinCaps(builtTxFeeAndCollateral(tx), caps);
   if (!guard.ok) {
     return guard;
   }
-  return ok({ txHex, missionId: params.mission.id });
+  return ok({
+    txHex,
+    missionId: params.mission.id,
+    sponsorFundingRefs: sponsorFunding.map((u) => u.ref),
+  });
 }
 
 export interface MeshTransferParams {

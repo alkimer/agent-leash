@@ -58,7 +58,7 @@ El diseño F05, E2E-07 y la línea 333 del MVP definen cierre individual. `spec/
 
 Los controladores recorren el subárbol en `off-chain/src/api/app.ts:2017–2121` y `real-engine.ts:932–1024`. Pueden revocar varias credenciales y generar varias comisiones. Un fallo intermedio puede dejar solo parte de la rama cerrada. La interfaz ofrece un único botón `Close` en `off-chain/frontend/src/App.tsx:1107–1110`. La Treasury sigue firmando y recibiendo el remanente. El problema es **quién puede pedir al servidor que firme y cuántas misiones afecta**. Aiken limita cada transacción individual en `on-chain/validators/mission.ak:127–157`.
 
-**Recomendación.** Para el hackathon, seguir F05 y ADR-002. Reservar el cierre individual a cliente y administrador. Si se conserva el cierre de rama, ofrecerlo como operación explícita, con listado de afectadas, coste y resultado por misión. Probar por separado permiso, efecto en hijas, reintento y fallo parcial. Dar a la prueba de idempotencia su propia misión activa.
+**Recomendación histórica sustituida el 12/12.** [ADR-003](adr/ADR-003-autocierre-de-mision.md) permite el autocierre y exige al servicio cerrar automáticamente la rama. En `94a9a9b` falta restaurar la cascada. Probar por separado el objetivo directo autorizado, el efecto en hijas y nietas y la recuperación tras un fallo parcial. Dar a la prueba de idempotencia su propia misión activa.
 
 ### 02. El panel puede pagar desde otra misión · Reproducido en Chromium
 
