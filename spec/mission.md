@@ -129,8 +129,7 @@ a second, independent layer, not the only one.
 
 [ADR-003 §2.2](../docs/adr/ADR-003-autocierre-de-mision.md) requires the service
 to close a branch automatically, descendants first. This takes multiple transactions.
-Each can succeed or fail independently. At `94a9a9b`, the service only closes the
-requested mission. Restoring the traversal is tracked under AL-10.
+Each can succeed or fail independently. The durable coordinator verifies each child before closing its parent. A direct ledger transaction still affects only one mission.
 
 ## On-chain guarantees vs. backend policies
 
@@ -178,7 +177,7 @@ Rows marked **No** are enforced, if at all, by the API, the ledger, or nothing.
 | Closing a branch | The validator checks each mission separately. | The service must verify each descendant’s burn and return before marking it closed (AL-10). |
 | Minimum UTxO on the remainder | **No.** The validator only requires `lovelace > 0`. | The ledger rejects it; the backend applies `MIN_UTXO_LOVELACE`. |
 | Who requested the signature (human or API identity) | **No.** The validator sees keys, never principals. | API authorization + custody. |
-| Protection of the key seeds | **No.** | Today plaintext in SQLite — ADR-001 §3.1, KMS/HSM pending. |
+| Protection of the key seeds | **No.** | Preprod uses encrypted SQLite roots and an external key. KMS/HSM pending. |
 | The service was actually delivered, the invoice is truthful | **No.** | Out of scope for P0. |
 
 Dust sent to the script address without a valid token can never be spent: it is
@@ -215,21 +214,6 @@ differently, this file wins.
 Limitation: INV-07 only detects the agent's *own key*. An agent controlling a
 second, unrelated key cannot be detected on-chain; the owner must only allow
 known recipients.
-
-### Numbering drift to fix elsewhere
-
-`off-chain/tests/security/invariants.test.ts` uses INV numbers with different
-meanings. The mapping to the canonical ids above (to be applied by the front
-that owns that file) is:
-
-| In the test today | Canonical |
-|---|---|
-| INV-01 (cap, allowlist) | INV-04 |
-| INV-02 (expiry on Pay/Delegate; Close allowed after expiry) | INV-04, plus INV-03/INV-05 for the close-after-expiry leg |
-| INV-03 (`mayDelegate=false`, `depth >= maxDepth`) | INV-02 |
-| INV-04 (delegation widening) | INV-02 |
-| INV-05 (conservation, min-UTxO floor, tampered body, double-spend) | INV-05; the min-UTxO floor is a backend/ledger rule, and tampering/double-spend are ledger rules, not validator invariants |
-| INV-06 (owner bodyHash mismatch, missing required signers) | INV-03 |
 
 ## Execution cost
 

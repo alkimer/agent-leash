@@ -6,7 +6,7 @@ Agent-Leash crea y custodia las wallets de cada cliente y entrega **credenciales
 
 > **Claves.** En `CHAIN_MODE=preprod` las claves de Treasury, Sponsor, claves por misión (`hd-agent-v1`)
 > y Distributor son **reales** (BIP-39 / CIP-1852), derivadas de **cuatro raíces separadas** guardadas
-> en la tabla `key_roots`. ⚠️ **Mejora pendiente crucial:** hoy las raíces están en texto plano en SQLite;
+> en la tabla `key_roots`. En preprod las raíces están cifradas con una clave externa y
 > deben pasar a KMS/HSM antes de manejar valor real (ADR-001 §3.1).
 > En modo `memory` (tests) las claves siguen siendo **simuladas** (HMAC, sin clave privada) y la API
 > lo indica con `simulatedKeys: true`. Los clientes creados antes de las claves reales también quedan
@@ -54,9 +54,8 @@ mueven por la API y firma Agent-Leash.
   misión — autocierre, [ADR-003](../docs/adr/ADR-003-autocierre-de-mision.md) §2.1**): devuelve los
   fondos a la Treasury y revoca el `TOKEN_MISSION` de esa misión al confirmarse el cierre.
   - **Alcance de la solicitud** (ADR-003 §2.2). El token solo puede indicar su propia misión.
-    El servicio debe derivar su rama y cerrar automáticamente los descendientes pendientes
-    antes del padre, con un `Close` por misión. En `94a9a9b` falta restaurar este recorrido
-    (AL-10). El contrato impide cerrar dos nodos en una transacción
+    El servicio deriva su rama y cierra automáticamente los descendientes pendientes
+    antes del padre, con un `Close` por misión. El contrato impide cerrar dos nodos en una transacción
     (`close_fails_with_parent_and_child_in_one_transaction`).
   - El destino del remanente **no es elegible por el solicitante**: el validador exige que vaya al
     `owner_return_address` del datum, es decir la Treasury del cliente, y rechaza cualquier
@@ -91,7 +90,7 @@ Demeter y espera la confirmación antes de marcar la operación `CONFIRMED`:
 ## Inventario de billeteras reales
 
 Toda billetera real vive en la base con su semilla y su titular (`custody_wallets`):
-- **Semillas:** tabla `key_roots` (⚠️ texto plano en SQLite en MVP → KMS/HSM pendiente).
+- **Semillas:** tabla `key_roots` (cifradas en preprod, KMS/HSM pendiente).
 - **Titular Agent-Leash:** `house_wallets` (Distributor, billeteras del smoke).
 - **Titular cliente:** `treasury_wallets`, `sponsor_wallets` y `agents` (claves derivadas por misión y legacy).
 
@@ -110,7 +109,7 @@ Toda billetera real vive en la base con su semilla y su titular (`custody_wallet
   Vence con `expiry_ms` y se revoca al confirmarse el `Close` de su misión.
 - CLI-10: al cerrar M mediante el servicio, procesar toda la rama de M de abajo hacia arriba.
   Cada nodo requiere evidencia propia de cierre. Ante un fallo, mostrar el progreso parcial y
-  reanudar sin duplicar transacciones. Preservar las demás ramas (ADR-003 §2.2, AL-10 pendiente).
+  reanudar sin duplicar transacciones. Preservar las demás ramas (ADR-003 §2.2, AL-10).
 - CLI-11: ningún principal puede alterar el destino del remanente de un cierre. El destino es el
   `owner_return_address` del datum y lo impone el validador, además del esquema `strict` de la API
   (ADR-003 §2.3).

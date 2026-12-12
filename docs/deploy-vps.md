@@ -30,10 +30,10 @@ independiente.
 > tADA. Era una decisión explícita de demo, no una filtración, pero convertía tráfico anónimo
 > en autoridad administrativa. **Se retira.**
 
-Reglas vigentes:
+**Requisito operativo.** Esta guía describe la configuración objetivo. La auditoría del 12/12 detectó una diferencia en la configuración alojada. Cambiar el repositorio no modifica el proxy existente. Verificarlo por separado antes de habilitar una demostración.
 
 1. **Ningún usuario anónimo obtiene privilegios de escritura.** La consola de administración
-   queda detrás de autenticación independiente (`auth_basic` sobre TLS alcanza para la demo).
+   requiere autenticación independiente compatible con el mecanismo de la API.
 2. **El proxy no inyecta credenciales.** Ni nginx en el servidor ni el proxy de Vite en local
    (`off-chain/frontend/vite.config.ts`) agregan el token admin a un pedido sin autorización.
    Quien quiera escribir presenta su propia credencial.
@@ -44,6 +44,8 @@ Reglas vigentes:
    `al_adm_…`, `al_own_…` y `al_agt_…` se rechazan con 401.
 
 ### Configuración de nginx para la consola
+
+El siguiente fragmento ilustra una barrera de acceso al sitio. La autenticación Basic y la credencial Bearer de la API comparten la cabecera `Authorization`. Para la consola alojada se necesita una sesión de portal independiente compatible con la identidad que recibe la API. Verificar el flujo efectivo de extremo a extremo antes de distribuir accesos.
 
 ```nginx
 # /etc/nginx/sites-available/agentleash.neurentia.tech  (extracto)
@@ -71,9 +73,9 @@ frente Acceso; esta guía cubre el proxy y el despliegue.
 El jurado puede evaluar el proyecto de dos maneras, ambas sin que publiquemos secretos:
 
 1. **Instancia propia, sin pedirnos nada** — `just frontend` desde un clon limpio levanta
-   todo el stack localmente (ver README). Solo hace falta la clave de proveedor preprod del
-   propio evaluador (`DEMETER_API_KEY`), que nunca pasa por nosotros.
-2. **Consola alojada del equipo** — se entregan credenciales Basic Auth de duración acotada,
+   el simulador sin archivos privados. Para preprod configurar el proveedor, la base persistente,
+   la clave externa de custodia y la credencial del operador según el README.
+2. **Consola alojada del equipo** — una vez validado el despliegue se entregan credenciales de duración acotada,
    **a pedido y por un canal privado** (el correo de contacto declarado en el formulario
    oficial del hackathon). No se publican en el repositorio. La organización de demostración
    es desechable y los fondos son tADA de preprod.
@@ -108,8 +110,8 @@ ssh <usuario@host> systemctl restart agent-leash-api     # reiniciar
   `current` de forma atómica, con `RELEASE_SHA` dentro de la release;
 - mantiene datos y secretos en `shared/` (`.env`, `data/`, `off-chain-data/`), enlazados a
   cada release: el directorio reemplazable no contiene estado;
-- verifica **disponibilidad real** (que `/api/health` responda `ok` y que la red anunciada sea
-  la esperada) y, si falla, **cancela** el despliegue volviendo a la release anterior.
+- comprueba que el usuario de cada unidad pueda ejecutar `tsx` tras instalar dependencias de producción. El ejecutor figura en `dependencies`,
+- guarda el destino de `current` antes de cambiarlo, valida las unidades de systemd y analiza el JSON de salud de API y MCP. La URL de MCP se configura con `AGENT_LEASH_MCP_HEALTH_URL` y por defecto apunta a `http://127.0.0.1:3102/health`. Ante un fallo restaura el destino anterior y comprueba ambos servicios otra vez. La reversión del código conserva la base compartida.
 
 ### Preparación del servidor (una sola vez)
 

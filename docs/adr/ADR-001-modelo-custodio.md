@@ -94,8 +94,8 @@ sequenceDiagram
 ### 3.1. Implementación MVP (11/12/2026) y mejora pendiente CRUCIAL
 
 - Las cuatro raíces (`hd-treasury-v1`, `hd-sponsor-v1`, `hd-agent-v1`, `hd-distributor-v1`) son mnemónicas BIP-39 de 24 palabras, generadas una vez por red y guardadas en la tabla SQLite **`key_roots`** (migración `007_custodial_key_roots`). Las cuentas se derivan con `m/1852'/1815'/<cuenta>'/0/0` (direcciones enterprise) por `CustodialKeyring` (`off-chain/src/chain/custody.ts`). Las variables `TREASURY_ROOT_SECRET_FILE`, `SPONSOR_KEY_FILE` y `AGENT_KEY_DIRECTORY` no se usan.
-- **⚠️ MEJORA PENDIENTE CRUCIAL (decisión del 11/12/2026: "al momento en la BD"):** hoy las mnemónicas están **en texto plano dentro de la base**. Quien copie `data/agent-leash.sqlite` tiene todos los fondos custodiados. Antes de manejar valor real hay que:
-  1. mover las raíces a un KMS/HSM, o como mínimo cifrarlas en reposo con una llave que **no** esté en la base;
+- Desde el 12/12, el servidor preprod exige cifrado de raíces con clave externa y migra las filas heredadas al iniciar. La copia de la base requiere la misma clave para recuperar las direcciones. Para operar con valor real todavía corresponde
+  1. mover la custodia de las raíces a KMS/HSM,
   2. hacer backup cifrado y fuera de línea de raíces + tabla de índices (`treasury_wallets`, `sponsor_wallets`, `agents`), con restauración probada en testnet;
   3. definir rotación y respuesta ante incidentes.
 - **Toda billetera real está en la base** (decisión 11/12/2026): semilla en `key_roots` y titular en `house_wallets` (Agent-Leash) o en `treasury_wallets` / `sponsor_wallets` / `agents` (cliente). La vista `custody_wallets` las junta. Las billeteras del smoke se importaron como de Agent-Leash (`house-wallets.ts import-smoke`); sus archivos `.mnemonic` siguen existiendo como copia.

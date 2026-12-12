@@ -60,12 +60,12 @@ When a mission delegates, the parent UTxO is **consumed and physically partition
 | Can two sibling sub-agents together outspend their parent? | **Impossible** — their budgets are disjoint UTxOs | MetaMask Delegation / ERC-7710 does **not** conserve budget across siblings: two sub-agents can sign off-chain delegations summing to more than the parent's balance and race for it **[audited]** |
 | Cost of validating a deep delegation | **O(1)** — narrowing is checked once, at partition time | Pactra debits ancestors on every spend: `O(depth)`, ~2.57M gas at depth 24 **[audited]** |
 | Cost of a prompt-injected invalid attempt | Fails in validation before touching funds | Pays gas to revert |
-| Assets | ADA or any native token, no bridge or per-type enforcer | Typically USDC-only **[audited]** |
+| Assets | ADA in the tested MVP | Typically USDC-only **[audited]** |
 | Allowlist & expiry | In the datum, enforced by the validator | Pactra: allowlist declarative in its gateway only, `expiresAt` absent **[audited]** |
 
 ## 5. The market gap
 
-We audited 15 competing projects at source level. **In Cardano, nothing has this core** **[audited]**:
+We audited 15 competing projects at source level. The following comparisons refer to the projects and versions reviewed during the event:
 
 - **Masumi** — bilateral escrow *after* purchase, with per-API-key limits in PostgreSQL. Complementary, not competing.
 - **Beni** — a permanent `1 owner ↔ 1 agent` smart wallet, ADA only, no delegation, and a whitelist bypass in `any_whitelisted`.
@@ -98,11 +98,26 @@ margin = subscription revenue + per-operation revenue
        − custody and support
 ```
 
-**Measured cost basis.** The sponsor pays every fee, so this is a real unit cost, not an estimate: **≈0.59–0.60 tADA** for CreateRoot, Pay or Close, and **≈0.97–1.09 tADA** for a Delegate creating 3–4 children. A full mission lifecycle — create, pay, delegate to 4, close — therefore costs roughly **2.9 tADA in fees** at current preprod protocol parameters.
+**Network fees measured on preprod.** A branch with four open children requires five closes. Using the sample fees in §3 gives an illustrative eight-transaction lifecycle:
 
-To turn that into money you must supply an ADA price and a volume, and both are **[assumption]**: we deliberately publish none, because a plausible-looking figure here would be fiction. The in-product values `topup_sim_usd_cents_per_ada` and `topup_markup_bps` are explicitly labelled **SIMULATED** in the code and are not a price we charge. **There is no billing, no revenue and no charging implemented.**
+| Step | Transactions | Fee in tADA |
+|---|---:|---:|
+| Create root | 1 | 0.595557 |
+| Pay | 1 | 0.593706 |
+| Delegate to four children | 1 | 1.087024 |
+| Close four leaves and their parent | 5 | 5 × 0.598424 |
+| **Illustrative total** | **8** | **5.268407** |
 
-What we can say with confidence: **the per-mission on-chain cost is small, fixed and known in advance**, and it does not grow with delegation depth — which is exactly the property an account-based competitor cannot offer.
+These fees come from different transactions. The number of open descendants determines the number of additional closes. On the NAVIDAD-2026 branch, the last three closes cost 1.776121 tADA and returned 100 tADA to the client. Returned principal belongs to the client. Test tokens have no cash value.
+
+**Two hypothetical break-even scenarios.** For illustration, assume a $10 service charge per completed lifecycle, $1 variable support cost per lifecycle and $600 monthly fixed costs. Assume no subscription revenue and a future ADA-denominated network fee numerically equal to the example above. These are planning assumptions. We have no validated price, billing or revenue.
+
+| Hypothetical USD per ADA | Contribution per lifecycle | Lifecycles per month to cover $600 |
+|---|---:|---:|
+| $0.50 | $10 − $1 − $2.6342 ≈ $6.37 | 95 |
+| $1.00 | $10 − $1 − $5.2684 ≈ $3.73 | 161 |
+
+The break-even volume rounds up using the unrounded fee. Larger branches and more payments increase network costs. Before a commercial trial, measure actual costs by branch size and validate willingness to pay.
 
 ## 8. What is not true yet
 

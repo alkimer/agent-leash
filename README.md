@@ -21,8 +21,8 @@ because the return address lives in the datum
 >
 > - **Cardano `preprod` testnet only.** Mainnet is prohibited in this MVP. No real value moves.
 > - **Custodial MVP.** Agent-Leash holds the client's keys ([ADR-001](docs/adr/ADR-001-modelo-custodio.md)).
->   Root seeds live in plaintext in SQLite today; moving them to KMS/HSM is a blocking
->   prerequisite before any real value. This is a known, documented gap, not a surprise.
+>   Preprod stores encrypted roots in SQLite and requires an external encryption key.
+>   Hardware-backed custody, key rotation and independent review remain prerequisites for real value.
 > - **x402 is not operational.** The `purchase` path returns `X402_DISABLED` and is disabled
 >   for this delivery. The provider catalogue is a registry, not a marketplace.
 > - **The in-memory chain is a simulator**, not Cardano. Results from `CHAIN_MODE=memory`
@@ -49,8 +49,7 @@ That single command prepares everything a clean clone needs and then reports ava
    chain codec imports it, so without this step a fresh clone cannot start at all;
 4. validates the chain mode and **fails closed** on an unknown value (never silently falls
    back to the simulator);
-5. refuses to start in `preprod` without a blueprint and an external provider key, so a real
-   signature is never attempted without a valid script;
+5. checks for the blueprint, provider key and external custody encryption configuration in `preprod`,
 6. checks that the ports are free **without killing any process it did not start**;
 7. waits for `/api/health` and verifies the API reports the **expected network and mode**
    before announcing that the stack is up.
@@ -98,8 +97,13 @@ cp .env.example .env
 | `DEPLOYMENT_MANIFEST` | `./config/preprod.json` or `./config/devnet.json` — script hash, address and caps. |
 | `DB_PATH` | SQLite file; `:memory:` for throwaway runs. |
 
-No credential is published in this repository. An evaluator supplies their own
-`DEMETER_API_KEY`; nothing else is required to talk to preprod.
+### Local preprod setup
+
+Start with the default simulator to check the dashboard. Use a separate installation and database for preprod. Set `CHAIN_MODE=preprod`, `NETWORK=preprod`, `DEPLOYMENT_MANIFEST=./config/preprod.json`, a persistent `DB_PATH`, your preprod `INDEXER_URL` and provider key. Set `KEY_ROOT_SECRET_FILE` to the absolute path of the external custody key file, readable only by its owner (0600).
+
+For an existing installation, restore the matching external key. Replacing it prevents access to the encrypted roots. For a new installation, generate a random 32-byte key outside the repository and keep a separate offline copy. Never share custodial wallets between two running installations.
+
+Run `just frontend`. When prompted locally, enter the operator credential configured via `API_AUTH_TOKEN` or generated at `data/private/preprod/admin-api-token`. The credential is held in browser memory until sign-out or reload. Never paste a provider key or custody key into the dashboard. A funded test Treasury and Sponsor are required to execute transactions. Use the Yaci integration command below for a disposable end-to-end run.
 
 ---
 
@@ -120,10 +124,11 @@ No credential is published in this repository. An evaluator supplies their own
           │    token burned        (ADR-003)          │ owner_return_address in the datum
 ```
 
-- **One mission input per transaction.** At `94a9a9b`, closing a parent leaves its children
-  active and able to spend. Automatic branch closure is pending restoration (AL-10).
-  [ADR-003 §2.2](docs/adr/ADR-003-autocierre-de-mision.md) calls for the service to close
-  descendants first, with a separate confirmed transaction for each mission.
+- **One mission input per transaction.** The service closes the subtree from leaves to root.
+  Each confirmed node burns one token, returns funds to its fixed beneficiary and revokes its
+  credential. An uncertain child pauses its ancestors. An asynchronous request returns HTTP 202
+  while work remains. Follow the same UUID with `get_operation` or `GET /api/operations/:operationId`.
+  See [ADR-003 §2.2](docs/adr/ADR-003-autocierre-de-mision.md).
 - **Self-close is deliberate** and is the product's differentiator: an autonomous agent
   finishes its own mission without a human in the loop, while the destination of the funds
   stays fixed by the datum.
@@ -205,10 +210,8 @@ per-mission and Distributor keys. That is the central limitation of the MVP, see
 - The script address in the table is exactly the bech32 enterprise-script address of that
   hash on a testnet (`addr_test`, header `0x70`), derived independently.
 
-> `blueprintHash` is the manifest's own digest convention and is not the sha256 of
-> `plutus.json`. **Re-run `just build` on the final delivered SHA and re-compare** before
-> submission; the values above are verified for the audit baseline, not yet for the
-> candidate SHA.
+> `blueprintHash` uses the JSON serialization digest. The byte-for-byte comparison
+> above uses the SHA-256 of the file produced by the Aiken build.
 >
 > The validator includes INV-07 (an agent can never be its own payee), introduced by
 > [ADR-001](docs/adr/ADR-001-modelo-custodio.md) D1.
@@ -230,13 +233,14 @@ exists with `valid_contract = true`.
 **Delegation is the differentiator**: the two transactions above split a budget into 4 and 3
 child missions, each with its own token, its own key and strictly narrower rules.
 
-**Caveats, stated plainly:**
+**Evidence and scope**
 
-- These transactions were produced by the smoke script and the recovery CLI
-  (`off-chain/src/cli/smoke-preprod.ts`, `close-mission.ts`) — **not** by the dashboard and
-  **not** by the MCP server. They are evidence of the protocol, not of the UI.
-- The script address currently holds **8 live UTxOs with ~150 tADA locked**: open missions
-  that were never closed. That is real state, not a clean demo.
+- The smoke and recovery CLI runs above demonstrate ledger behavior. The [NAVIDAD-2026
+  follow-up](docs/actividades/al-10-cascada-asincrona-durable-2026-12-12.md) records eight
+  closed missions and 150 tADA returned. Five nodes had already closed when the last
+  three-node cascade ran. The service revoked all eight mission credentials.
+- The dashboard and MCP integration have separate automated tests. A transaction hash
+  alone does not establish which user interface submitted it.
 - The CreateRoot/Pay/Close run used a 5 tADA budget, a 2 tADA per-payment cap and a 1 tADA
   payment. The in-memory simulator **rejects that same 1 tADA payment** because it applies a
   fixed 1.5 tADA minimum (`off-chain/src/chain/builder.ts`); use >= 1.5 tADA when replaying
@@ -263,15 +267,10 @@ Run it locally with `just frontend` (above); it connects to whichever network `.
 selects, and the launcher refuses to announce it as ready unless the API reports the
 expected network.
 
-**Access to the hosted instance is authenticated and is not public.** A previous demo
-configuration handed administrator rights to every anonymous visitor; that has been removed
-(see [AL-01 / decision 2](docs/deploy-vps.md#acceso-autenticado)). No token is published in
-this repository or in its documentation.
-
-> **For evaluators:** request access over the authorized channel described in
-> [`docs/deploy-vps.md`](docs/deploy-vps.md) — the team provides Basic Auth credentials over
-> TLS for the hosted console, or you can run the whole stack locally with `just frontend`,
-> which needs nothing from us beyond your own preprod provider key.
+**Evaluator access.** The local dashboard can use an explicit operator credential.
+For a hosted demo the team must separately verify the deployment's access controls before
+sharing a URL or issuing credentials. See [deployment guide](docs/deploy-vps.md).
+Do not assume that building this repository changes an existing reverse proxy.
 
 ---
 
@@ -289,8 +288,8 @@ Reproducing the off-chain suite without a local indexer:
 
 ```bash
 cd off-chain && CHAIN_MODE=memory INDEXER_URL= npx vitest run --reporter=basic
-cd off-chain && npm run typecheck
-cd off-chain && CHAIN_MODE=memory npx tsx src/cli/demo.ts   # end-to-end walkthrough on the simulator
+npm run typecheck
+CHAIN_MODE=memory npx tsx src/cli/demo.ts   # end-to-end walkthrough on the simulator
 ```
 
 Validator tests written by the team live in `on-chain/lib/mission/*.ak` and
@@ -300,22 +299,11 @@ storage, MCP, the security invariants and the full mission flow.
 
 ### Measured results
 
-Executed on 12/12/2026 on a clean clone of the audit baseline, with `node v24.13.1`,
-`npm 11.8.0`, `just 1.59.0`, `aiken v1.1.24+bacbeb3`, `Docker 29.9.2`:
-
-| Command | Result |
-|---|---|
-| `just build` | **pass** — `0 errors, 0 warnings`, 7 validators bundled, blueprint `sha256 3d417881…79799` |
-| `npm run typecheck` (off-chain) | **pass** — no TypeScript errors |
-| `npx tsx src/cli/demo.ts` (simulator) | **pass** — exit 0, INV checks and concurrency/locking checks reported `PASS` |
-| `npx vitest run` (`CHAIN_MODE=memory`, no indexer) | **4 failed / 78 passed / 1 skipped** across 21 files |
-| `just test` (includes the Yaci devnet E2E) | **not green yet** — blocked by the four failures above |
-
-The four failures are known, reproducible and being fixed (mission-close authorization,
-close scope versus `ADR-003` §2.2, and payment idempotency); they are tracked in
-`pendings-v1.md` and in the team's remediation plan. **This README does not claim RT-06 as
-met.** Results are re-measured and recorded per delivered SHA in
-[`docs/estados/`](docs/estados/).
+The [12 December verification record](docs/actividades/verificacion-p1-2026-12-12.md) identifies
+the tested implementation commit and records build, dashboard, Aiken and Yaci results.
+The run manifest in `devnet/.mission-yaci-run.json` must report `skipped: false`.
+To require a live devnet on a separate integration run, use
+`CARDANO_INIT_REQUIRE_DEVNET=1 just test-integration`.
 
 ---
 
@@ -330,8 +318,14 @@ operate a mission directly. Capabilities depend on the presented credential
 
 | Credential | Tools |
 |---|---|
-| `TOKEN_CLIENTE` (`al_cli_…`) | `create_mission`, `list_missions`, `get_mission`, `close_mission`, `revoke_mission_token`, `rotate_mission_token`, `get_balance`, `get_operation` |
-| `TOKEN_MISSION` (`al_msn_…`) | `get_mission`, `get_exposure`, `delegate_budget`, `pay`, `close_mission` (own mission only), `get_operation` |
+| `TOKEN_CLIENTE` (`al_cli_…`) | `create_mission`, `list_missions`, `get_mission`, `close_mission`, `revoke_mission_token`, `rotate_mission_token`, `get_balance`, `get_operation`, `get_exposure`, `delegate_budget`, `pay`, `list_operations`, `list_providers` |
+| `TOKEN_MISSION` (`al_msn_…`) | `get_mission`, `get_exposure`, `delegate_budget`, `pay`, `close_mission` (own mission only), `get_operation`, `get_missions`, `list_operations`, `list_providers` |
+
+For retryable `create_mission` calls, supply the same `operationId` and absolute `expiryMs`.
+After a self-close revokes the mission token, the authorized client can read the final status.
+The browser keeps outstanding creation and delegation requests in session storage, including
+the absolute deadline. A lost response triggers a lookup using the original UUID.
+Never include credentials in free-text fields.
 
 Tokens are shown once, stored only as SHA-256 hashes, and scoped to one organization.
 `purchase` / x402 is **disabled** for this delivery and is not offered as a capability.
@@ -390,8 +384,8 @@ bundled `LICENSE` files). This repository does not yet declare a license of its 
 
 Stated so that nothing here is oversold:
 
-1. **Custody.** Agent-Leash holds every key; client root seeds are stored in plaintext in
-   SQLite. KMS/HSM, encrypted backups and a rotation policy are prerequisites for real
+1. **Custody.** Agent-Leash holds every key; preprod encrypts root seeds in SQLite.
+   KMS/HSM, tested offline recovery and rotation are prerequisites for real
    value ([ADR-001](docs/adr/ADR-001-modelo-custodio.md) §3.1).
 2. **x402 is not operational.** `purchase` returns `X402_DISABLED` with the flag either way;
    no verified facilitator, no idempotent service delivery. The provider registry
@@ -402,9 +396,9 @@ Stated so that nothing here is oversold:
    (fixed 1.5 tADA) and UTxO behaviour. Only preprod transaction hashes are evidence.
 4. **Parallelism is not measured.** Execution is serialised per mission UTxO; no concurrency
    figure is claimed because none was measured.
-5. **Reconciliation gaps.** An operation left `UNKNOWN` is not resolved automatically, a
-   mission spent outside the API stays `ACTIVE` in the database, and expired missions do not
-   close themselves.
+5. **Recovery.** The close coordinator resumes durable work. Uncertain non-close operations
+   may require `POST /api/operations/:operationId/reconcile`. Check the existing ID before
+   submitting a new intent. Expired missions still require closure.
 6. **Preprod only.** Mainnet needs the P0/P1 items closed, an independent audit and a
    compliance review.
 7. **Pricing and billing are simulated.** Top-up prices in USD are computed from stored

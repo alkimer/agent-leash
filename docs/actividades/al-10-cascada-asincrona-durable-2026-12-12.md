@@ -108,7 +108,20 @@ Inspección realizada exclusivamente en modo lectura (`sqlite3` con `?mode=ro` y
 
 ---
 
-## 4. Pendiente para aprobación del usuario
+## 4. Estado histórico antes de la validación de preprod
 - **Despliegue temporal sin SHA (a demanda):** pendiente de autorización del usuario para validar de punta a punta antes de generar el commit candidato final.
 - **Commit candidato y despliegue final con SHA:** tras validar end-to-end, versionar en commit todos los archivos modificados y nuevos (`off-chain/src/api/cascade-coordinator.ts`, `off-chain/src/api/cascade-coordinator.test.ts`, `off-chain/frontend/src/features/payments/closeCascade.test.tsx`, `off-chain/src/chain/provider.ts`, `off-chain/tests/contract/utxo-state.test.ts` y este registro) para empaquetar con `git archive $SHA` en [deploy-vps.sh](file:///mnt/Datos/Proyectos/DevEx_Hackathon_2026/agent-leash/deploy-vps.sh#L102).
 - **Ejecución del cierre asíncrono controlado** sobre la raíz `964e9f80128f314a843f10c34d06ea7884580289b4e7f38a70dcc3d89cc08e06` (`3/3` nodos restantes: `Heladera`, `Licuadora`, `NAVIDAD-2026`) una vez autorizado tras el despliegue.
+
+
+## 5. Resultado posterior de NAVIDAD-2026
+
+El corte de las secciones 3 y 4 correspondía a cinco cierres de ocho. La comprobación posterior del 12/12 encontró las ocho misiones cerradas, sin reserva, con las ocho credenciales revocadas y ocho transacciones válidas. Se devolvieron 150 tADA al Treasury en el conjunto de los ocho cierres.
+
+| Última cascada | Tx en preprod | Bloque | Retorno en tADA | Comisión en lovelace |
+|---|---|---:|---:|---:|
+| Heladera | [bc4be66c9f](https://preprod.cardanoscan.io/transaction/bc4be66c9f2fdd2df2cbf32252250858fd18df18f21654e2d212e3148a36a4b6) | 5521213 | 10 | 592348 |
+| Licuadora | [f821e12b27](https://preprod.cardanoscan.io/transaction/f821e12b27ae07a99ac7dc21dd2cb62366ca66f64842ef0a3fe796d03179b64b) | 5521216 | 10 | 591917 |
+| Raíz | [ac32d79a7a](https://preprod.cardanoscan.io/transaction/ac32d79a7ae7e2cb7b4a3a707c61a69d1b32c4d6991ae170e82b082e84acd936) | 5521217 | 80 | 591856 |
+
+La última cascada confirmó los tres nodos restantes en aproximadamente 126 segundos. Las filas de intentos anteriores se conservan como historial. La validación P1 posterior se realizó con pruebas locales y Yaci, sin repetir operaciones en esta rama.

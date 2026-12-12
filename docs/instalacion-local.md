@@ -108,7 +108,7 @@ leen esas mismas dos claves, así que lanzador, servidor y proxy quedan alineado
 la **única** fuente de la ubicación de la base: `db-snapshot.sh` resuelve esa misma clave, de
 modo que no hay dos rutas distintas. Es relativa a la raíz del repositorio.
 
-*(Si prefieres no persistir en disco durante pruebas rápidas, usa `DB_PATH=:memory:`.)*
+Para pruebas rápidas del simulador se admite `DB_PATH=:memory:`. Preprod requiere almacenamiento persistente.
 
 `CHAIN_MODE` admite exactamente tres etiquetas: `memory` (simulador), `yaci` (DevNet local;
 el código todavía acepta el alias histórico `devnet`) y `preprod`. Cualquier otro valor
@@ -194,7 +194,8 @@ cd agent-leash/off-chain/frontend && npm run dev
   `node <ruta-del-repo>/off-chain/dist/mcp/index.js` (hace falta `npm run build` antes) con
   `AGENT_LEASH_API_URL=http://127.0.0.1:3001/api`.
 
-> **Acceso.** En `memory`/`devnet` la API corre abierta para desarrollo local. En `preprod`
-> exige token admin y **el proxy de Vite ya no lo agrega solo**: un visitante anónimo no
-> obtiene privilegios de escritura (hallazgo AL-01). Ver
-> [`deploy-vps.md`](deploy-vps.md#acceso-autenticado).
+### Acceso de la consola local
+
+En preprod se requieren `CHAIN_MODE=preprod`, `NETWORK=preprod`, `DEPLOYMENT_MANIFEST=./config/preprod.json`, una base persistente propia, un `INDEXER_URL` de preprod y la clave externa del proveedor. Configurá `KEY_ROOT_SECRET_FILE` con la ruta absoluta a un archivo de permisos 0600 fuera del repositorio. En una instalación nueva debe contener una clave aleatoria de 32 bytes codificada en hexadecimal. Guardá una copia independiente. Si restaurás una base, recuperá exactamente la clave original.
+
+La consola solicita la credencial del operador ante una respuesta 401. Usá la configurada en `API_AUTH_TOKEN` o la que genera el servidor local en `data/private/preprod/admin-api-token`. La sesión se borra al recargar o pulsar Salir. El token del operador, la clave del proveedor y la de cifrado tienen funciones diferentes. La consola solo solicita el primero.
