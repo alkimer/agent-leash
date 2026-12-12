@@ -192,6 +192,7 @@ const ROUTE_RULES: readonly RouteRule[] = [
   { methods: ['POST'], path: '/agents', roles: ADMIN_ONLY },
   { methods: ['GET'], path: '/admin/distributor', roles: ADMIN_ONLY },
   { methods: ['GET'], path: '/admin/wallets', roles: ADMIN_ONLY },
+  { methods: ['GET'], path: '/admin/house-wallets/transactions', roles: ADMIN_ONLY },
   { methods: ['POST'], path: '/admin/test-topups', roles: ADMIN_ONLY },
 ];
 

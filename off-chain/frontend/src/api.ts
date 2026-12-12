@@ -14,6 +14,7 @@ import type {
   FeeRecord,
   GeneratedProviderWallet,
   HealthResponse,
+  HouseWalletTransactionsView,
   IssuedCredential,
   LinkOwnerWalletRequest,
   McpConfig,
@@ -456,6 +457,12 @@ export const api = {
   /** Every real wallet (Agent-Leash's and clients') with on-chain balance. Preprod only. */
   getCustodyWallets(): Promise<CustodyWalletsView> {
     return request<CustodyWalletsView>('/api/admin/wallets');
+  },
+
+  /** Transaction history for Agent-Leash house wallets (distributor + any secondary house wallets). */
+  getHouseWalletTransactions(address?: string): Promise<HouseWalletTransactionsView> {
+    const qs = address ? `?address=${encodeURIComponent(address)}` : '';
+    return request<HouseWalletTransactionsView>(`/api/admin/house-wallets/transactions${qs}`);
   },
 
   /** Agents that can receive budget (on preprod: real HD agents only), with their organization. */

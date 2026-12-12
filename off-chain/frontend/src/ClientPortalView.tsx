@@ -65,8 +65,15 @@ export interface ClientPortalViewProps {
   ensuringSponsor: boolean;
   issuedTokensByMission: Record<string, string>;
   onStoreMissionToken: (missionId: string, token: string) => void;
+  issuedClientTokensByOrg?: Record<string, string>;
+  onStoreClientToken?: (orgId: string, token: string) => void;
   /** An operation started outside this view (pay, close, token, sponsor…) is in flight. */
   operationBusy?: boolean;
+  /**
+   * Top-ups are an operator action (POST /api/admin/test-topups is admin-only and funds come
+   * from the Distributor), so the client never sees the button; only Debug / Operator mode does.
+   */
+  canTopUp?: boolean;
   /** Reports this view's own in-flight operations (create, top-up, token) to the App. */
   onBusyChange?: (busy: boolean) => void;
 }
@@ -113,6 +120,9 @@ export function ClientPortalView({
   ensuringSponsor,
   issuedTokensByMission,
   onStoreMissionToken,
+  issuedClientTokensByOrg = {},
+  onStoreClientToken,
+  canTopUp = false,
   operationBusy = false,
   onBusyChange,
 }: ClientPortalViewProps) {
@@ -122,6 +132,9 @@ export function ClientPortalView({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [tokenPrefixes, setTokenPrefixes] = useState<Record<string, string>>({});
   const [issuingTokenId, setIssuingTokenId] = useState<MissionId | null>(null);
+  const [clientTokenPrefix, setClientTokenPrefix] = useState<string | null>(null);
+  const [issuingClientToken, setIssuingClientToken] = useState(false);
+  const [localClientTokens, setLocalClientTokens] = useState<Record<string, string>>({});
 
   // Movements state
   const [movementFilter, setMovementFilter] = useState<MovementFilter>('all');
@@ -150,7 +163,7 @@ export function ClientPortalView({
   const [topupSubmitting, setTopupSubmitting] = useState(false);
 
   // While any slow operation is in flight, every other write action is disabled.
-  const localBusy = createSubmitting || topupSubmitting || issuingTokenId !== null;
+  const localBusy = createSubmitting || topupSubmitting || issuingTokenId !== null || issuingClientToken;
   const busy = operationBusy || localBusy;
   const busyTitle = busy ? BUSY_HINT : undefined;
   useEffect(() => {
@@ -159,10 +172,9 @@ export function ClientPortalView({
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
 
   useEffect(() => {
-    if (!orgId) {
-      setTokenPrefixes({});
-      return;
-    }
+    setTokenPrefixes({});
+    setClientTokenPrefix(null);
+    if (!orgId) return;
     let cancelled = false;
     void api
       .getOrgDebug(orgId)
@@ -175,6 +187,11 @@ export function ClientPortalView({
           }
         }
         setTokenPrefixes(next);
+        const activeClientPrefix =
+          debug.handoff?.client?.credential?.tokenPrefix ??
+          debug.credentials?.find((cr) => cr.kind === 'client' && !cr.revokedAt)?.tokenPrefix ??
+          null;
+        setClientTokenPrefix(activeClientPrefix);
       })
       .catch(() => {
         // Best-effort prefix lookup; never block portal rendering.
@@ -413,10 +430,34 @@ export function ClientPortalView({
     }
   };
 
+  // --- Issue / Rotate TOKEN_CLIENTE ---
+  const handleIssueClientToken = async () => {
+    if (busy || !orgId) return;
+    setIssuingClientToken(true);
+    try {
+      const cred = await api.rotateClientCredential(orgId);
+      setClientTokenPrefix(cred.tokenPrefix);
+      if (cred.token) {
+        setLocalClientTokens((prev) => ({ ...prev, [orgId]: cred.token }));
+        onStoreClientToken?.(orgId, cred.token);
+        await handleCopy(`client-tok-${orgId}`, cred.token);
+        onBanner({
+          kind: 'success',
+          text: `TOKEN_CLIENTE ready and copied for ${orgName || orgId}. Previous token was revoked.`,
+        });
+      }
+      await onRefresh();
+    } catch (err) {
+      onError(err, 'Failed to rotate TOKEN_CLIENTE');
+    } finally {
+      setIssuingClientToken(false);
+    }
+  };
+
   // --- Top-up ---
   const handleTopUp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || !canTopUp) return;
     setTopupError(null);
     const totalLov = parseAmountToLovelace(topupAmount, 'ada');
     if (!totalLov) {
@@ -738,6 +779,9 @@ export function ClientPortalView({
     ? getCardanoExplorerUrl(effectiveNetwork, 'address', manifest.scriptAddress)
     : null;
   const sponsorShareBps = BigInt(distributor?.sponsorShareBps ?? 1000);
+  const plainClientToken = orgId
+    ? issuedClientTokensByOrg[orgId] ?? localClientTokens[orgId]
+    : undefined;
   const topupPreviewTotal = BigInt(parseAmountToLovelace(topupAmount, 'ada') ?? '0');
   const topupPreviewSponsor =
     topupTarget === 'treasury'
@@ -783,18 +827,20 @@ export function ClientPortalView({
             </button>
           </div>
 
-          <button
-            type="button"
-            className="cp-btn cp-btn--secondary"
-            disabled={busy}
-            title={busyTitle}
-            onClick={() => {
-              setTopupError(null);
-              setTopupOpen(true);
-            }}
-          >
-            Top-Up
-          </button>
+          {canTopUp && (
+            <button
+              type="button"
+              className="cp-btn cp-btn--secondary"
+              disabled={busy}
+              title={busyTitle}
+              onClick={() => {
+                setTopupError(null);
+                setTopupOpen(true);
+              }}
+            >
+              Top-Up
+            </button>
+          )}
 
           <button
             type="button"
@@ -903,6 +949,75 @@ export function ClientPortalView({
               <span className="cp-metric__hint">Close expired missions to return</span>
             </div>
           )}
+        </div>
+
+        <div className="cp-token-row" data-testid="cp-client-token-box">
+          <div className="cp-token-row__info">
+            <span className="cp-token-label">TOKEN_CLIENTE (Client Key)</span>
+            {plainClientToken ? (
+              <code
+                className="cp-token-code"
+                title={plainClientToken}
+                data-testid="cp-client-token"
+              >
+                {plainClientToken}
+              </code>
+            ) : clientTokenPrefix ? (
+              <code
+                className="cp-token-code cp-token-code--masked"
+                data-testid="cp-client-token"
+              >
+                {clientTokenPrefix}••••••••
+              </code>
+            ) : (
+              <span className="cp-token-hint" data-testid="cp-client-token">
+                Issue a client token for orchestrator API &amp; MCP access
+              </span>
+            )}
+          </div>
+
+          <div className="cp-token-row__actions">
+            {plainClientToken ? (
+              <>
+                <button
+                  type="button"
+                  className="cp-btn cp-btn--primary cp-btn--sm"
+                  data-testid="cp-copy-client-token"
+                  onClick={() => void handleCopy(`client-tok-${orgId}`, plainClientToken)}
+                >
+                  {copiedKey === `client-tok-${orgId}` ? 'Copied' : 'Copy'}
+                </button>
+                <button
+                  type="button"
+                  className="cp-btn cp-btn--subtle cp-btn--sm"
+                  disabled={busy}
+                  title={busyTitle ?? 'Rotate TOKEN_CLIENTE (revokes previous token)'}
+                  data-testid="cp-rotate-client-token"
+                  onClick={() => void handleIssueClientToken()}
+                >
+                  {issuingClientToken ? 'Generating…' : 'Rotate'}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="cp-btn cp-btn--primary cp-btn--sm"
+                disabled={busy}
+                title={
+                  busyTitle ??
+                  'Generate a fresh TOKEN_CLIENTE and copy it (revokes previous token)'
+                }
+                data-testid="cp-issue-client-token"
+                onClick={() => void handleIssueClientToken()}
+              >
+                {issuingClientToken
+                  ? 'Generating…'
+                  : clientTokenPrefix
+                    ? 'Rotate & Copy Token'
+                    : 'Issue & Copy Token'}
+              </button>
+            )}
+          </div>
         </div>
 
         {advancedMode && (
@@ -1037,21 +1152,23 @@ export function ClientPortalView({
               </div>
             )}
 
-            <div className="cp-wallet-card__footer">
-              <button
-                type="button"
-                className="cp-btn cp-btn--subtle cp-btn--sm"
-                disabled={busy}
-                title={busyTitle}
-                onClick={() => {
-                  setTopupTarget('split');
-                  setTopupError(null);
-                  setTopupOpen(true);
-                }}
-              >
-                Top-Up Client
-              </button>
-            </div>
+            {canTopUp && (
+              <div className="cp-wallet-card__footer">
+                <button
+                  type="button"
+                  className="cp-btn cp-btn--subtle cp-btn--sm"
+                  disabled={busy}
+                  title={busyTitle}
+                  onClick={() => {
+                    setTopupTarget('split');
+                    setTopupError(null);
+                    setTopupOpen(true);
+                  }}
+                >
+                  Top-Up Client
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Sponsor Wallet */}
@@ -1143,21 +1260,23 @@ export function ClientPortalView({
                   </div>
                 )}
 
-                <div className="cp-wallet-card__footer">
-                  <button
-                    type="button"
-                    className="cp-btn cp-btn--subtle cp-btn--sm"
-                    disabled={busy}
-                    title={busyTitle}
-                    onClick={() => {
-                      setTopupTarget('sponsor');
-                      setTopupError(null);
-                      setTopupOpen(true);
-                    }}
-                  >
-                    Top-Up Sponsor
-                  </button>
-                </div>
+                {canTopUp && (
+                  <div className="cp-wallet-card__footer">
+                    <button
+                      type="button"
+                      className="cp-btn cp-btn--subtle cp-btn--sm"
+                      disabled={busy}
+                      title={busyTitle}
+                      onClick={() => {
+                        setTopupTarget('sponsor');
+                        setTopupError(null);
+                        setTopupOpen(true);
+                      }}
+                    >
+                      Top-Up Sponsor
+                    </button>
+                  </div>
+                )}
               </>
             ) : (
               <div className="cp-wallet-card__footer">
@@ -1609,7 +1728,7 @@ export function ClientPortalView({
       )}
 
       {/* Modal: Top-Up */}
-      {topupOpen && (
+      {canTopUp && topupOpen && (
         <div
           className={`cp-modal-backdrop ${busyHostClass(topupSubmitting)}`}
           role="dialog"

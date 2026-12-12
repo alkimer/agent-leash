@@ -74,6 +74,7 @@ import type {
   CascadeTurnHandle,
 } from './cascade-coordinator.js';
 import { buildMcpConfig } from './orgs.js';
+import { buildHouseWalletTransactions } from './house-wallets.js';
 
 /** Fallback minimum ADA kept in a mission continuation output when inline datum CBOR is unavailable. */
 const MIN_CONTINUATION = 1_500_000n;
@@ -1669,6 +1670,32 @@ export function registerRealChainRoutes(app: Express, ctx: RealEngineContext): v
         }),
       );
       send(res, ok({ network, wallets: withBalances, observedAt: new Date().toISOString() }));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/house-wallets/transactions', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const distributor = keyring.distributor();
+      const recorded = store
+        .listCustodyWallets(network)
+        .filter((w) => w.holder === 'agent-leash')
+        .map((w) => ({ role: w.role, address: w.address, walletRef: w.walletRef }));
+      const houseWallets = recorded.some((w) => w.address === distributor.address)
+        ? recorded
+        : [{ role: 'distributor', address: distributor.address, walletRef: 'distributor' }, ...recorded];
+      const addressFilter = typeof req.query.address === 'string' && req.query.address.trim()
+        ? req.query.address.trim()
+        : undefined;
+      const payload = await buildHouseWalletTransactions({
+        store,
+        chain,
+        network,
+        houseWallets,
+        addressFilter,
+      });
+      send(res, ok(payload));
     } catch (error) {
       next(error);
     }

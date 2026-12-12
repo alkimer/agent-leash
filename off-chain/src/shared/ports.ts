@@ -74,11 +74,23 @@ export interface ConfirmedTx {
   confirmedAt?: string;
 }
 
+export interface AddressTxSummary {
+  txHash: string;
+  blockHeight?: number;
+  blockTimeMs?: number;
+  receivedLovelace: Lovelace;
+  sentLovelace: Lovelace;
+  netLovelace: string;
+  fee?: Lovelace;
+  counterparties: Address[];
+}
+
 /** Port for Cardano chain queries, evaluation, and submission (implemented by C02). */
 export interface ChainPort {
   getUtxo(ref: OutRef): Promise<ChainUtxo | null>;
   listScriptUtxos(): Promise<ChainUtxo[]>;
   listAddressUtxos(address: Address): Promise<ChainUtxo[]>;
+  listAddressTransactions?(address: Address, limit?: number): Promise<AddressTxSummary[]>;
   protocolParams(): Promise<unknown>;
   chainTip(): Promise<{ slot: number; timeMs: number; block?: string }>;
   evaluate(txCbor: string): Promise<EvalResult>;

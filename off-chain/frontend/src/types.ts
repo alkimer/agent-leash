@@ -608,6 +608,31 @@ export type CustodyWalletsView = {
   observedAt: string;
 };
 
+export type HouseWalletTransactionEntry = {
+  id: string;
+  txHash?: string;
+  walletAddress: Address;
+  walletRole: string;
+  kind: 'TOP_UP' | 'INCOMING' | 'OUTGOING' | 'SELF';
+  direction: 'in' | 'out' | 'self';
+  amountLovelace: Lovelace;
+  netLovelace: string;
+  fee?: Lovelace;
+  status: string;
+  timestamp: string;
+  blockHeight?: number;
+  orgId?: string;
+  topupId?: string;
+  counterparties: Address[];
+  errorMessage?: string | null;
+};
+
+export type HouseWalletTransactionsView = {
+  network: Network;
+  observedAt: string;
+  transactions: HouseWalletTransactionEntry[];
+};
+
 export interface ProviderRecord {
   providerId: string;
   name: string;

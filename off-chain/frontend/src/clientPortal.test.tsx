@@ -11,7 +11,15 @@ import {
   org,
   policy,
 } from './test/apiMock';
-import type { CustodyWalletsView, FeeRecord, OrgDebugView, ProviderRecord, TopUpRecord } from './types';
+import type {
+  CustodyWalletsView,
+  DistributorView,
+  FeeRecord,
+  HouseWalletTransactionsView,
+  OrgDebugView,
+  ProviderRecord,
+  TopUpRecord,
+} from './types';
 
 function makeVendor(
   over: Partial<ProviderRecord> & { providerId: string; name: string; walletAddress: string },
@@ -30,7 +38,10 @@ function withPortalEndpoints(
     topups?: TopUpRecord[];
     fees?: FeeRecord[];
     custodyWallets?: CustodyWalletsView;
+    distributor?: DistributorView;
+    houseWalletTxs?: HouseWalletTransactionsView;
     orgDebugByOrg?: Record<string, OrgDebugView>;
+    onRotateClientToken?: (orgId: string) => unknown | Promise<unknown>;
     onCreateRoot?: (body: Record<string, unknown>) => unknown | Promise<unknown>;
     onRotateToken?: (missionId: string) => unknown | Promise<unknown>;
     onTopUp?: (body: Record<string, unknown>) => unknown;
@@ -87,11 +98,25 @@ function withPortalEndpoints(
     if (method === 'GET' && path === '/api/admin/wallets' && extra.custodyWallets) {
       return ok(extra.custodyWallets);
     }
+    if (method === 'GET' && path === '/api/admin/distributor' && extra.distributor) {
+      return ok(extra.distributor);
+    }
+    if (
+      method === 'GET' &&
+      path === '/api/admin/house-wallets/transactions' &&
+      extra.houseWalletTxs
+    ) {
+      return ok(extra.houseWalletTxs);
+    }
     const debugMatch = /^\/api\/orgs\/([^/]+)\/debug$/.exec(path);
     if (method === 'GET' && debugMatch && extra.orgDebugByOrg) {
       const targetOrg = decodeURIComponent(debugMatch[1]!);
       const view = extra.orgDebugByOrg[targetOrg];
       if (view) return ok(view);
+    }
+    const clientCredMatch = /^\/api\/orgs\/([^/]+)\/client-credential$/.exec(path);
+    if (method === 'POST' && clientCredMatch && extra.onRotateClientToken) {
+      return ok(await extra.onRotateClientToken(decodeURIComponent(clientCredMatch[1]!)));
     }
 
     return baseFetch(input as RequestInfo, init);
@@ -254,7 +279,8 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     expect(screen.queryByRole('button', { name: 'Operación' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Clients' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Vendors' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Debug · Wallets' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Debug · Client Wallets' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Agent-Leash Wallets' })).toBeNull();
 
     // Balance summary: 500 treasury + (60 + 20 + 10) reserved in missions + 25 sponsor = 615 tADA
     expect(within(portal).getByTestId('cp-total-balance').textContent).toBe('615 tADA');
@@ -327,7 +353,8 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     expect(screen.getByRole('button', { name: 'Operación' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Clients' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Vendors' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Debug · Wallets' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Debug · Client Wallets' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Agent-Leash Wallets' })).toBeTruthy();
   });
 
   it('creates a mission with Max Depth, displays TOKEN_MISSION with Copy button, and tops up funds', async () => {
@@ -391,7 +418,11 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     // Empty state uses "+ New Mission" (never "Create first mission")
     expect(screen.getAllByRole('button', { name: '+ New Mission' }).length).toBeGreaterThanOrEqual(2);
 
-    // Top-up modal
+    // A client never sees Top-Up: it is an operator action (admin-only endpoint, Distributor funds).
+    expect(screen.queryByRole('button', { name: /Top-Up/ })).toBeNull();
+
+    // Operator (Debug mode) still tops up from the portal.
+    await user.click(screen.getByTestId('debug-mode-toggle'));
     await user.click(screen.getByRole('button', { name: 'Top-Up' }));
     const topupDialog = await screen.findByRole('dialog', { name: 'Top-Up' });
     await user.click(within(topupDialog).getByRole('button', { name: '250 tADA' }));
@@ -509,7 +540,7 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     expect((within(card).getByTestId('cp-issue-token-slow-root') as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it('Debug · Wallets omits handoff section and shows only the selected client wallets', async () => {
+  it('Debug · Client Wallets omits handoff section and shows only the selected client wallets', async () => {
     const server = createMockServer({
       orgs: [org('org-a', 'Acme Corp'), org('org-b', 'Beta Labs')],
       missionsByOrg: { 'org-a': [], 'org-b': [] },
@@ -623,7 +654,7 @@ describe('Client Portal (Apple-style minimalist view)', () => {
 
     await signInAsClient(user, 'org-a');
     await user.click(screen.getByTestId('debug-mode-toggle'));
-    await user.click(screen.getByRole('button', { name: 'Debug · Wallets' }));
+    await user.click(screen.getByRole('button', { name: 'Debug · Client Wallets' }));
 
     await screen.findByText('Wallets del cliente org-a');
     expect(screen.queryByText('Qué entregar al cliente')).toBeNull();
@@ -632,5 +663,212 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     expect(screen.queryByText('Cliente org-b')).toBeNull();
     expect(screen.queryByText('addr_test1house_distributor_000000000000000000000000000000')).toBeNull();
     expect(screen.queryByText(/addr_test1org_b_treasury/)).toBeNull();
+  });
+
+  it('displays TOKEN_CLIENTE in Client Portal and allows rotating and copying it', async () => {
+    const server = createMockServer({
+      orgs: [org('org-a', 'Acme Corp')],
+      missionsByOrg: { 'org-a': [] },
+    });
+
+    const orgDebugA: OrgDebugView = {
+      org: org('org-a', 'Acme Corp'),
+      network: 'preprod',
+      mode: 'preprod',
+      simulatedKeys: false,
+      observedAt: '2026-12-12T12:00:00.000Z',
+      wallets: [],
+      agents: [],
+      missionTokens: [],
+      credentials: [],
+      missions: { active: 0, total: 0, reservedLovelace: '0' },
+      handoff: {
+        apiBaseUrl: 'http://localhost:3000',
+        client: {
+          credential: {
+            credentialId: 'cred-cli-1',
+            orgId: 'org-a',
+            kind: 'client',
+            tokenPrefix: 'al_cli_demo12…',
+            createdAt: '2026-12-12T10:00:00.000Z',
+          },
+          usage: 'Bearer <TOKEN_CLIENTE>',
+        },
+        missions: [],
+        agents: [],
+        neverShared: [],
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      withPortalEndpoints(server.fetch, {
+        orgDebugByOrg: { 'org-a': orgDebugA },
+        onRotateClientToken: (id) => ({
+          credentialId: 'cred-cli-2',
+          orgId: id,
+          kind: 'client',
+          tokenPrefix: 'al_cli_fresh9…',
+          createdAt: '2026-12-12T12:05:00.000Z',
+          token: 'al_cli_fresh999_secret_token',
+        }),
+      }),
+    );
+
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+    render(<App />);
+
+    const portal = await signInAsClient(user, 'org-a');
+    expect(within(portal).getByText('TOKEN_CLIENTE (Client Key)')).toBeTruthy();
+
+    await waitFor(() => {
+      expect(within(portal).getByTestId('cp-client-token').textContent).toBe('al_cli_demo12…••••••••');
+    });
+
+    await user.click(within(portal).getByTestId('cp-issue-client-token'));
+
+    await waitFor(() => {
+      expect(within(portal).getByTestId('cp-client-token').textContent).toBe(
+        'al_cli_fresh999_secret_token',
+      );
+    });
+    expect(writeText).toHaveBeenCalledWith('al_cli_fresh999_secret_token');
+    expect(within(portal).getByTestId('cp-copy-client-token')).toBeTruthy();
+    expect(within(portal).getByTestId('cp-rotate-client-token')).toBeTruthy();
+
+    writeText.mockClear();
+    await user.click(within(portal).getByTestId('cp-copy-client-token'));
+    expect(writeText).toHaveBeenCalledWith('al_cli_fresh999_secret_token');
+  });
+
+  it('Agent-Leash Wallets tab shows Distributor prominently first, auxiliary house wallets, and transaction history', async () => {
+    const server = createMockServer({
+      orgs: [org('org-a', 'Acme Corp')],
+      missionsByOrg: { 'org-a': [] },
+    });
+
+    const distributorAddress = 'addr_test1house_distributor_000000000000000000000000000000';
+    const smokeAddress = 'addr_test1house_smoke_owner_111111111111111111111111111111';
+
+    const custodyWallets: CustodyWalletsView = {
+      network: 'preprod',
+      observedAt: '2026-12-12T12:00:00.000Z',
+      wallets: [
+        {
+          network: 'preprod',
+          holder: 'agent-leash',
+          orgId: null,
+          role: 'smoke-owner',
+          walletRef: 'smoke-owner',
+          rootRef: 'root-house',
+          accountIndex: 1,
+          derivationPath: "m/1852'/1815'/1'/0/0",
+          addressKind: 'enterprise',
+          address: smokeAddress,
+          keyHash: 'kh-smoke',
+          createdAt: '2026-12-12T10:00:00.000Z',
+          confirmedLovelace: '50000000',
+          utxoCount: 1,
+        },
+        {
+          network: 'preprod',
+          holder: 'agent-leash',
+          orgId: null,
+          role: 'distributor',
+          walletRef: 'distributor',
+          rootRef: 'hd-distributor-v1',
+          accountIndex: 0,
+          derivationPath: "m/1852'/1815'/0'/0/0",
+          addressKind: 'enterprise',
+          address: distributorAddress,
+          keyHash: 'kh-distributor-9999',
+          createdAt: '2026-12-12T09:00:00.000Z',
+          confirmedLovelace: '1250000000',
+          utxoCount: 4,
+        },
+      ],
+    };
+
+    const distributor: DistributorView = {
+      address: distributorAddress,
+      derivationPath: "m/1852'/1815'/0'/0/0",
+      rootRef: 'hd-distributor-v1',
+      confirmedLovelace: '1250000000',
+      utxoCount: 4,
+      sponsorShareBps: 1000,
+      network: 'preprod',
+    };
+
+    const houseWalletTxs: HouseWalletTransactionsView = {
+      network: 'preprod',
+      observedAt: '2026-12-12T12:00:00.000Z',
+      transactions: [
+        {
+          id: 'tx-topup-1',
+          txHash: 'a'.repeat(64),
+          walletAddress: distributorAddress,
+          walletRole: 'distributor',
+          kind: 'TOP_UP',
+          direction: 'out',
+          amountLovelace: '100000000',
+          netLovelace: '-100000000',
+          status: 'CONFIRMED',
+          timestamp: '2026-12-12T11:30:00.000Z',
+          orgId: 'fravega',
+          topupId: 'topup-1',
+          counterparties: ['addr_test1fravega_treasury'],
+        },
+        {
+          id: 'tx-in-1',
+          txHash: 'b'.repeat(64),
+          walletAddress: distributorAddress,
+          walletRole: 'distributor',
+          kind: 'INCOMING',
+          direction: 'in',
+          amountLovelace: '500000000',
+          netLovelace: '500000000',
+          status: 'CONFIRMED',
+          timestamp: '2026-12-12T10:00:00.000Z',
+          counterparties: [],
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      withPortalEndpoints(server.fetch, {
+        custodyWallets,
+        distributor,
+        houseWalletTxs,
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await signInAsClient(user, 'org-a');
+    await user.click(screen.getByTestId('debug-mode-toggle'));
+    await user.click(screen.getByRole('button', { name: 'Agent-Leash Wallets' }));
+
+    const houseView = await screen.findByTestId('agent-leash-wallets-view');
+    const hero = within(houseView).getByTestId('house-distributor-hero');
+    expect(within(hero).getByText('Agent-Leash Distributor (Funding Stock)')).toBeTruthy();
+    await waitFor(() => {
+      expect(within(hero).getByTestId('house-distributor-balance').textContent).toBe('1,250 tADA');
+    });
+    expect(within(hero).getByTestId('house-distributor-address').textContent).toBe(distributorAddress);
+
+    expect(within(houseView).getByText('Smoke · Test Client')).toBeTruthy();
+    expect(within(houseView).getByText('Client Top-Up')).toBeTruthy();
+    expect(within(houseView).getByText('fravega')).toBeTruthy();
+    expect(within(houseView).getByText('Incoming Funding')).toBeTruthy();
+    expect(within(houseView).getByText('-100 tADA')).toBeTruthy();
+    expect(within(houseView).getByText('+500 tADA')).toBeTruthy();
+
+    // Filter to Incoming (+) only
+    await user.click(within(houseView).getByRole('button', { name: 'Incoming (+)' }));
+    expect(within(houseView).queryByText('Client Top-Up')).toBeNull();
+    expect(within(houseView).getByText('Incoming Funding')).toBeTruthy();
   });
 });
