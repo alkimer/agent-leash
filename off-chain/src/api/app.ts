@@ -2580,7 +2580,19 @@ export function createApp(deps: ApiDependencies): Express {
         .map((a) => ({
           ...a,
           agentId: a.agentId ?? a.agentPkh,
-          spendable: a.maxSinglePayment,
+          // AL-32 / T19. This field used to carry `maxSinglePayment`: a per-payment
+          // ceiling published under the name of a balance. That is exactly the
+          // conflation AL-32 reports, and it made `sum(byAgent.spendable)` a wrong
+          // answer to "how much is still spendable". It is kept only so a pre-AL-32
+          // consumer keeps parsing, and it now means the same thing it means on a
+          // mission row and in the MCP server: the expiry-aware balance.
+          //
+          // The three distinct magnitudes travel in their own fields, which is what
+          // the dashboard and the MCP server read:
+          //   availableNow        spendable with the current clock (0 once expired)
+          //   maxSinglePayment    min(cap, availableNow) -- never a balance
+          //   expiredRecoverable  reserved on an expired row, pending its Close
+          spendable: a.availableNow,
           activeMissions: a.missionCount,
         }));
 

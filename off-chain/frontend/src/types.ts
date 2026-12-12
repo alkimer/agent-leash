@@ -275,7 +275,11 @@ export type AgentExposure = {
   agentId: string;
   agentPkh?: KeyHash;
   reserved: Lovelace;
-  /** Expiry-blind; the API maps it to `maxSinglePayment`. Do not display. */
+  /**
+   * Legacy alias of `availableNow` (AL-32). Before AL-32 the API put the agent's
+   * `maxSinglePayment` here, so the same name meant a balance on a mission row and a
+   * ceiling on an agent row. Prefer the explicit fields below.
+   */
   spendable: Lovelace;
   activeMissions: number;
   availableNow?: Lovelace;

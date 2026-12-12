@@ -251,9 +251,13 @@ export function buildExposureView(
           agentId: a.agentId,
           reserved: big(a.reserved).toString(),
           availableCurrent: big(a.availableNow).toString(),
-          // The legacy `spendable` field of /api/exposure is the agent's
-          // maxSinglePayment, not a balance; read the explicit field first.
-          maxSinglePayment: big(a.maxSinglePayment ?? a.spendable).toString(),
+          // Read the explicit ceiling, and only the explicit ceiling. Since AL-32 the
+          // API's legacy `spendable` is a balance, not a ceiling, so falling back to
+          // it would present a balance as "how much one payment may be" -- an
+          // overstatement that could invite a payment the validator rejects. An
+          // absent ceiling means an API older than AL-32: report 0 and understate,
+          // which is the safe direction for a limit.
+          maxSinglePayment: big(a.maxSinglePayment ?? '0').toString(),
           activeMissions: a.activeMissions,
         }))
         .sort((x, y) => x.agentId.localeCompare(y.agentId))

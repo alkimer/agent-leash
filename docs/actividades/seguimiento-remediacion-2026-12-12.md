@@ -12,14 +12,24 @@ Registro del coordinador. Cumple §7.4 del documento rector: estado, evidencia y
 | Medición | Base (`f0f46c9`) | Corte 12/12 13:10 | Comando |
 |---|---|---|---|
 | **`just test` completo** | no llegaba a exit 0 | **exit 0** (blueprint · aiken · off-chain · devnet) | `just test` |
-| Suite off-chain (`memory`) | 78 aprobadas · **4 fallidas** · 1 omitida (83) | **168 aprobadas · 0 fallidas** · 3 omitidas (171) | `CHAIN_MODE=memory INDEXER_URL= npx vitest run` |
+| Suite off-chain (`memory`) | 78 aprobadas · **4 fallidas** · 1 omitida (83) | **200 aprobadas · 0 fallidas** · 3 omitidas (203) | `CHAIN_MODE=memory INDEXER_URL= npx vitest run` |
 | Suite off-chain (fase devnet) | las de devnet se omitían | **170 aprobadas · 0 fallidas · 0 omitidas** | fase `test-integration` de `just test` |
-| Suite del dashboard | no existía | **27 aprobadas** (T16 · T17) | `cd off-chain/frontend && npm test` |
+| Suite del dashboard | no existía | **31 aprobadas** (T16 · T17 · cascada de cierre) | `cd off-chain/frontend && npm test` |
 | Aiken | 27 checks | **83 checks**, 0 errores, 0 advertencias | `aiken check` |
 | `npm run typecheck` | 10 errores transitorios durante la remediación | **0 errores** | `npm run typecheck` |
 | `just build` | Pasaba | **Pasa, exit 0** | `just build` |
 | Build del frontend | Pasaba | **Pasa** (331,62 kB, 36 módulos) | `cd off-chain/frontend && npm run build` |
 | Blueprint reproducible | — | **byte a byte idéntico** | SHA-256 `3d417881f70c76e858644a084fb77ad4e4f1d8c0ea64c5a5b748e572d0179799` |
+
+Trazabilidad de las cifras: el corte de las 10:05 medía 168 aprobadas sobre el commit `94a9a9b`.
+El equipo sumó después cuatro commits propios (`f502cd6` … `8d58dd7`, 47 archivos, ~9.950 líneas:
+cascada de cierre asíncrona y durable de AL-10, reconciliación del coordinador y `consumedByTx` de
+Demeter), que aportan 25 pruebas, y T19 agregó 7 más. 168 + 25 + 7 = 200, que es lo que mide el
+comando de la tabla. La diferencia no es una re-medición de lo mismo.
+
+Comprobación aparte: si falta `off-chain/src/blueprint.generated.ts`, la suite **falla ruidosamente**
+—20 archivos sin poder cargar— en lugar de recolectar menos pruebas en silencio. Importa porque es
+la condición que sostiene la afirmación «un verde no puede significar que no corrió nada».
 
 Una nota sobre por qué la suite en modo `memory` pasó de 2 a 3 omitidas: off-chain no tenía
 `vitest.config.ts`, así que los `include` por defecto se llevaban también las pruebas del
@@ -115,6 +125,44 @@ El contrato controla el destino y la firma de cada cierre. La API autoriza el au
 - `Close` exige cero outputs de misión (`:378`). La regla de un único input de misión impide cerrar padre e hija en la misma transacción.
 
 **Precisión que hubo que registrar:** on-chain `Close` exige **solo la firma de `owner_pkh`** (`mission.ak:143–146`). El autocierre es por lo tanto una **capacidad de la API** —el custodio firma con la Treasury del cliente—, no una facultad on-chain del agente. No debilita la garantía del destino, pero hay que decirlo con precisión y está en ADR-003.
+
+## T19 — exposición con reloj fijo (AL-32)
+
+La auditoría fijó el ejemplo de aceptación al lovelace: 10 tADA reservadas, 1,5 de continuación y
+tope de 2 por pago → disponible 8,5 y máximo 2; al vencer, ambos a cero y 10 pendientes de
+recuperar. T19 ahora fija exactamente eso, en dos niveles y con **reloj inyectado**
+(`options.nowMs`), nunca `Date.now()`: el núcleo de AL-32 es que una fila puede seguir `ACTIVE`
+después de su propio vencimiento, así que una prueba que se moviera con el reloj de pared podría
+pasar con el defecto presente.
+
+**`storage/storage.test.ts` — cuatro casos (16 pruebas en el archivo).** Antes del vencimiento,
+las tres magnitudes son distintas entre sí. Después, la capacidad de gasto cae a cero y la reserva
+completa queda como recuperable, con la fila todavía contada como activa: está vencida, no cerrada,
+y confundir ambas cosas es lo que ocultaría una reserva que nadie recuperó. Una segunda misión más
+una **referencia de UTxO repetida** (con un importe absurdo, para que cualquier doble conteo sea
+inequívoco y no un número verosímil) comprueba la agregación, y el caso mixto comprueba que el
+disponible y el recuperable se publican aparte en vez de netearse.
+
+**`api/api.test.ts` — tres casos.** Aquí apareció la mitad de AL-32 que seguía abierta, y no era
+aritmética sino de **nomenclatura**: `/api/exposure` publicaba el tope por pago del agente bajo el
+nombre `spendable`, de modo que el mismo nombre significaba un saldo en una fila de misión y un
+tope en una de agente. La consecuencia práctica es que `sum(byAgent.spendable)` era una respuesta
+equivocada a «cuánto queda disponible». El servidor MCP ya publicaba la forma correcta del store,
+así que REST y MCP divergían — justo lo que T19 verifica.
+
+Corrección aplicada en tres lugares, para que un nombre signifique una sola cosa:
+
+- `api/app.ts`: `spendable` pasa a ser alias de `availableNow` (el saldo), conservado solo para que
+  un consumidor anterior a AL-32 siga parseando, y documentado como tal junto al significado de los
+  tres campos explícitos.
+- `frontend/.../exposureView.ts`: el respaldo del tope ya no deriva de un saldo. Tomar el saldo como
+  tope **sobreestimaba** cuánto puede ser un pago, que es la dirección insegura; ante un tope
+  ausente ahora informa 0, que subestima.
+- `frontend/src/types.ts`: la documentación del campo decía que la API lo mapea a
+  `maxSinglePayment`; ya no es así.
+
+Una de las tres pruebas compara la respuesta HTTP **campo por campo** contra el resumen que el store
+entrega al MCP, de modo que REST y MCP no puedan volver a separarse sin que algo falle.
 
 ## T20 — arranque desde un clon limpio (RT-11)
 
