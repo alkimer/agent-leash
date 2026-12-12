@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiClientError } from './api';
+import { ClientPortalView } from './ClientPortalView';
 import { DebugWalletsView, OwnersView, RealWalletsInventory } from './OwnersDebug';
 import { ProvidersView } from './ProvidersView';
 import type {
@@ -65,7 +66,7 @@ import {
 
 type AmountUnit = 'ada' | 'lovelace';
 type OrgId = string;
-type View = 'ops' | 'owners' | 'providers' | 'debug';
+type View = 'ops' | 'client' | 'owners' | 'providers' | 'debug';
 type LogTab = 'operations' | 'fees' | 'topups';
 
 const utf8Encoder = new TextEncoder();
@@ -293,7 +294,22 @@ export function App() {
   const orgPickedRef = useRef(false);
   const [orgs, setOrgs] = useState<OrgSummary[]>([]);
   const [vendors, setVendors] = useState<ProviderRecord[]>([]);
-  const [view, setView] = useState<View>('ops');
+  const [view, setView] = useState<View>(() => {
+    if (typeof window !== 'undefined') {
+      const hash = window.location.hash.toLowerCase();
+      const params = new URLSearchParams(window.location.search);
+      if (hash === '#client' || params.get('view') === 'client') return 'client';
+    }
+    return 'ops';
+  });
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.body.classList.toggle('body--apple', view === 'client');
+    return () => {
+      document.body.classList.remove('body--apple');
+    };
+  }, [view]);
   const [wallets, setWallets] = useState<ClientWalletsView | null>(null);
   const [fees, setFees] = useState<FeeRecord[]>([]);
   const [topups, setTopups] = useState<TopUpRecord[]>([]);
@@ -2018,7 +2034,7 @@ export function App() {
   };
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${view === 'client' ? 'app-shell--apple' : ''}`}>
       <header className="topbar">
         <div className="topbar__brand">
           <div className="brand-mark">AL</div>
@@ -2087,6 +2103,7 @@ export function App() {
       <nav className="view-tabs" aria-label="Vistas">
         {(
           [
+            ['client', 'Portal Cliente'],
             ['ops', 'Operación'],
             ['owners', 'Clients'],
             ['providers', 'Vendors'],
@@ -2112,6 +2129,35 @@ export function App() {
             <code>./dev.sh</code> desde la raíz del repo.
           </p>
         </section>
+      )}
+
+      {!needsToken && view === 'client' && (
+        <ClientPortalView
+          orgId={orgId}
+          orgName={orgs.find((o) => o.orgId === orgId)?.name}
+          network={manifest?.network ?? health?.network}
+          apiOnline={apiOnline}
+          manifest={manifest}
+          wallets={wallets}
+          missions={missions}
+          exposureView={exposureView}
+          operations={operations}
+          topups={topups}
+          fees={fees}
+          vendors={vendors}
+          distributor={distributor}
+          onRefresh={refreshAll}
+          onError={showError}
+          onBanner={setBanner}
+          onOpenPay={(m) => selectMissionForPay(m)}
+          onCloseMission={(m) => void handleCloseMission(m, 'sponsored')}
+          closingId={closingId}
+          onEnsureSponsor={handleEnsureSponsor}
+          ensuringSponsor={ensuringSponsor}
+          onRotateMissionToken={handleRotateMissionToken}
+          tokenBusyId={tokenBusyId}
+          onIssuedTokens={(modal) => setIssuedTokensModal(modal)}
+        />
       )}
 
       {!needsToken && view === 'owners' && (
@@ -2980,34 +3026,43 @@ export function App() {
                         </tr>
                       </thead>
                       <tbody>
-                        {fees.slice(0, 20).map((f) => (
-                          <tr key={f.id}>
-                            <td>
-                              <span className="op-kind">{f.costType}</span>
-                            </td>
-                            <td title={formatLovelaceExact(f.feeLovelace)}>
-                              {formatLovelaceAsAda(f.feeLovelace)}
-                            </td>
-                            <td>
-                              <span className={`op-state op-state--${f.status.toLowerCase()}`}>
-                                {f.status}
-                              </span>
-                            </td>
-                            <td>
-                              <code className="mono-dim" title={f.operationId}>
-                                {truncateMiddle(f.operationId, 6, 4)}
-                              </code>
-                            </td>
-                            <td>
-                              <code className="mono-dim" title={f.txHash}>
-                                {truncateMiddle(f.txHash, 8, 6)}
-                              </code>
-                            </td>
-                            <td className="mono-dim">
-                              {new Date(f.createdAt).toLocaleTimeString()}
-                            </td>
-                          </tr>
-                        ))}
+                        {fees.slice(0, 20).map((f) => {
+                          const feeAmt = f.amount ?? f.feeLovelace;
+                          const feeStatus = f.status ?? 'CONFIRMED';
+                          const feeTime = f.recordedAt ?? f.createdAt;
+                          return (
+                            <tr key={f.id}>
+                              <td>
+                                <span className="op-kind">{f.costType}</span>
+                              </td>
+                              <td title={formatLovelaceExact(feeAmt)}>
+                                {formatLovelaceAsAda(feeAmt)}
+                              </td>
+                              <td>
+                                <span className={`op-state op-state--${feeStatus.toLowerCase()}`}>
+                                  {feeStatus}
+                                </span>
+                              </td>
+                              <td>
+                                {f.operationId ? (
+                                  <code className="mono-dim" title={f.operationId}>
+                                    {truncateMiddle(f.operationId, 6, 4)}
+                                  </code>
+                                ) : (
+                                  '—'
+                                )}
+                              </td>
+                              <td>
+                                <code className="mono-dim" title={f.txHash}>
+                                  {truncateMiddle(f.txHash, 8, 6)}
+                                </code>
+                              </td>
+                              <td className="mono-dim">
+                                {feeTime ? new Date(feeTime).toLocaleTimeString() : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
