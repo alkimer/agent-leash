@@ -114,7 +114,7 @@ build_package() {
   fi
 
   printf '%s\n' "$SHA" > "$PKG/RELEASE_SHA"
-  date -Is > "$PKG/RELEASE_BUILT_AT"
+  date +%Y-%m-%dT%H:%M:%S%z > "$PKG/RELEASE_BUILT_AT"
 }
 
 # --- Revisión del commit -------------------------------------------------------
@@ -142,7 +142,7 @@ inspect_commit() {
 # --- Revisión del contenido final ----------------------------------------------
 inspect_package() {
   MANIFEST="$STAGE/manifest.txt"
-  (cd "$PKG" && find . -type f -printf '%P\n' | sort) > "$MANIFEST"
+  (cd "$PKG" && find . -type f | sed 's,^\./,,' | sort) > "$MANIFEST"
   local count; count="$(wc -l < "$MANIFEST")"
   info "El paquete tiene $count archivos. Resumen por directorio:"
   awk -F/ '{print ($2=="" ? "(raíz)" : $1)}' "$MANIFEST" | sort | uniq -c | sed 's/^/    /'
