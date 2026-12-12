@@ -416,8 +416,11 @@ The target customer hypothesis is organisations that delegate purchases or servi
 consumption to autonomous agents and need verifiable budgets. Revenue model under
 evaluation: subscription per organisation and/or a fee per operation, with the sponsored
 network fee shown transparently. **These are hypotheses, not validated customers or
-revenue** — no interviews, letters of intent or booked revenue are claimed. The pitch
-accompanies the submission separately.
+revenue** — no interviews, letters of intent or booked revenue are claimed.
+
+The full commercial case is [`docs/pitch/PITCH.md`](docs/pitch/PITCH.md), where every claim
+is labelled **[measured]**, **[audited]**, **[assumption]** or **[hypothesis]** so a reader
+can tell what was verified from what is still a bet.
 
 ## Documentation
 
@@ -428,6 +431,7 @@ accompanies the submission separately.
 | [`docs/adr/ADR-001-modelo-custodio.md`](docs/adr/ADR-001-modelo-custodio.md) | Custodial model (Spanish) |
 | [`docs/adr/ADR-002-tokens-por-mision.md`](docs/adr/ADR-002-tokens-por-mision.md) | Per-mission tokens and scopes (Spanish) |
 | [`docs/adr/ADR-003-autocierre-de-mision.md`](docs/adr/ADR-003-autocierre-de-mision.md) | Agent self-close (Spanish) |
+| [`docs/pitch/PITCH.md`](docs/pitch/PITCH.md) | Commercial case, differentiation and limitations (RT-17) |
 | [`docs/instalacion-local.md`](docs/instalacion-local.md) | Full local setup (Spanish) |
 | [`docs/guia-preprod-paso-a-paso.md`](docs/guia-preprod-paso-a-paso.md) | Preprod walkthrough (Spanish) |
 | [`docs/deploy-vps.md`](docs/deploy-vps.md) | Deployment, authenticated access, evaluator channel (Spanish) |

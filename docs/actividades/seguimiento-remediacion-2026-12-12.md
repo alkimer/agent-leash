@@ -9,16 +9,31 @@ Registro del coordinador. Cumple §7.4 del documento rector: estado, evidencia y
 
 ## Línea de base vs. estado actual
 
-| Medición | Base (`f0f46c9`) | Corte 12/12 09:50 | Comando |
+| Medición | Base (`f0f46c9`) | Corte 12/12 13:10 | Comando |
 |---|---|---|---|
-| Suite off-chain | 78 aprobadas · **4 fallidas** · 1 omitida (83) | **166 aprobadas · 0 fallidas** · 2 omitidas (168) | `CHAIN_MODE=memory INDEXER_URL= npx vitest run` |
+| **`just test` completo** | no llegaba a exit 0 | **exit 0** (blueprint · aiken · off-chain · devnet) | `just test` |
+| Suite off-chain (`memory`) | 78 aprobadas · **4 fallidas** · 1 omitida (83) | **168 aprobadas · 0 fallidas** · 3 omitidas (171) | `CHAIN_MODE=memory INDEXER_URL= npx vitest run` |
+| Suite off-chain (fase devnet) | las de devnet se omitían | **170 aprobadas · 0 fallidas · 0 omitidas** | fase `test-integration` de `just test` |
+| Suite del dashboard | no existía | **27 aprobadas** (T16 · T17) | `cd off-chain/frontend && npm test` |
 | Aiken | 27 checks | **83 checks**, 0 errores, 0 advertencias | `aiken check` |
 | `npm run typecheck` | 10 errores transitorios durante la remediación | **0 errores** | `npm run typecheck` |
 | `just build` | Pasaba | **Pasa, exit 0** | `just build` |
-| Build del frontend | Pasaba | **Roto** (refactor AL-29/AL-30 en curso) | `cd off-chain/frontend && npm run build` |
+| Build del frontend | Pasaba | **Pasa** (331,62 kB, 36 módulos) | `cd off-chain/frontend && npm run build` |
 | Blueprint reproducible | — | **byte a byte idéntico** | SHA-256 `3d417881f70c76e858644a084fb77ad4e4f1d8c0ea64c5a5b748e572d0179799` |
 
-Los cuatro fallos estables de la base quedaron en verde. Las 2 omitidas son las pruebas de devnet que se auto-omiten sin Yaci: son el pendiente de RT-06.
+Una nota sobre por qué la suite en modo `memory` pasó de 2 a 3 omitidas: off-chain no tenía
+`vitest.config.ts`, así que los `include` por defecto se llevaban también las pruebas del
+dashboard y las corrían bajo el entorno **node** de este componente en lugar del `jsdom` que
+declara su propia configuración. Las 9 pruebas de T16/T17 fallaban por falta de `document`, por
+una razón ajena al código que examinan. Agregué la configuración que delimita el componente
+(regla de oro 4) y cableé la suite del dashboard dentro de `just test`, de modo que sigue
+corriendo, pero con su entorno.
+
+Los cuatro fallos estables de la base quedaron en verde. Las 2 omitidas en modo `memory` son las
+pruebas de devnet que se auto-omiten sin Yaci; **en la fase devnet de `just test` sí se ejecutan**
+(170/170, `"skipped": false` en el manifiesto de T22), de modo que ninguna prueba del repositorio
+queda sin correr en la compuerta completa. El dashboard aporta 27 pruebas más en su propia suite
+(`jsdom`, `fetch` simulado), que `just test` también ejecuta.
 
 ## Matriz de requisitos
 
@@ -29,12 +44,12 @@ Los cuatro fallos estables de la base quedaron en verde. Las 2 omitidas son las 
 | RT-03 · primer commit por `cardano-init` | **Verificado** | `aa94b982` · mensaje `chore: scaffold project with cardano-init` y árbol del generador |
 | RT-04 · ContractsLibrary | **Verificado** | `just build` compila `input-output-hk/contracts-library-aiken v0.2.0`; se usa en `on-chain/lib/mission/policy.ak` (`authorization.is_authorized`) |
 | RT-05 · `just build` | **Verificado** | `just build` → exit 0. Blueprint regenerado byte a byte idéntico, hash de script `0dcd746e9d74226b90183715d6db6c9b5fb5e68ef5841e80bb15d6e1` |
-| RT-06 · `just test` con E2E en devnet | **Bloqueado · en curso** | La suite off-chain está en verde, pero la fase Yaci todavía se omite (2 pruebas). Bloqueo técnico identificado: horizonte de slots del devnet contra la ventana de validez del builder. Es el único requisito obligatorio todavía incumplido. |
+| RT-06 · `just test` con E2E en devnet | **Verificado** | `just test` → **exit 0** el 12/12 a las 13:08 UTC, con las cuatro fases (blueprint, `aiken check`, off-chain, devnet). T22 recorre en un Yaci real CreateRoot → Pay → Delegate → Pay(hija) → Close(raíz) → Close(hija) y **el validador rechaza los dos casos adversariales**: `pay-over-child-cap` en `mission.spend` (Plutus V3, código ogmios 3012) y `child-token-closes-root` en balanceo + evaluación. Comisión total 3.633.798 lovelace. El manifiesto declara `"skipped": false`, así que un verde no puede significar «no corrió nada». |
 | RT-07 · pruebas propias de validadores | **Verificado** | `aiken check` → 83 checks, 0 errores, 0 advertencias (eran 27). Incluye casos límite y negativos del validador `mission`, más los 5 del ejemplo GiftCard preexistente |
 | RT-08 · validadores desplegados en preprod | **Verificado contra la cadena** | Seis transacciones con `valid_contract = true`: CreateRoot `e0cdb2a5…` (bloque 5517022, acuña 1), Pay `37d9fd78…` (5517023), Close `e70433b1…` (5517024, quema 1), Recovery CLI `2bfc5c8e…` (5517038, quema 1), **Delegate 4 hijas `c892b0ff…`** (5518613, acuña 4), **Delegate 3 hijas `34246653…`** (5518615, acuña 3) |
 | RT-09 · direcciones y policy IDs en README | **Informado · revalidar en el SHA final** | El hash del script compilado coincide con el desplegado y con `config/preprod.json`. El manifiesto servido por la API era inconsistente (AL-13) y lo corrigió el frente Ledger |
-| RT-10 · frontend funcional contra preprod | **En curso** | El build está roto por el refactor en curso de AL-29/AL-30. El sitio público responde HTTP 200. Falta demostrar una operación real desde la interfaz |
-| RT-11 · comando único de arranque | **Informado** | `just frontend` implementado por el frente Entrega, con preparación de dependencias, generación del blueprint y verificación de red. Falta ejecutar T20 desde un clon limpio |
+| RT-10 · frontend funcional contra preprod | **Mitigado** | `npm run build` en verde (331,62 kB, 36 módulos). La suite del dashboard pasa 27/27, con T16 (AL-29) y T17 (AL-30) incluidas. Queda **declarado como límite**: esas pruebas corren en `jsdom` contra un `fetch` simulado, no contra preprod ni un navegador real, así que no sustituyen la reproducción original en Chromium |
+| RT-11 · comando único de arranque | **Verificado** | `just frontend` ejecutado **desde un clon limpio** (T20, `git clone --no-hardlinks` de 85f95b7): sin `.env`, sin `node_modules`, sin `blueprint.generated.ts` y sin `off-chain/data`. `plutus.json` sí viaja versionado, de modo que el contrato es legible sin instalar Aiken. Resultado en la sección «T20» más abajo |
 | RT-12 · `.env.example` | **Informado** | Reescrito con los tres perfiles `memory` / `yaci` / `preprod` y sin secretos. Falta re-verificar que no haya claves duplicadas |
 | RT-13 · clave de proveedor externa | **Verificado** | Consulté preprod con la clave de Demeter suministrada externamente. El proveedor es un **Dolos/minibf 2.0.0-beta.4**, cuya base URL no lleva `/api/v1` |
 | RT-14 · integrantes y descripción | **Bloqueado · depende del equipo** | README reescrito como producto, con el bloque de integrantes marcado como pendiente. **No se inventaron nombres ni correos.** |
@@ -89,6 +104,59 @@ Era la pregunta abierta más importante tras la aclaración del equipo sobre AL-
 - `Close` exige **cero** outputs de misión (`:378`): padre e hija nunca entran en la misma transacción, así que cerrar la raíz no puede afectar a las hijas.
 
 **Precisión que hubo que registrar:** on-chain `Close` exige **solo la firma de `owner_pkh`** (`mission.ak:143–146`). El autocierre es por lo tanto una **capacidad de la API** —el custodio firma con la Treasury del cliente—, no una facultad on-chain del agente. No debilita la garantía del destino, pero hay que decirlo con precisión y está en ADR-003.
+
+## T20 — arranque desde un clon limpio (RT-11)
+
+Ejecutado el 12/12 a las 13:09 UTC sobre `git clone --no-hardlinks` del commit 85f95b7, en un
+directorio sin relación con el árbol de trabajo. `just frontend` → **exit 0**:
+
+1. Detecta la ausencia de `.env`, **avisa y degrada** a `memory` en lugar de abortar.
+2. Instala las dependencias de los dos componentes (321 y 153 paquetes).
+3. Genera `off-chain/src/blueprint.generated.ts` desde el blueprint versionado (7 validadores).
+4. Valida el modo de cadena y lo declara: `modo=memory · red=devnet`.
+5. Levanta la API y el dashboard, y **espera a que respondan** antes de darlos por listos.
+6. `GET /api/health` → `{"ok":true,"data":{"ok":true,"network":"devnet","mode":"memory",…}}`.
+7. El dashboard sirve HTML (HTTP 200).
+8. `just frontend-stop` detiene **solo los procesos que arrancó** y libera 3001 y 5173.
+
+La base operativa se crea dentro del propio clon (`data/agent-leash.sqlite`), así que una prueba
+desde un clon no toca la base del operador.
+
+**Segundo caso de T20 — arranque con el puerto ocupado por un proceso ajeno.** Ocupé el 3001 con
+un `python3 -m http.server` y volví a correr `just frontend`: salió con **código 1** y el mensaje
+`El puerto 3001 está ocupado por un proceso ajeno (pid 21611): python3 -m http.server …`, más
+`No se mata nada que este script no haya arrancado` y la vía de salida (`PORT=<libre>`). Verifiqué
+después que **el proceso ajeno seguía vivo**. Es el criterio exacto que pedía la auditoría: error
+claro, procesos ajenos intactos.
+
+## T21 — empaquetado seguro
+
+Probado el 12/12 sin tocar SSH ni el VPS, con los dos casos que pide la auditoría. El script tiene
+tres cerrojos: `git archive` no puede ver archivos ignorados ni sin versionar, una lista explícita
+de rutas de aplicación, y dos revisiones por patrones (`inspect_commit` sobre el árbol del commit,
+`inspect_package` sobre el contenido final, esta última también por **contenido**: tokens emitidos
+y frases semilla BIP-39).
+
+**Caso A — señuelos sensibles reales presentes en disco pero ignorados** (`.env`,
+`credenciales/demeter.md`, `logs/`). El paquete se construyó con 131 archivos. No me quedé con el
+veredicto del propio script: extraje el tarball y verifiqué por mi cuenta que no contiene ninguna
+ruta sensible, que el único archivo de entorno es `.env.example`, que **la clave real de Demeter no
+aparece en ningún archivo** (0 coincidencias) y que `off-chain/src/blueprint.generated.ts` viaja
+generado dentro del paquete, con lo que AL-33 queda cubierto en el artefacto de despliegue.
+
+**Caso B — material sensible versionado a la fuerza** (`credenciales/vps.md` y
+`data/private/admin-api-token.txt`, con contenido señuelo, en un clon desechable). El empaquetado
+**abortó antes de construir nada**: nombró cada infractor con el patrón que lo detectó, salió con
+código 1, no creó ni el directorio de salida, e indicó quitar los archivos del historial y rotar
+lo expuesto. El clon de prueba se eliminó.
+
+Dos precisiones honestas sobre el alcance de esta verificación:
+
+- El clon se hizo **del repositorio local**, no de GitHub, porque todavía no hay credencial de
+  publicación (RT-16). Lo que queda sin probar es exclusivamente el transporte; el contenido
+  verificado es el del commit, no el del árbol de trabajo.
+- El arranque se verificó en modo `memory`. El arranque contra preprod requiere `.env` con
+  `DEMETER_API_KEY`, que por diseño no viaja en el repositorio.
 
 ## Bloqueos que dependen de una persona
 

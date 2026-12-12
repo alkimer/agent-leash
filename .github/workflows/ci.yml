@@ -8,12 +8,20 @@
 #   3. `off-chain/src/blueprint.generated.ts` is GENERATED, never versioned by
 #      hand (it is gitignored and reappears after a build);
 #   4. the off-chain package type-checks and its suite passes on the `memory`
-#      network profile, with every version and hash recorded in the job log.
+#      network profile, with every version and hash recorded in the job log;
+#   5. the dashboard builds and its T16 / T17 cases pass in jsdom against a
+#      mocked `fetch`.
 #
-# Deliberately NOT here: preprod. This workflow never holds a provider key and
-# never spends tADA (`CHAIN_MODE` is pinned to `memory`). The Yaci devnet phase
-# (`CARDANO_INIT_REQUIRE_DEVNET=1 just test`) needs a local node and runs on the
-# maintainers' machines; see devnet/README.md.
+# Deliberately NOT here: preprod. This workflow holds no secret of any kind and
+# never spends tADA (`CHAIN_MODE` is pinned to `memory`). A preprod job would
+# need a provider key as a repository secret — an avoidable leak surface — and
+# would be non-deterministic (indexer lag, funding), so it would go red for
+# reasons that say nothing about the code. The preprod evidence is instead
+# recorded as verified transaction hashes in
+# docs/actividades/seguimiento-remediacion-2026-12-12.md.
+#
+# The Yaci devnet phase is the `devnet` job below: real, but manual
+# (workflow_dispatch) until it has been seen to pass on a runner.
 name: ci
 
 on:
@@ -191,3 +199,85 @@ jobs:
           name: off-chain-evidence
           path: |
             npm-audit.json
+
+  dashboard:
+    name: dashboard · build + T16 / T17 (jsdom, mocked fetch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: off-chain/frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: off-chain/frontend
+        run: npm ci --no-fund --no-audit
+
+      # The dashboard is a standalone component (golden rule 4): it imports
+      # nothing from off-chain/src and needs no blueprint, so this job is
+      # independent of the on-chain one and runs in parallel with it.
+      - name: Build
+        working-directory: off-chain/frontend
+        run: npm run build
+
+      # T16 (AL-29) proves an open payment form cannot be redirected to another
+      # mission by a background refresh; T17 (AL-30) proves an uncertain result
+      # is never shown as success and is never automatically re-sent. Both run in
+      # jsdom against a mocked `fetch` — never a real API, preprod or a browser.
+      - name: Dashboard suite
+        working-directory: off-chain/frontend
+        run: npm test
+
+  # The protocol's own end-to-end journey (T22, AL-20) on a real local Yaci
+  # devnet: CreateRoot -> Pay -> Delegate -> Pay(child) -> an out-of-policy
+  # payment the validator rejects -> Close(root) -> Close(child).
+  #
+  # MANUAL ONLY, on purpose. It passes on a maintainer's machine (see
+  # docs/actividades/seguimiento-remediacion-2026-12-12.md for the recorded tx
+  # hashes), but it has never been exercised on a GitHub runner, and it depends
+  # on Docker, image pulls and a faucet that is known to answer 500 on a first
+  # attempt. Rather than let an unverified job redden every push, it is kept
+  # behind workflow_dispatch until someone has watched it pass here.
+  devnet:
+    name: devnet · T22 mission journey on Yaci (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    needs: on-chain
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: off-chain/package-lock.json
+
+      - name: Install just ${{ env.JUST_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o just.tar.gz \
+            "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf just.tar.gz -C "$HOME/.local/bin" just
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: on-chain-evidence
+          path: ci-evidence
+
+      - name: Restore the verified blueprint
+        run: cp ci-evidence/blueprint/plutus.json blueprint/plutus.json
+
+      # Fails closed: without a live devnet the E2E suite self-skips, and
+      # CARDANO_INIT_REQUIRE_DEVNET=1 turns that skip into an error, so a green
+      # run here cannot mean "nothing ran".
+      - name: T22 on a real devnet
+        env:
+          CARDANO_INIT_REQUIRE_DEVNET: '1'
+          INDEXER_URL: ''
+        run: just test-integration
