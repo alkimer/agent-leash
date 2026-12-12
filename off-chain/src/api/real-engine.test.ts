@@ -311,6 +311,49 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
     expect(submits).toBe(0);
   });
 
+  it('R06 · recovers a pending consolidation only once the fee is available', async () => {
+    const operationId = randomUUID();
+    const txHash = 'ec'.repeat(32);
+    store.db.prepare(`
+      INSERT INTO treasury_consolidations
+        (network, org_id, operation_id, tx_hash, input_count, total, state)
+      VALUES ('preprod', 'fravega', ?, ?, 2, '15000000', 'UNKNOWN')
+    `).run(operationId, txHash);
+    const fees = () => store.db.prepare(
+      'SELECT amount, operation_id FROM fee_records WHERE tx_hash = ?',
+    ).all(txHash);
+    const previous = {
+      transactionStatus: chain.transactionStatus,
+      getConfirmedTx: chain.getConfirmedTx,
+      submit: chain.submit,
+    };
+    let fee: string | undefined;
+    let submits = 0;
+    Object.assign(chain, {
+      transactionStatus: async () => 'CONFIRMED',
+      getConfirmedTx: async () => ({ txHash, network: 'preprod', inputs: [{}], outputs: [{}], fee }),
+      submit: async () => { submits++; throw new Error('unexpected resubmission'); },
+    });
+    const replay = () => call('POST', '/api/client/wallets/consolidate?orgId=fravega', {
+      token: ADMIN, body: { operationId },
+    });
+    try {
+      const missing = await replay();
+      expect(missing.json.data).toMatchObject({ txHash, status: 'UNKNOWN', consolidated: false });
+      expect(fees()).toHaveLength(0);
+      fee = '190000';
+      for (let i = 0; i < 2; i++) {
+        expect((await replay()).json.data).toMatchObject({
+          txHash, operationId, status: 'CONFIRMED', consolidated: true, fee,
+        });
+      }
+      expect(fees()).toEqual([{ amount: fee, operation_id: operationId }]);
+      expect(submits).toBe(0);
+    } finally {
+      Object.assign(chain, previous);
+    }
+  });
+
   it('R05 · retry ignores only untouched nodes from a terminal plan after restart', async () => {
     const db = new SqliteMissionStore(':memory:');
     try {
