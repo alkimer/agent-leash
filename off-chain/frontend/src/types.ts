@@ -192,6 +192,15 @@ export type OperationReviewClassification = {
   historicalUnsubmitted: Operation[];
 };
 
+export type OperationIntent = {
+  kind: OperationKind;
+  missionId?: MissionId;
+  recipient?: Address;
+  amount?: Lovelace;
+  txHash?: string;
+  recordedAt: string;
+};
+
 export type Operation = {
   operationId: string;
   orgId?: string;
@@ -220,6 +229,7 @@ export type Operation = {
       observed: string;
       lastCheckedAt: string;
     };
+    intent?: OperationIntent;
     cascade?: CascadeProgress;
   };
   error?: ApiError;
@@ -383,16 +393,19 @@ export type DistributorView = {
 export type FeeCostType = 'NETWORK_FEE' | 'COLLATERAL_LOSS' | 'SOVEREIGN_FEE';
 
 export type FeeRecord = {
-  id: string;
+  id: string | number;
   network: Network;
   txHash: string;
   orgId: string;
-  operationId: string;
-  sponsorAddress: Address;
-  feeLovelace: Lovelace;
+  operationId?: string;
+  missionId?: MissionId;
+  sponsorAddress?: Address;
+  feeLovelace?: Lovelace;
+  amount?: Lovelace;
   costType: FeeCostType;
-  status: PaymentState;
-  createdAt: string;
+  status?: PaymentState;
+  createdAt?: string;
+  recordedAt?: string;
 };
 
 export type LinkOwnerWalletRequest = {
