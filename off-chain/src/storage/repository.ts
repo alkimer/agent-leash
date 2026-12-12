@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ErrorCodes, errCode, ok } from '../shared/errors.js';
+import { ErrorCodes, createApiError, errCode, ok } from '../shared/errors.js';
 import type { MissionStorePort } from '../shared/ports.js';
 import type {
   Address,
@@ -310,6 +310,9 @@ export interface CustodyWalletRecord {
   address: string;
   keyHash: string;
   createdAt: string;
+  missionId?: string | null;
+  missionName?: string | null;
+  missionStatus?: string | null;
 }
 
 function rowToHouseWallet(r: Record<string, unknown>): HouseWalletRecord {
@@ -1998,24 +2001,65 @@ export class SqliteMissionStore implements MissionStorePort {
 
   /** Every real wallet (seed in key_roots) with its holder. Never returns seeds. */
   listCustodyWallets(network: Network): CustodyWalletRecord[] {
+    const activeMissions = this.database
+      .prepare(
+        `SELECT id, name, status, agent_pkh, agent_id
+         FROM missions
+         WHERE status = 'ACTIVE'
+         ORDER BY observed_at DESC`,
+      )
+      .all() as Array<{
+      id: string;
+      name: string | null;
+      status: string;
+      agent_pkh: string;
+      agent_id: string | null;
+    }>;
+
+    const byPkh = new Map<string, Array<{ id: string; name: string | null; status: string }>>();
+    const byAgentId = new Map<string, Array<{ id: string; name: string | null; status: string }>>();
+    for (const m of activeMissions) {
+      byPkh.set(m.agent_pkh, [...(byPkh.get(m.agent_pkh) ?? []), m]);
+      if (m.agent_id) {
+        byAgentId.set(m.agent_id, [...(byAgentId.get(m.agent_id) ?? []), m]);
+      }
+    }
+
     return (
       this.database
         .prepare(`SELECT * FROM custody_wallets WHERE network = ? ORDER BY holder, org_id, role, created_at`)
         .all(network) as Record<string, unknown>[]
-    ).map((r) => ({
-      network: r.network as Network,
-      holder: r.holder as 'agent-leash' | 'client',
-      orgId: (r.org_id as string | null) ?? null,
-      role: r.role as string,
-      walletRef: r.wallet_ref as string,
-      rootRef: r.root_ref as string,
-      accountIndex: Number(r.account_index),
-      derivationPath: r.derivation_path as string,
-      addressKind: r.address_kind as 'enterprise' | 'base',
-      address: r.address as string,
-      keyHash: r.key_hash as string,
-      createdAt: r.created_at as string,
-    }));
+    ).map((r) => {
+      const role = r.role as string;
+      const walletRef = r.wallet_ref as string;
+      const keyHash = r.key_hash as string;
+      const matched =
+        role === 'agent' ? (byPkh.get(keyHash) ?? byAgentId.get(walletRef) ?? []) : [];
+      const missionNames = Array.from(
+        new Set(matched.map((m) => m.name || m.id)),
+      );
+      return {
+        network: r.network as Network,
+        holder: r.holder as 'agent-leash' | 'client',
+        orgId: (r.org_id as string | null) ?? null,
+        role,
+        walletRef,
+        rootRef: r.root_ref as string,
+        accountIndex: Number(r.account_index),
+        derivationPath: r.derivation_path as string,
+        addressKind: r.address_kind as 'enterprise' | 'base',
+        address: r.address as string,
+        keyHash,
+        createdAt: r.created_at as string,
+        ...(role === 'agent'
+          ? {
+              missionId: matched[0]?.id ?? null,
+              missionName: missionNames.length > 0 ? missionNames.join(', ') : null,
+              missionStatus: matched[0]?.status ?? null,
+            }
+          : {}),
+      };
+    });
   }
 
   getKeyRoot(network: Network, rootRef: string): string | null {
@@ -2501,6 +2545,31 @@ export class SqliteMissionStore implements MissionStorePort {
     const isFailed = cascade.phase === 'FAILED';
     const isPaused = cascade.phase === 'WAITING' || cascade.phase === 'NEEDS_REVIEW';
     const blockingTxHash = progress.blockingTxHash ?? targetNode?.txHash ?? null;
+    const blockingNode = progress.blockingMissionId
+      ? nodes.find((n) => n.missionId === progress.blockingMissionId)
+      : blockingTxHash
+        ? nodes.find((n) => n.txHash === blockingTxHash) ?? targetNode
+        : targetNode;
+    let blockingObserved: 'CONFIRMED' | 'PENDING' | 'NOT_OBSERVED' = blockingTxHash
+      ? 'PENDING'
+      : 'NOT_OBSERVED';
+    if (blockingNode?.nodeOperationId) {
+      const blockingOpRow = this.database
+        .prepare(`SELECT result_json FROM operations WHERE operation_id = ?`)
+        .get(blockingNode.nodeOperationId) as { result_json: string | null } | undefined;
+      if (blockingOpRow?.result_json) {
+        try {
+          const blockingRes = JSON.parse(blockingOpRow.result_json) as {
+            reconciliation?: { observed?: 'CONFIRMED' | 'PENDING' | 'NOT_OBSERVED' };
+          };
+          if (blockingRes.reconciliation?.observed) {
+            blockingObserved = blockingRes.reconciliation.observed;
+          }
+        } catch {
+          // Ignore malformed JSON; fall back to default.
+        }
+      }
+    }
 
     const message = isConfirmed
       ? progress.totalNodes > 1
@@ -2538,7 +2607,7 @@ export class SqliteMissionStore implements MissionStorePort {
           required: true,
           autoRetryBlocked: true,
           reason: cascade.lastReason ?? 'Pending verification',
-          observed: blockingTxHash ? 'PENDING' : 'NOT_OBSERVED',
+          observed: blockingObserved,
           lastCheckedAt: nowIso,
         };
       }
@@ -2549,8 +2618,10 @@ export class SqliteMissionStore implements MissionStorePort {
           ? 'FAILED'
           : isPaused
             ? 'UNKNOWN'
-            : existing.payment_state === 'CONFIRMED'
-              ? 'CONFIRMED'
+            : existing.payment_state === 'CONFIRMED' ||
+                existing.payment_state === 'SIGNED' ||
+                existing.payment_state === 'SUBMITTED'
+              ? existing.payment_state
               : 'CREATED';
 
       const nextError = isConfirmed
@@ -2618,6 +2689,23 @@ export class SqliteMissionStore implements MissionStorePort {
         .get(linkRow?.cascade_id ?? input.cascadeId) as CloseCascadeRow | undefined;
 
       if (existingById) {
+        const existingOp = this.database
+          .prepare(`SELECT org_id, request_hash FROM operations WHERE operation_id = ?`)
+          .get(input.cascadeId) as { org_id: string | null; request_hash: string } | undefined;
+        if (existingOp) {
+          if (existingOp.org_id && existingOp.org_id !== input.orgId) {
+            return errCode(
+              ErrorCodes.FORBIDDEN,
+              `Operation "${input.cascadeId}" belongs to another organization.`,
+            );
+          }
+          if (existingOp.request_hash !== input.requestHash) {
+            return errCode(
+              ErrorCodes.IDEMPOTENCY_CONFLICT,
+              `Operation "${input.cascadeId}" already exists with different parameters.`,
+            );
+          }
+        }
         const built = this.buildCascadeProgressSync(existingById.cascade_id)!;
         return ok({ ...built, created: false });
       }
@@ -2892,6 +2980,73 @@ export class SqliteMissionStore implements MissionStorePort {
     return rows.map(rowToCloseCascade);
   }
 
+  /**
+   * Classify non-terminal operations into active cascades, real uncertain spends requiring review,
+   * and historical unsubmitted close attempts (e.g. legacy pre-AL10 rows without txHash or locks).
+   */
+  listOperationClassification(orgId?: string, network?: Network): {
+    requiresReview: StoredOperation[];
+    historicalUnsubmitted: StoredOperation[];
+  } {
+    const activeCascades = this.listActiveCloseCascades(orgId, network);
+    const activeCascadeOpIds = new Set<string>();
+    for (const c of activeCascades) {
+      activeCascadeOpIds.add(c.cascadeId);
+      const linked = this.database
+        .prepare(`SELECT operation_id FROM close_cascade_links WHERE cascade_id = ?`)
+        .all(c.cascadeId) as Array<{ operation_id: string }>;
+      for (const l of linked) activeCascadeOpIds.add(l.operation_id);
+      const nodes = this.database
+        .prepare(`SELECT node_operation_id FROM close_cascade_nodes WHERE cascade_id = ?`)
+        .all(c.cascadeId) as Array<{ node_operation_id: string }>;
+      for (const n of nodes) activeCascadeOpIds.add(n.node_operation_id);
+    }
+
+    const lockedOpIds = new Set<string>(
+      (
+        this.database
+          .prepare(`SELECT DISTINCT operation_id FROM utxo_locks`)
+          .all() as Array<{ operation_id: string }>
+      ).map((r) => r.operation_id),
+    );
+
+    const clauses = [`payment_state IN ('CREATED', 'SIGNED', 'SUBMITTED', 'UNKNOWN')`];
+    const params: unknown[] = [];
+    if (orgId) {
+      clauses.push(`org_id = ?`);
+      params.push(orgId);
+    }
+    const opRows = this.database
+      .prepare(`SELECT * FROM operations WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC`)
+      .all(...params) as OperationRow[];
+
+    const requiresReview: StoredOperation[] = [];
+    const historicalUnsubmitted: StoredOperation[] = [];
+
+    for (const row of opRows) {
+      const op = rowToOperation(row);
+      if (activeCascadeOpIds.has(op.operationId)) {
+        continue;
+      }
+      const holdsLock = lockedOpIds.has(op.operationId);
+      const hasHash = Boolean(op.txHash);
+      const isUncertainSpend =
+        holdsLock ||
+        hasHash ||
+        op.paymentState === 'SIGNED' ||
+        op.paymentState === 'SUBMITTED' ||
+        (op.kind !== 'CLOSE' && op.paymentState === 'UNKNOWN');
+
+      if (isUncertainSpend) {
+        requiresReview.push(op);
+      } else if (op.kind === 'CLOSE') {
+        historicalUnsubmitted.push(op);
+      }
+    }
+
+    return { requiresReview, historicalUnsubmitted };
+  }
+
   claimCascadeTurn(
     cascadeId: string,
     executorId: string,
@@ -2924,6 +3079,31 @@ export class SqliteMissionStore implements MissionStorePort {
     return txn();
   }
 
+  private hasActiveTurnSync(
+    cascadeId: string,
+    expectedExecutor: { executorId: string; version: number },
+    nowMs = this.now(),
+  ): boolean {
+    const nowIso = new Date(nowMs).toISOString();
+    const row = this.database
+      .prepare(
+        `SELECT 1 FROM close_cascades
+         WHERE cascade_id = ? AND executor_id = ? AND version = ? AND phase = 'RUNNING'
+           AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
+      )
+      .get(cascadeId, expectedExecutor.executorId, expectedExecutor.version, nowIso);
+    return Boolean(row);
+  }
+
+  assertCascadeTurn(
+    cascadeId: string,
+    executorId: string,
+    expectedVersion: number,
+    nowMs = this.now(),
+  ): boolean {
+    return this.hasActiveTurnSync(cascadeId, { executorId, version: expectedVersion }, nowMs);
+  }
+
   renewCascadeTurn(
     cascadeId: string,
     executorId: string,
@@ -2937,9 +3117,10 @@ export class SqliteMissionStore implements MissionStorePort {
       .prepare(
         `UPDATE close_cascades
          SET lease_expires_at = ?, updated_at = ?
-         WHERE cascade_id = ? AND executor_id = ? AND version = ? AND phase = 'RUNNING'`,
+         WHERE cascade_id = ? AND executor_id = ? AND version = ? AND phase = 'RUNNING'
+           AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
       )
-      .run(leaseIso, nowIso, cascadeId, executorId, expectedVersion);
+      .run(leaseIso, nowIso, cascadeId, executorId, expectedVersion, nowIso);
     return info.changes > 0;
   }
 
@@ -2998,9 +3179,13 @@ export class SqliteMissionStore implements MissionStorePort {
       evidenceJson?: string | null;
       cascadeLastReason?: string | null;
       cascadeNextCheckAt?: string | null;
+      expectedExecutor?: { executorId: string; version: number };
     },
   ): boolean {
     const txn = this.database.transaction((): boolean => {
+      if (patch.expectedExecutor && !this.hasActiveTurnSync(cascadeId, patch.expectedExecutor)) {
+        return false;
+      }
       const nowIso = new Date(this.now()).toISOString();
       const info = this.database
         .prepare(
@@ -3057,6 +3242,250 @@ export class SqliteMissionStore implements MissionStorePort {
   }
 
   /**
+   * Persist signed intention + deterministic txHash atomically BEFORE entering `SUBMITTING`.
+   * Fails if the executor's lease expired or the turn version changed.
+   */
+  recordNodeSigned(input: {
+    cascadeId: string;
+    missionId: string;
+    nodeOperationId: string;
+    txHash: string;
+    intent: OperationIntent;
+    expectedExecutor: { executorId: string; version: number };
+    nowMs?: number;
+  }): Result<void> {
+    const txn = this.database.transaction((): Result<void> => {
+      const nowMs = input.nowMs ?? this.now();
+      if (!this.hasActiveTurnSync(input.cascadeId, input.expectedExecutor, nowMs)) {
+        return errCode(
+          ErrorCodes.UTXO_LOCKED,
+          'Executor turn expired or displaced before recording signed draft',
+          true,
+        );
+      }
+      if (!input.txHash) {
+        return errCode(
+          ErrorCodes.TX_SIGN_FAILED,
+          'Deterministic txHash is required before transmission',
+        );
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      const opRow = this.database
+        .prepare(`SELECT result_json FROM operations WHERE operation_id = ?`)
+        .get(input.nodeOperationId) as { result_json: string | null } | undefined;
+      if (!opRow) {
+        return errCode(
+          ErrorCodes.INTERNAL_ERROR,
+          `Node operation '${input.nodeOperationId}' missing before recording signed draft`,
+        );
+      }
+      const prevRes = opRow.result_json
+        ? (JSON.parse(opRow.result_json) as Record<string, unknown>)
+        : {};
+      const nextRes = {
+        ...prevRes,
+        message: 'Signed transaction recorded before submission (AL-06).',
+        intent: input.intent,
+      };
+      this.database
+        .prepare(
+          `UPDATE operations
+           SET payment_state = 'SIGNED',
+               mission_id = COALESCE(mission_id, ?),
+               tx_hash = ?,
+               result_json = ?,
+               error_json = NULL,
+               updated_at = ?
+           WHERE operation_id = ?`,
+        )
+        .run(input.missionId, input.txHash, JSON.stringify(nextRes), nowIso, input.nodeOperationId);
+
+      const nodeUpdate = this.database
+        .prepare(
+          `UPDATE close_cascade_nodes
+           SET phase = 'SIGNED',
+               tx_hash = ?,
+               last_reason = NULL,
+               next_check_at = NULL,
+               updated_at = ?
+           WHERE cascade_id = ? AND mission_id = ? AND node_operation_id = ?
+             AND phase IN ('PENDING', 'PREPARING', 'WAITING_INPUTS')`,
+        )
+        .run(input.txHash, nowIso, input.cascadeId, input.missionId, input.nodeOperationId);
+
+      if (nodeUpdate.changes === 0) {
+        return errCode(
+          ErrorCodes.UTXO_LOCKED,
+          `Cascade node '${input.missionId}' could not transition to SIGNED`,
+          true,
+        );
+      }
+      this.syncLinkedOperationsSync(input.cascadeId, nowIso);
+      return ok(undefined);
+    });
+    return txn();
+  }
+
+  /**
+   * Exclusive conditional transition `SIGNED -> SUBMITTING` checked right before transmission.
+   * Ensures at most one active executor ever transmits a given signed draft.
+   */
+  beginNodeSubmission(input: {
+    cascadeId: string;
+    missionId: string;
+    nodeOperationId: string;
+    txHash: string;
+    expectedExecutor: { executorId: string; version: number };
+    nowMs?: number;
+  }): Result<void> {
+    const txn = this.database.transaction((): Result<void> => {
+      const nowMs = input.nowMs ?? this.now();
+      if (!this.hasActiveTurnSync(input.cascadeId, input.expectedExecutor, nowMs)) {
+        return errCode(
+          ErrorCodes.UTXO_LOCKED,
+          'Executor turn expired or displaced before transmission',
+          true,
+        );
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      const info = this.database
+        .prepare(
+          `UPDATE close_cascade_nodes
+           SET phase = 'SUBMITTING',
+               updated_at = ?
+           WHERE cascade_id = ? AND mission_id = ? AND node_operation_id = ?
+             AND phase = 'SIGNED' AND tx_hash = ?`,
+        )
+        .run(nowIso, input.cascadeId, input.missionId, input.nodeOperationId, input.txHash);
+      if (info.changes === 0) {
+        return errCode(
+          ErrorCodes.UTXO_LOCKED,
+          `Node '${input.missionId}' does not hold exclusive SIGNED state for tx '${input.txHash}'`,
+          true,
+        );
+      }
+      this.database
+        .prepare(
+          `UPDATE operations
+           SET payment_state = 'SUBMITTED',
+               updated_at = ?
+           WHERE operation_id = ?`,
+        )
+        .run(nowIso, input.nodeOperationId);
+      this.syncLinkedOperationsSync(input.cascadeId, nowIso);
+      return ok(undefined);
+    });
+    return txn();
+  }
+
+  /**
+   * Recover an interrupted draft that stopped in `SIGNED` before reaching `beginNodeSubmission`.
+   * Preserves the old signed operation row + txHash in history and creates a new attempt row.
+   */
+  resetUnsentSignedNode(input: {
+    cascadeId: string;
+    missionId: string;
+    oldOperationId: string;
+    newOperationId: string;
+    requestHash: string;
+    reason: string;
+    expectedExecutor: { executorId: string; version: number };
+  }): Result<void> {
+    const txn = this.database.transaction((): Result<void> => {
+      const nowMs = this.now();
+      if (!this.hasActiveTurnSync(input.cascadeId, input.expectedExecutor, nowMs)) {
+        return errCode(
+          ErrorCodes.UTXO_LOCKED,
+          'Executor turn expired or displaced before resetting unsent draft',
+          true,
+        );
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      const oldOp = this.database
+        .prepare(`SELECT * FROM operations WHERE operation_id = ?`)
+        .get(input.oldOperationId) as OperationRow | undefined;
+
+      if (oldOp && input.oldOperationId !== input.cascadeId) {
+        this.database
+          .prepare(
+            `UPDATE operations
+             SET payment_state = 'FAILED',
+                 error_json = ?,
+                 updated_at = ?
+             WHERE operation_id = ?`,
+          )
+          .run(
+            JSON.stringify(createApiError(ErrorCodes.TX_SUBMIT_FAILED, input.reason, true)),
+            nowIso,
+            input.oldOperationId,
+          );
+      } else if (oldOp) {
+        this.database
+          .prepare(
+            `UPDATE operations
+             SET payment_state = 'CREATED',
+                 tx_hash = NULL,
+                 error_json = NULL,
+                 updated_at = ?
+             WHERE operation_id = ?`,
+          )
+          .run(nowIso, input.oldOperationId);
+      }
+
+      const cascadeRow = this.database
+        .prepare(`SELECT * FROM close_cascades WHERE cascade_id = ?`)
+        .get(input.cascadeId) as CloseCascadeRow | undefined;
+      if (!cascadeRow) {
+        return errCode(ErrorCodes.INTERNAL_ERROR, `Close cascade '${input.cascadeId}' missing`);
+      }
+
+      const idem = this.ensureOperationSync(
+        cascadeRow.actor_id,
+        {
+          operationId: input.newOperationId,
+          orgId: cascadeRow.org_id,
+          kind: 'CLOSE',
+          missionId: input.missionId,
+          paymentState: 'CREATED',
+          serviceState: 'NOT_REQUESTED',
+          ...(cascadeRow.details_json
+            ? { details: JSON.parse(cascadeRow.details_json) as OperationDetails }
+            : {}),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        input.requestHash,
+      );
+      if (!idem.ok) return idem;
+
+      const updatedNode = this.database
+        .prepare(
+          `UPDATE close_cascade_nodes
+           SET node_operation_id = ?,
+               phase = 'PENDING',
+               tx_hash = NULL,
+               attempt_count = attempt_count + 1,
+               last_reason = ?,
+               next_check_at = NULL,
+               updated_at = ?
+           WHERE cascade_id = ? AND mission_id = ? AND phase = 'SIGNED'`,
+        )
+        .run(input.newOperationId, input.reason, nowIso, input.cascadeId, input.missionId);
+
+      if (updatedNode.changes === 0) {
+        return errCode(
+          ErrorCodes.UTXO_LOCKED,
+          `Node '${input.missionId}' could not reset from SIGNED`,
+          true,
+        );
+      }
+      this.syncLinkedOperationsSync(input.cascadeId, nowIso);
+      return ok(undefined);
+    });
+    return txn();
+  }
+
+  /**
    * Synchronous single-transaction close finalization (AL-10 / Plan §1.4).
    * Never performs network I/O inside the transaction.
    * Atomically updates mission status -> CLOSED, revokes only this mission's credentials,
@@ -3069,6 +3498,17 @@ export class SqliteMissionStore implements MissionStorePort {
     cascadeProgress?: CascadeProgress;
   }> {
     const txn = this.database.transaction(() => {
+      if (
+        input.expectedExecutor &&
+        input.cascadeId &&
+        !this.hasActiveTurnSync(input.cascadeId, input.expectedExecutor)
+      ) {
+        return errCode(
+          ErrorCodes.UTXO_LOCKED,
+          'Executor turn expired or displaced before close finalization',
+          true,
+        );
+      }
       const nowIso = input.observedAt ?? new Date(this.now()).toISOString();
       const missionRow = this.database
         .prepare(`SELECT * FROM missions WHERE id = ?`)
@@ -3447,6 +3887,7 @@ export interface FinalizeCloseNodeInput {
   message?: string;
   evidence?: Record<string, unknown>;
   lockOperationIdsToRelease?: string[];
+  expectedExecutor?: { executorId: string; version: number };
 }
 
 interface CloseCascadeRow {

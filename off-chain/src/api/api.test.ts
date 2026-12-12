@@ -12,7 +12,7 @@ import {
   signAsSponsor,
 } from '../chain/index.js';
 import { TEST_ACTORS } from '../cli/fixtures.js';
-import { SqliteMissionStore } from '../storage/index.js';
+import { computeRiskExposure, SqliteMissionStore } from '../storage/index.js';
 import { createApp } from './app.js';
 
 describe('C04 Express REST API', () => {
@@ -1631,6 +1631,7 @@ describe('AL-10 / T10 cascade recovery, missing data and external close reconcil
       (f) =>
         f.operationId === `${firstCloseOpId}:cascade:${grandchildDId}` ||
         f.operationId === `${firstCloseOpId}:cascade:${childBId}` ||
+        f.operationId === firstCloseOpId ||
         f.operationId === resumeClose.json.data.operationId,
     );
     expect(closeOpFees).toHaveLength(3);
@@ -1716,11 +1717,196 @@ describe('AL-10 / T10 cascade recovery, missing data and external close reconcil
     expect(closeAfterRecon.status).toBe(200);
     expect(closeAfterRecon.json.data.paymentState).toBe('CONFIRMED');
     expect(closeAfterRecon.json.data.result.cascade).toMatchObject({
-      totalNodes: 2,
-      completedNodes: 2,
+      totalNodes: 3,
+      completedNodes: 3,
       pendingNodes: 0,
     });
     expect((await get(`/api/missions/${childBId}`)).json.data.status).toBe('CLOSED');
     expect((await get(`/api/missions/${rootId}`)).json.data.status).toBe('CLOSED');
+  });
+});
+
+/**
+ * T19 — AL-32: the same exposure, with the same meaning, over REST, MCP and the panel.
+ *
+ * AL-32 had two halves. The first was arithmetic (fixed in `storage/exposure.ts`, pinned by
+ * the T19 cases in `storage/storage.test.ts`). The second was *naming*: `/api/exposure`
+ * published the agent's per-payment ceiling under the field name `spendable`, so the same
+ * name meant a balance on a mission row and a ceiling on an agent row, and
+ * `sum(byAgent.spendable)` was a wrong answer to "how much is still spendable".
+ *
+ * These cases pin the published shape, with the audit's own example in lovelace: 10 tADA
+ * reserved, 1.5 of continuation, a 2 tADA cap -> available 8.5, ceiling 2; once expired,
+ * both go to zero and 10 stays recoverable.
+ */
+describe('T19 · AL-32 exposure published over REST and MCP', () => {
+  const EXPIRY_MS = 1_765_000_000_000;
+  const BEFORE = EXPIRY_MS - 60_000;
+  const AFTER = EXPIRY_MS + 1;
+  const MISSION = '7'.repeat(64);
+
+  let baseUrl = '';
+  let closeServer: () => Promise<void>;
+  let store: SqliteMissionStore;
+  /** The API's clock, moved by the tests instead of by the wall clock. */
+  let nowMs = BEFORE;
+
+  interface ExposurePayload {
+    ok: boolean;
+    data: {
+      totalReserved: string;
+      totalSpendable: string;
+      totalAvailableNow: string;
+      totalExpiredRecoverable: string;
+      expiredMissionCount: number;
+      observedAtMs: number;
+      byAgent: Array<{
+        agentId: string;
+        reserved: string;
+        spendable: string;
+        availableNow: string;
+        maxSinglePayment: string;
+        expiredRecoverable: string;
+        activeMissions: number;
+      }>;
+      byMission: Array<{
+        missionId: string;
+        reserved: string;
+        spendable: string;
+        maxPayment: string;
+        maxSinglePayment: string;
+        availableNow: string;
+        expiredRecoverable: string;
+        expired: boolean;
+      }>;
+    };
+  }
+
+  const getExposure = async (): Promise<ExposurePayload> => {
+    const res = await fetch(`${baseUrl}/api/exposure`);
+    expect(res.status).toBe(200);
+    return (await res.json()) as ExposurePayload;
+  };
+
+  beforeAll(async () => {
+    store = new SqliteMissionStore(':memory:', { now: () => nowMs });
+    await store.upsertMission({
+      id: MISSION,
+      rootId: MISSION,
+      parentId: null,
+      ownerPkh: '1'.repeat(56),
+      ownerReturnAddress: 'addr_test1_owner',
+      sponsorAddress: 'addr_test1_sponsor',
+      agentPkh: '2'.repeat(56),
+      agentId: 't19-agent',
+      depth: 0,
+      policy: {
+        maxPayment: '2000000', //   2 tADA per payment
+        recipients: ['addr_test1_merchant'],
+        expiryMs: EXPIRY_MS,
+        mayDelegate: false,
+        maxDepth: 2,
+      },
+      asset: 'lovelace',
+      reserved: '10000000', //  10 tADA locked
+      minContinuation: '1500000', // 1.5 tADA that must stay in the UTxO
+      spendable: '8500000', // 8.5 tADA = 10 - 1.5
+      utxo: { txHash: '9'.repeat(64), outputIndex: 0 },
+      status: 'ACTIVE',
+      observedAt: new Date(BEFORE).toISOString(),
+    });
+
+    const app = createApp({
+      network: 'devnet',
+      mode: 'memory',
+      chain: new InMemoryChainProvider({ network: 'devnet', initialTimeMs: BEFORE }),
+      store,
+      registry: new LocalKeyRegistry(),
+    });
+    await new Promise<void>((resolve) => {
+      const server = app.listen(0, '127.0.0.1', () => {
+        baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        closeServer = () =>
+          new Promise<void>((done) => {
+            server.close(() => done());
+          });
+        resolve();
+      });
+    });
+  });
+
+  afterAll(async () => {
+    await closeServer?.();
+    store?.close();
+  });
+
+  it('publishes the three magnitudes as three separate fields, not one conflated number', async () => {
+    nowMs = BEFORE;
+    const { data } = await getExposure();
+
+    expect(data.observedAtMs).toBe(BEFORE);
+    expect(data.byMission).toHaveLength(1);
+    expect(data.byMission[0]).toMatchObject({
+      missionId: MISSION,
+      reserved: '10000000',
+      availableNow: '8500000',
+      maxPayment: '2000000',
+      maxSinglePayment: '2000000',
+      expiredRecoverable: '0',
+      expired: false,
+    });
+
+    expect(data.byAgent).toHaveLength(1);
+    const agent = data.byAgent[0]!;
+    expect(agent.availableNow).toBe('8500000');
+    expect(agent.maxSinglePayment).toBe('2000000');
+    expect(agent.expiredRecoverable).toBe('0');
+
+    // The regression itself: the legacy `spendable` alias must be the balance, never the
+    // per-payment ceiling. Before AL-32 this field held '2000000'.
+    expect(agent.spendable).toBe('8500000');
+    expect(agent.spendable).not.toBe(agent.maxSinglePayment);
+  });
+
+  it('agrees with what the MCP server publishes, field for field', async () => {
+    nowMs = BEFORE;
+    const { data } = await getExposure();
+    // The MCP `get_exposure` tool returns the store's own summary verbatim, so comparing
+    // against it is what proves REST and MCP cannot drift apart.
+    const fromStore = computeRiskExposure(store.db, 'devnet', undefined, { nowMs: BEFORE });
+
+    expect(data.totalReserved).toBe(fromStore.totalReserved);
+    expect(data.totalAvailableNow).toBe(fromStore.totalAvailableNow);
+    expect(data.totalExpiredRecoverable).toBe(fromStore.totalExpiredRecoverable);
+    expect(data.byMission[0]!.availableNow).toBe(fromStore.byMission[0]!.availableNow);
+    expect(data.byMission[0]!.maxSinglePayment).toBe(fromStore.byMission[0]!.maxSinglePayment);
+    expect(data.byAgent[0]!.availableNow).toBe(fromStore.byAgent[0]!.availableNow);
+    expect(data.byAgent[0]!.maxSinglePayment).toBe(fromStore.byAgent[0]!.maxSinglePayment);
+  });
+
+  it('reports zero capacity and a recoverable reserve once the clock passes the expiry', async () => {
+    nowMs = AFTER;
+    const { data } = await getExposure();
+
+    expect(data.observedAtMs).toBe(AFTER);
+    expect(data.byMission[0]).toMatchObject({
+      availableNow: '0',
+      maxSinglePayment: '0',
+      expiredRecoverable: '10000000',
+      expired: true,
+    });
+    expect(data.byAgent[0]).toMatchObject({
+      availableNow: '0',
+      spendable: '0', // the alias follows the balance, so it is 0 too
+      maxSinglePayment: '0',
+      expiredRecoverable: '10000000',
+    });
+
+    expect(data.totalAvailableNow).toBe('0');
+    expect(data.totalExpiredRecoverable).toBe('10000000');
+    expect(data.expiredMissionCount).toBe(1);
+    // `totalSpendable` stays expiry-blind on purpose, which is why it must never be the
+    // field a caller reads to decide whether a payment is possible.
+    expect(data.totalSpendable).toBe('8500000');
   });
 });

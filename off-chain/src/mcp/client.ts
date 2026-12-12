@@ -186,11 +186,13 @@ export class AgentLeashApiClient {
     missionId: MissionId;
     operationId: string;
     details?: OperationDetails;
+    async?: boolean;
   }): Promise<Result<Operation>> {
     return this.request(`/missions/${encodeURIComponent(params.missionId)}/close`, {
       method: 'POST',
       body: JSON.stringify({
         operationId: params.operationId,
+        ...(params.async !== undefined ? { async: params.async } : {}),
         ...(params.details ? { details: params.details } : {}),
       }),
     });

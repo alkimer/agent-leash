@@ -232,6 +232,9 @@ export async function reconcileOperation(
     });
   }
   if (status === 'NOT_FOUND') {
+    // Indexer 404 sentinel: indicates absence of observation (not proven rejection). Callers
+    // performing automatic recovery treat this as retryable read-only uncertainty unless an
+    // operator explicitly chooses `{ resolve: 'REJECTED' }` or a conflicting spend is proven.
     return ok({
       paymentState: 'REJECTED',
       txHash: operation.txHash,

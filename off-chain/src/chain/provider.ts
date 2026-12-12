@@ -646,7 +646,11 @@ export class DemeterBlockfrostProvider implements ChainPort {
    * field we fall back to the current UTxO set of the holding address. A transport error
    * or a missing transaction yields UNKNOWN, never a silent "still live".
    */
-  async getOutputState(ref: OutRef): Promise<{ state: OutputState; utxo: ChainUtxo | null }> {
+  async getOutputState(ref: OutRef): Promise<{
+    state: OutputState;
+    utxo: ChainUtxo | null;
+    consumedByTx?: string;
+  }> {
     let out: BlockfrostTxOutput | null;
     try {
       out = await this.fetchTxOutput(ref);
@@ -661,7 +665,11 @@ export class DemeterBlockfrostProvider implements ChainPort {
     const utxo = mapBlockfrostOutputToChainUtxo(ref, out);
 
     if (typeof out.consumed_by_tx === 'string' && out.consumed_by_tx.length > 0) {
-      return { state: 'SPENT', utxo };
+      // Preserve the spending hash for reconciliation only when it is well formed.
+      if (!/^[0-9a-f]{64}$/i.test(out.consumed_by_tx)) {
+        return { state: 'UNKNOWN', utxo };
+      }
+      return { state: 'SPENT', utxo, consumedByTx: out.consumed_by_tx.toLowerCase() };
     }
 
     if (out.consumed_by_tx === null) {

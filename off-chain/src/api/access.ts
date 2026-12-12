@@ -148,8 +148,10 @@ const ROUTE_RULES: readonly RouteRule[] = [
   // --- reads & reconciliation -----------------------------------------------
   { methods: ['GET'], path: '/exposure', roles: SCOPED_WORKERS },
   { methods: ['GET'], path: '/operations', roles: SCOPED_WORKERS },
+  { methods: ['GET'], path: '/operations/review', roles: SCOPED_WORKERS },
   { methods: ['GET'], path: '/operations/:operationId', roles: SCOPED_WORKERS },
   { methods: ['POST'], path: '/operations/:operationId/reconcile', roles: CLIENT },
+  { methods: ['GET'], path: '/close-cascades', roles: CLIENT },
   { methods: ['GET'], path: '/providers', roles: SCOPED_WORKERS },
 
   // --- providers (operator catalogue) ---------------------------------------

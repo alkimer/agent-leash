@@ -1,5 +1,6 @@
 import type {
   ApiError,
+  CascadeProgress,
   ClientWalletsView,
   CloseRequest,
   CreateAgentResponse,
@@ -21,6 +22,7 @@ import type {
   Network,
   NetworkManifest,
   Operation,
+  OperationReviewClassification,
   OrgDebugView,
   OrgSummary,
   OwnerWalletRecord,
@@ -242,6 +244,16 @@ export const api = {
     if (orgId) params.set('orgId', orgId);
     const qs = params.size > 0 ? `?${params.toString()}` : '';
     return request<Operation[]>(`/api/operations${qs}`);
+  },
+
+  getCloseCascades(orgId?: string): Promise<CascadeProgress[]> {
+    const qs = orgId ? `?orgId=${encodeURIComponent(orgId)}` : '';
+    return request<CascadeProgress[]>(`/api/close-cascades${qs}`);
+  },
+
+  getOperationReview(orgId?: string): Promise<OperationReviewClassification> {
+    const qs = orgId ? `?orgId=${encodeURIComponent(orgId)}` : '';
+    return request<OperationReviewClassification>(`/api/operations/review${qs}`);
   },
 
   getClientWallets(orgId: string): Promise<ClientWalletsView> {

@@ -736,3 +736,208 @@ describe('C03 SQLite Storage, Locks & Risk Exposure', () => {
     }
   });
 });
+
+/**
+ * T19 — AL-32: exposure with a fixed clock, expiry, two missions and a duplicated UTxO.
+ *
+ * AL-32 was that exposure conflated three different magnitudes: what is locked, what can
+ * still be spent *right now*, and how large a single payment may be. The audit fixed the
+ * acceptance example, and these tests pin exactly that example in lovelace:
+ *
+ *   10 tADA reserved, 1.5 of continuation, a 2 tADA per-payment cap
+ *     -> availableNow 8.5   maxSinglePayment 2
+ *   once the clock passes the expiry
+ *     -> availableNow 0     maxSinglePayment 0     expiredRecoverable 10
+ *
+ * The clock is injected (`options.nowMs`), never `Date.now()`: the whole point of AL-32 is
+ * that a row can still be ACTIVE after its own expiry, so a test that moved with the wall
+ * clock could pass while the bug was present.
+ */
+describe('T19 · AL-32 exposure with a fixed clock', () => {
+  const EXPIRY_MS = 1_765_000_000_000;
+  const BEFORE = EXPIRY_MS - 60_000;
+  const AFTER = EXPIRY_MS + 1;
+
+  const MISSION_A = 'a'.repeat(64);
+  const MISSION_B = 'b'.repeat(64);
+  const UTXO_A = 'e'.repeat(64);
+  const UTXO_B = 'd'.repeat(64);
+
+  /** The audit's example, to the lovelace. */
+  const exampleMission = (overrides: Partial<MissionView> = {}): MissionView =>
+    makeMission({
+      id: MISSION_A,
+      rootId: MISSION_A,
+      reserved: '10000000', //  10 tADA locked
+      minContinuation: '1500000', // 1.5 tADA that must stay in the UTxO
+      spendable: '8500000', // 8.5 tADA = 10 - 1.5
+      policy: {
+        maxPayment: '2000000', //   2 tADA per payment
+        recipients: ['addr_test1_merchant'],
+        expiryMs: EXPIRY_MS,
+        mayDelegate: false,
+        maxDepth: 2,
+      },
+      utxo: { txHash: UTXO_A, outputIndex: 0 },
+      ...overrides,
+    });
+
+  it('before the expiry: available 8.5 and a 2 ceiling per payment, which are not the same number', async () => {
+    const store = new SqliteMissionStore(':memory:');
+    try {
+      await store.upsertMission(exampleMission());
+
+      const exposure = computeRiskExposure(store.db, 'devnet', undefined, { nowMs: BEFORE });
+
+      expect(exposure.observedAtMs).toBe(BEFORE);
+      expect(exposure.byMission).toHaveLength(1);
+      expect(exposure.byMission[0]).toMatchObject({
+        missionId: MISSION_A,
+        reserved: '10000000',
+        availableNow: '8500000',
+        maxPayment: '2000000',
+        maxSinglePayment: '2000000', // min(cap 2, available 8.5)
+        expiredRecoverable: '0',
+        expired: false,
+        expiryMs: EXPIRY_MS,
+      });
+
+      // The three magnitudes are distinct: this is the regression AL-32 describes.
+      const m = exposure.byMission[0]!;
+      expect(m.reserved).not.toBe(m.availableNow);
+      expect(m.availableNow).not.toBe(m.maxSinglePayment);
+
+      expect(exposure.totalReserved).toBe('10000000');
+      expect(exposure.totalAvailableNow).toBe('8500000');
+      expect(exposure.totalExpiredRecoverable).toBe('0');
+      expect(exposure.expiredMissionCount).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('after the expiry: spending capacity goes to zero and the full 10 stays recoverable', async () => {
+    const store = new SqliteMissionStore(':memory:');
+    try {
+      // The row is still ACTIVE on purpose: nothing closed it. Only the clock moved.
+      await store.upsertMission(exampleMission());
+
+      const exposure = computeRiskExposure(store.db, 'devnet', undefined, { nowMs: AFTER });
+
+      expect(exposure.byMission[0]).toMatchObject({
+        missionId: MISSION_A,
+        reserved: '10000000',
+        spendable: '8500000', // the expiry-blind figure is unchanged...
+        availableNow: '0', // ...but nothing can be spent now,
+        maxSinglePayment: '0', // and no payment of any size is possible,
+        expiredRecoverable: '10000000', // while the whole reserve awaits recovery.
+        expired: true,
+      });
+
+      expect(exposure.totalAvailableNow).toBe('0');
+      expect(exposure.totalExpiredRecoverable).toBe('10000000');
+      expect(exposure.expiredMissionCount).toBe(1);
+      // Still counted as an active row: it is expired, not closed. Conflating the two is
+      // what would hide a reserve that nobody has recovered yet.
+      expect(exposure.activeMissionCount).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('a second mission and a duplicated UTxO reference aggregate without double counting', async () => {
+    const store = new SqliteMissionStore(':memory:');
+    try {
+      await store.upsertMission(exampleMission());
+      await store.upsertMission(
+        makeMission({
+          id: MISSION_B,
+          rootId: MISSION_B,
+          reserved: '4000000',
+          minContinuation: '1000000',
+          spendable: '3000000',
+          policy: {
+            maxPayment: '1000000',
+            recipients: ['addr_test1_merchant'],
+            expiryMs: EXPIRY_MS,
+            mayDelegate: false,
+            maxDepth: 2,
+          },
+          utxo: { txHash: UTXO_B, outputIndex: 0 },
+        }),
+      );
+      // Same OutRef as mission A, with an absurd amount so that any double counting is
+      // unmistakable in the totals rather than a plausible-looking number.
+      await store.upsertMission(
+        makeMission({
+          id: 'c'.repeat(64),
+          rootId: 'c'.repeat(64),
+          reserved: '999000000',
+          spendable: '999000000',
+          policy: {
+            maxPayment: '999000000',
+            recipients: ['addr_test1_merchant'],
+            expiryMs: EXPIRY_MS,
+            mayDelegate: false,
+            maxDepth: 2,
+          },
+          utxo: { txHash: UTXO_A, outputIndex: 0 },
+        }),
+      );
+
+      const exposure = computeRiskExposure(store.db, 'devnet', undefined, { nowMs: BEFORE });
+
+      expect(exposure.byMission).toHaveLength(2);
+      expect(exposure.activeMissionCount).toBe(2);
+      expect(exposure.totalReserved).toBe('14000000'); // 10 + 4, never 999
+      expect(exposure.totalAvailableNow).toBe('11500000'); // 8.5 + 3
+
+      // Both missions share the default agent, so this pins the per-agent rule AL-32 asks
+      // for: sum the availables, but take the GREATEST of the per-mission min(cap, available)
+      // -- a single payment can never be the sum of two missions' ceilings.
+      expect(exposure.byAgent).toHaveLength(1);
+      expect(exposure.byAgent[0]).toMatchObject({
+        availableNow: '11500000',
+        maxSinglePayment: '2000000', // max(min(2, 8.5), min(1, 3)) -- not 3
+        missionCount: 2,
+      });
+      expect(exposure.byAgent[0]!.maxSinglePayment).not.toBe('3000000');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('one expired and one live mission are reported apart, not netted together', async () => {
+    const store = new SqliteMissionStore(':memory:');
+    try {
+      await store.upsertMission(exampleMission()); // expires at EXPIRY_MS
+      await store.upsertMission(
+        makeMission({
+          id: MISSION_B,
+          rootId: MISSION_B,
+          reserved: '4000000',
+          spendable: '3000000',
+          policy: {
+            maxPayment: '1000000',
+            recipients: ['addr_test1_merchant'],
+            expiryMs: EXPIRY_MS + 3_600_000, // still an hour of life
+            mayDelegate: false,
+            maxDepth: 2,
+          },
+          utxo: { txHash: UTXO_B, outputIndex: 0 },
+        }),
+      );
+
+      const exposure = computeRiskExposure(store.db, 'devnet', undefined, { nowMs: AFTER });
+
+      expect(exposure.expiredMissionCount).toBe(1);
+      expect(exposure.totalAvailableNow).toBe('3000000'); // only the live one
+      expect(exposure.totalExpiredRecoverable).toBe('10000000'); // only the expired one
+      // The amount pending recovery is NOT subtracted from, or added to, what can be spent:
+      // they answer different questions and are published as different fields.
+      expect(exposure.totalReserved).toBe('14000000');
+    } finally {
+      store.close();
+    }
+  });
+});
