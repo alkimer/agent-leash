@@ -272,6 +272,42 @@ Dos precisiones honestas sobre el alcance de esta verificación:
 - El arranque se verificó en modo `memory`. El arranque contra preprod requiere `.env` con
   `DEMETER_API_KEY`, que por diseño no viaja en el repositorio.
 
+## Dónde se verifica cada prueba de aceptación
+
+Barrido final sobre las 23 pruebas. Ninguna quedó sin cobertura; dos estaban cubiertas **bajo otra
+numeración**, que es el mismo problema de rotulación que AL-28 y que esta tabla cierra: un auditor
+que busque «T11» o «T13» en el código no los encuentra.
+
+| Prueba | Dónde se verifica |
+|---|---|
+| T01 · roles × rutas × variantes de URL | `tests/security/authorization.test.ts` |
+| T02 · dos clientes, `orgId` repetido y conflictivo | `tests/security/authorization.test.ts` |
+| T03 · árbol A→B→D y A→C, otra raíz y otra organización | `tests/security/authorization.test.ts` |
+| T04 · autocierre y destino alternativo por MCP | `tests/security/authorization.test.ts`, `tests/integration/mcp.test.ts` |
+| T05 · Pay sobre el tope, destinatario excluido, vencida, Delegate ampliado | `tests/integration/metadata-audit.test.ts`, validadores Aiken |
+| T06 · muerte del proceso tras `submit` | `src/api/api.test.ts` |
+| T07 · UTxO histórico tras gasto externo | `tests/contract/utxo-state.test.ts`, `src/chain/provider.ts` |
+| T08 · replay tras perder la respuesta | `tests/integration/metadata-audit.test.ts` |
+| T09 · colateral único, tokens, Sponsor con 8 ADA, concurrencia | `tests/contract/ledger-selection.test.ts` |
+| T10 · fallo del segundo cierre, reinicio, cierre externo por CLI | `src/api/api.test.ts`, `src/api/cascade-coordinator.test.ts` |
+| **T11** · metadata OFF/ON, privacidad, discrepancia y rollback | `tests/integration/metadata-audit.test.ts`, **bajo la numeración `MD-T01..MD-T27`** (privacidad por defecto, compuerta de configuración, campos privados nunca publicados, replay idempotente y aislamiento entre organizaciones) |
+| T12 · manifiesto contra script aplicado, topes y red incorrecta | `tests/contract/manifests.test.ts` |
+| **T13** · Aiken: 4 hijas, profundidad, 16 destinatarios, inputs extra, asset/datum inválido | `on-chain/validators/mission.ak`, **sin la etiqueta `T13`**: 77 pruebas, entre ellas 4 hijas pasa / 5 falla / 0 falla, los cuatro casos de profundidad, 16 destinatarios pasa / 17 falla / duplicados falla, dos inputs de misión, input extra con token de misión, token ajeno en la continuación y `mission_id` falsificado. exUnits medidos aparte (ver AL-35) |
+| T14 · respaldo cifrado, restauración y direcciones | `tests/security/startup-recovery.test.ts` |
+| T15 · x402 y catálogo | `tests/contract/ledger-selection.test.ts`, más el CI sin secretos |
+| T16 · identidad del pago en el panel | `frontend/src/features/payments/payFlow.t16.test.tsx` |
+| T17 · pago de resultado incierto | `frontend/src/features/payments/paySettlement.t17.test.tsx` |
+| T18 · configuración de arranque | `tests/security/startup-recovery.test.ts` |
+| T19 · exposición con reloj fijo | `src/storage/storage.test.ts`, `src/api/api.test.ts` |
+| T20 · arranque desde clon limpio y con puertos ocupados | verificación manual registrada arriba |
+| T21 · empaquetado seguro, dos casos | verificación manual registrada arriba |
+| T22 · recorrido completo en Yaci | `tests/e2e/mission-yaci.test.ts` |
+| T23 · confirmación incompleta, estado inválido, salida ausente | `src/api/api.test.ts`, `tests/contract/utxo-state.test.ts`, `src/api/real-engine.test.ts` |
+
+T20 y T21 no tienen prueba automatizada: son verificaciones de arranque y empaquetado que exigen un
+clon limpio, puertos reales y procesos ajenos. Las ejecuté a mano y dejé la evidencia arriba; quedan
+como el hueco conocido de automatización.
+
 ## Bloqueos que dependen de una persona
 
 | Qué | Por qué | Quién |
