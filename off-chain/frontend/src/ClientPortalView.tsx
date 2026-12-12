@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiClientError } from './api';
 import {
   bigIntOrZero,
@@ -41,6 +41,7 @@ import {
   type MissionTreeNode,
 } from './utils';
 import './clientPortal.css';
+import { BUSY_HINT, BusyOverlay, busyHostClass } from './BusyOverlay';
 
 type IssuedTokenModalPayload = {
   title: string;
@@ -78,6 +79,10 @@ export interface ClientPortalViewProps {
   onRotateMissionToken: (mission: MissionView) => Promise<void>;
   tokenBusyId: MissionId | null;
   onIssuedTokens: (modal: IssuedTokenModalPayload) => void;
+  /** An operation started outside this view (pay, close, token, sponsor…) is in flight. */
+  operationBusy?: boolean;
+  /** Reports this view's own in-flight operations (create, delegate, top-up) to the App. */
+  onBusyChange?: (busy: boolean) => void;
 }
 
 type MovementFilter = 'all' | 'payment' | 'topup' | 'mission' | 'fee';
@@ -150,6 +155,8 @@ export function ClientPortalView({
   onRotateMissionToken,
   tokenBusyId,
   onIssuedTokens,
+  operationBusy = false,
+  onBusyChange,
 }: ClientPortalViewProps) {
   const [advancedMode, setAdvancedMode] = useState(false);
   const [missionScope, setMissionScope] = useState<'active' | 'all'>('active');
@@ -187,6 +194,15 @@ export function ClientPortalView({
   const [topupAmount, setTopupAmount] = useState('100');
   const [topupTarget, setTopupTarget] = useState<'split' | 'treasury' | 'sponsor'>('split');
   const [topupSubmitting, setTopupSubmitting] = useState(false);
+
+  // While any slow operation is in flight, every other write action is disabled.
+  const localBusy = createSubmitting || delegateSubmitting || topupSubmitting;
+  const busy = operationBusy || localBusy;
+  const busyTitle = busy ? BUSY_HINT : undefined;
+  useEffect(() => {
+    onBusyChange?.(localBusy);
+  }, [localBusy, onBusyChange]);
+  useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
   const [topupError, setTopupError] = useState<string | null>(null);
 
   const nowMs = Date.now();
@@ -310,6 +326,7 @@ export function ClientPortalView({
 
   const handleCreateMission = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setCreateError(null);
 
     const trimmedName = newName.trim();
@@ -416,7 +433,7 @@ export function ClientPortalView({
 
   const handleDelegate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!delegateTarget) return;
+    if (!delegateTarget || busy) return;
     setDelegateError(null);
 
     const children: ChildRequest[] = [];
@@ -528,6 +545,7 @@ export function ClientPortalView({
   // --- Top-up ---
   const handleTopUp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setTopupError(null);
     const totalLov = parseAmountToLovelace(topupAmount, 'ada');
     if (!totalLov) {
@@ -597,9 +615,13 @@ export function ClientPortalView({
     return (
       <div key={m.id} className="cp-tree-branch" data-testid={`cp-mission-branch-${m.id}`}>
         <article
-          className={`cp-mission-card ${isChild ? 'cp-mission-card--child' : ''} ${m.status === 'CLOSED' ? 'cp-mission-card--closed' : ''}`}
+          className={`cp-mission-card ${isChild ? 'cp-mission-card--child' : ''} ${m.status === 'CLOSED' ? 'cp-mission-card--closed' : ''} ${busyHostClass(closingId === m.id || tokenBusyId === m.id)}`}
           data-testid={`cp-mission-card-${m.id}`}
         >
+          {closingId === m.id && <BusyOverlay label="Closing mission…" testId={`cp-mission-closing-overlay-${m.id}`} />}
+          {closingId !== m.id && tokenBusyId === m.id && (
+            <BusyOverlay label="Generating token…" testId={`cp-mission-token-overlay-${m.id}`} />
+          )}
           <div className="cp-mission-card__top">
             <div className="cp-mission-card__identity">
               <div className="cp-mission-card__badges">
@@ -723,6 +745,8 @@ export function ClientPortalView({
                 <button
                   type="button"
                   className="cp-btn cp-btn--primary cp-btn--sm"
+                  disabled={busy}
+                  title={busyTitle}
                   onClick={() => onOpenPay(m)}
                 >
                   Pay
@@ -732,6 +756,8 @@ export function ClientPortalView({
                 <button
                   type="button"
                   className="cp-btn cp-btn--secondary cp-btn--sm"
+                  disabled={busy}
+                  title={busyTitle}
                   onClick={() => openDelegate(m)}
                 >
                   Delegate
@@ -748,7 +774,8 @@ export function ClientPortalView({
                 <button
                   type="button"
                   className="cp-btn cp-btn--secondary cp-btn--sm"
-                  disabled={tokenBusyId === m.id}
+                  disabled={busy}
+                  title={busyTitle}
                   onClick={() => void onRotateMissionToken(m)}
                 >
                   {tokenBusyId === m.id ? 'Generating…' : 'Rotate Token'}
@@ -758,7 +785,8 @@ export function ClientPortalView({
                 <button
                   type="button"
                   className="cp-btn cp-btn--danger-soft cp-btn--sm"
-                  disabled={closingId === m.id}
+                  disabled={busy}
+                  title={busyTitle}
                   onClick={() => onCloseMission(m)}
                 >
                   {closingId === m.id ? 'Closing…' : 'Close'}
@@ -855,6 +883,8 @@ export function ClientPortalView({
           <button
             type="button"
             className="cp-btn cp-btn--secondary"
+            disabled={busy}
+            title={busyTitle}
             onClick={() => {
               setTopupError(null);
               setTopupOpen(true);
@@ -866,6 +896,8 @@ export function ClientPortalView({
           <button
             type="button"
             className="cp-btn cp-btn--primary"
+            disabled={busy}
+            title={busyTitle}
             onClick={openCreateModal}
           >
             + New Mission
@@ -1106,6 +1138,8 @@ export function ClientPortalView({
               <button
                 type="button"
                 className="cp-btn cp-btn--subtle cp-btn--sm"
+                disabled={busy}
+                title={busyTitle}
                 onClick={() => {
                   setTopupTarget('split');
                   setTopupError(null);
@@ -1118,7 +1152,11 @@ export function ClientPortalView({
           </div>
 
           {/* Sponsor Wallet */}
-          <div className="cp-card cp-wallet-card" data-testid="cp-wallet-sponsor">
+          <div
+            className={`cp-card cp-wallet-card ${busyHostClass(ensuringSponsor)}`}
+            data-testid="cp-wallet-sponsor"
+          >
+            {ensuringSponsor && <BusyOverlay label="Provisioning sponsor…" testId="cp-sponsor-busy" />}
             <div className="cp-wallet-card__head">
               <div>
                 <div className="cp-wallet-card__name">Sponsor Wallet</div>
@@ -1206,6 +1244,8 @@ export function ClientPortalView({
                   <button
                     type="button"
                     className="cp-btn cp-btn--subtle cp-btn--sm"
+                    disabled={busy}
+                    title={busyTitle}
                     onClick={() => {
                       setTopupTarget('sponsor');
                       setTopupError(null);
@@ -1224,7 +1264,8 @@ export function ClientPortalView({
                 <button
                   type="button"
                   className="cp-btn cp-btn--primary cp-btn--sm"
-                  disabled={ensuringSponsor}
+                  disabled={busy}
+                  title={busyTitle}
                   onClick={() => void onEnsureSponsor()}
                 >
                   {ensuringSponsor ? 'Provisioning…' : '+ Ensure Sponsor'}
@@ -1271,7 +1312,13 @@ export function ClientPortalView({
             <p>
               Create a Root Mission to lock a budget on Cardano with clear spending rules.
             </p>
-            <button type="button" className="cp-btn cp-btn--primary" onClick={openCreateModal}>
+            <button
+              type="button"
+              className="cp-btn cp-btn--primary"
+              disabled={busy}
+              title={busyTitle}
+              onClick={openCreateModal}
+            >
               + New Mission
             </button>
           </div>
@@ -1426,12 +1473,16 @@ export function ClientPortalView({
       {/* Modal: New Mission */}
       {createOpen && (
         <div
-          className="cp-modal-backdrop"
+          className={`cp-modal-backdrop ${busyHostClass(createSubmitting)}`}
           role="dialog"
           aria-modal="true"
           aria-label="New Mission"
-          onClick={() => setCreateOpen(false)}
+          aria-busy={createSubmitting}
+          onClick={() => {
+            if (!createSubmitting) setCreateOpen(false);
+          }}
         >
+          {createSubmitting && <BusyOverlay label="Creating mission — confirming on-chain…" testId="cp-create-busy" />}
           <div className="cp-modal" onClick={(e) => e.stopPropagation()}>
             <div className="cp-modal__header">
               <div>
@@ -1644,7 +1695,7 @@ export function ClientPortalView({
                 <button
                   type="submit"
                   className="cp-btn cp-btn--primary"
-                  disabled={createSubmitting}
+                  disabled={busy}
                 >
                   {createSubmitting ? 'Creating…' : 'Create Root Mission'}
                 </button>
@@ -1657,12 +1708,16 @@ export function ClientPortalView({
       {/* Modal: Delegate Sub-Missions */}
       {delegateTarget && (
         <div
-          className="cp-modal-backdrop"
+          className={`cp-modal-backdrop ${busyHostClass(delegateSubmitting)}`}
           role="dialog"
           aria-modal="true"
           aria-label="Delegate Sub-Missions"
-          onClick={() => setDelegateTarget(null)}
+          aria-busy={delegateSubmitting}
+          onClick={() => {
+            if (!delegateSubmitting) setDelegateTarget(null);
+          }}
         >
+          {delegateSubmitting && <BusyOverlay label="Delegating sub-missions — confirming on-chain…" testId="cp-delegate-busy" />}
           <div className="cp-modal cp-modal--wide" onClick={(e) => e.stopPropagation()}>
             <div className="cp-modal__header">
               <div>
@@ -1834,7 +1889,7 @@ export function ClientPortalView({
                   <button
                     type="submit"
                     className="cp-btn cp-btn--primary"
-                    disabled={delegateSubmitting}
+                    disabled={busy}
                   >
                     {delegateSubmitting ? 'Delegating…' : 'Confirm Delegation'}
                   </button>
@@ -1848,12 +1903,16 @@ export function ClientPortalView({
       {/* Modal: Top-Up */}
       {topupOpen && (
         <div
-          className="cp-modal-backdrop"
+          className={`cp-modal-backdrop ${busyHostClass(topupSubmitting)}`}
           role="dialog"
           aria-modal="true"
           aria-label="Top-Up"
-          onClick={() => setTopupOpen(false)}
+          aria-busy={topupSubmitting}
+          onClick={() => {
+            if (!topupSubmitting) setTopupOpen(false);
+          }}
         >
+          {topupSubmitting && <BusyOverlay label="Confirming top-up on-chain…" testId="cp-topup-busy" />}
           <div className="cp-modal" onClick={(e) => e.stopPropagation()}>
             <div className="cp-modal__header">
               <div>
@@ -1957,7 +2016,7 @@ export function ClientPortalView({
                 <button
                   type="submit"
                   className="cp-btn cp-btn--primary"
-                  disabled={topupSubmitting}
+                  disabled={busy}
                 >
                   {topupSubmitting ? 'Confirming…' : 'Confirm Top-Up'}
                 </button>

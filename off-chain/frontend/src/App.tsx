@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BUSY_HINT, BusyOverlay, busyHostClass } from './BusyOverlay';
 import { api, ApiClientError, hasSessionToken, setSessionToken, recoverMissionCommands } from './api';
 import { ClientPortalView } from './ClientPortalView';
 import { DebugWalletsView, OwnersView, RealWalletsInventory } from './OwnersDebug';
@@ -338,6 +339,8 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
   // Close mission loading state
   const [closingId, setClosingId] = useState<MissionId | null>(null);
   const [closeCascades, setCloseCascades] = useState<CascadeProgress[]>([]);
+  // In-flight operations owned by the Client Portal (create, delegate, top-up).
+  const [portalBusy, setPortalBusy] = useState(false);
   const [cascadesFetchStatus, setCascadesFetchStatus] = useState<'idle' | 'ok' | 'error'>('idle');
   const [operationReview, setOperationReview] = useState<OperationReviewClassification | null>(null);
   const [pendingLocalCloses, setPendingLocalCloses] = useState<
@@ -727,6 +730,21 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [loading, autoRefresh, hasPollingCascade, activeCascades, orgId, pendingLocalCloses, refreshAll]);
 
+  // One slow write at a time: while any of these is in flight, every other write
+  // action (and switching view or client) is disabled so nothing races it.
+  const operationBusy =
+    rootSubmitting ||
+    paySubmitting ||
+    delegateSubmitting ||
+    topupSubmitting ||
+    ensuringSponsor ||
+    closingId !== null ||
+    tokenBusyId !== null ||
+    portalBusy;
+  const operationBusyRef = useRef(operationBusy);
+  operationBusyRef.current = operationBusy;
+  const busyTitle = operationBusy ? BUSY_HINT : undefined;
+
   const blockedIds = useMemo(() => new Set([
     ...activeCascadeByMissionId.keys(), ...uncertainMissionIds,
   ]), [activeCascadeByMissionId, uncertainMissionIds]);
@@ -892,6 +910,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
 
   const handleCreateRoot = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (operationBusyRef.current) return;
     setRootError(null);
     const failRoot = (text: string) => {
       setRootError(text);
@@ -1008,6 +1027,9 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
 
   const handlePay = async (e: React.FormEvent) => {
     e.preventDefault();
+    // Another operation in flight: refuse. Our own double-submit is handled below
+    // (AL-29/AL-30 single-order guarantees), so paySubmitting is left to that path.
+    if (operationBusyRef.current && !paySubmitting) return;
     setPayValidationError(null);
 
     const intent = payIntent;
@@ -1239,6 +1261,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
   };
 
   const openDelegateModal = (mission: MissionView) => {
+    if (operationBusyRef.current) return;
     setDelegateError(null);
     setDelegateTarget(mission);
     setDelegateUnit('ada');
@@ -1247,7 +1270,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
 
   const handleDelegateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!delegateTarget) return;
+    if (!delegateTarget || operationBusyRef.current) return;
     setDelegateError(null);
 
     const children: ChildRequest[] = [];
@@ -1386,6 +1409,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
   };
 
   const handleEnsureSponsor = async () => {
+    if (operationBusyRef.current) return;
     setEnsuringSponsor(true);
     try {
       await api.ensureSponsor(orgId, manifest?.network);
@@ -1400,6 +1424,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
 
   const handleTopUpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (operationBusyRef.current) return;
     const totalLov = parseNonNegativeAdaToLovelace(topupTotalAda);
     if (totalLov === null || BigInt(totalLov) <= 0n) {
       setBanner({ kind: 'error', text: 'Ingresá un monto de tADA válido mayor a 0 (hasta 6 decimales).' });
@@ -1443,6 +1468,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
   };
 
   const handleRotateMissionToken = async (mission: MissionView) => {
+    if (operationBusyRef.current) return;
     setTokenBusyId(mission.id);
     try {
       const res = await api.rotateMissionToken(mission.id);
@@ -1469,6 +1495,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
   };
 
   const handleCloseMission = async (mission: MissionView, mode: CloseMode = 'sponsored') => {
+    if (operationBusyRef.current) return;
     const existingCascade = activeCascadeByMissionId.get(mission.id);
     if (existingCascade) {
       setBanner({
@@ -1785,6 +1812,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
 
   // AL-29: opening the form fixes organization + mission id + recipient.
   const selectMissionForPay = (mission: MissionView) => {
+    if (operationBusyRef.current) return;
     openPayFormFor(mission, { modal: true });
   };
 
@@ -1959,9 +1987,9 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
       <div key={m.id} className="tree-branch">
         <div
           className={`mission-card ${payIntent?.missionId === m.id ? 'mission-card--selected' : ''} ${isClosing ? 'mission-card--closing' : ''}`}
-          style={{ cursor: isActive ? 'pointer' : 'default' }}
+          style={{ cursor: isActive && !operationBusy ? 'pointer' : 'default' }}
           onClick={() => {
-            if (!isActive) return;
+            if (!isActive || operationBusy) return;
             openPayFormFor(m);
           }}
         >
@@ -2049,7 +2077,8 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              disabled={!isActive}
+              disabled={!isActive || operationBusy}
+              title={busyTitle}
               onClick={() => selectMissionForPay(m)}
             >
               Pay
@@ -2057,10 +2086,12 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
             <button
               type="button"
               className="btn btn-sm btn-secondary"
-              disabled={!canDelegate}
+              disabled={!canDelegate || operationBusy}
               onClick={() => openDelegateModal(m)}
               title={
-                isClosing
+                operationBusy
+                  ? BUSY_HINT
+                  : isClosing
                   ? 'Cierre en cascada en curso'
                   : !m.policy.mayDelegate
                     ? 'Delegation disabled by policy'
@@ -2074,16 +2105,17 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
             <button
               type="button"
               className="btn btn-sm btn-secondary"
-              disabled={!isActive || tokenBusyId === m.id}
+              disabled={!isActive || operationBusy}
               onClick={() => void handleRotateMissionToken(m)}
-              title="Emitir o rotar TOKEN_MISSION para esta misión"
+              title={busyTitle ?? 'Emitir o rotar TOKEN_MISSION para esta misión'}
             >
               {tokenBusyId === m.id ? 'Generando…' : 'Token'}
             </button>
             <button
               type="button"
               className="btn btn-sm btn-danger"
-              disabled={!canClose}
+              disabled={!canClose || operationBusy}
+              title={busyTitle}
               onClick={() => void handleCloseMission(m, 'sponsored')}
             >
               {isClosing ? 'Closing…' : 'Close'}
@@ -2127,6 +2159,8 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
               className="org-select"
               value={orgId}
               onChange={(e) => setOrgId(e.target.value)}
+              disabled={operationBusy}
+              title={busyTitle}
               aria-label="Client selector"
             >
               {orgId && !orgs.some((o) => o.orgId === orgId) && <option value={orgId}>{orgId}</option>}
@@ -2185,6 +2219,8 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
             key={key}
             type="button"
             className={`log-tab ${view === key ? 'log-tab--active' : ''}`}
+            disabled={operationBusy && view !== key}
+            title={busyTitle}
             onClick={() => setView(key)}
           >
             {label}
@@ -2236,6 +2272,8 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
           onRotateMissionToken={handleRotateMissionToken}
           tokenBusyId={tokenBusyId}
           onIssuedTokens={(modal) => setIssuedTokensModal(modal)}
+          operationBusy={operationBusy}
+          onBusyChange={setPortalBusy}
         />
       )}
 
@@ -2288,6 +2326,8 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
           <button
             type="button"
             className="btn btn-sm btn-primary"
+            disabled={operationBusy}
+            title={busyTitle}
             onClick={() => setTopupModalOpen(true)}
           >
             Recargar cliente
@@ -2509,7 +2549,8 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={ensuringSponsor}
+                  disabled={operationBusy}
+                  title={busyTitle}
                   onClick={() => void handleEnsureSponsor()}
                 >
                   {ensuringSponsor ? 'Provisioning…' : '+ Ensure Sponsor'}
@@ -2544,7 +2585,14 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
               </div>
             </div>
 
-            <form className="form-grid" onSubmit={(e) => void handleCreateRoot(e)}>
+            <form
+              className={`form-grid ${busyHostClass(rootSubmitting)}`}
+              aria-busy={rootSubmitting}
+              onSubmit={(e) => void handleCreateRoot(e)}
+            >
+              {rootSubmitting && (
+                <BusyOverlay label="Creating mission — confirming on-chain…" testId="root-create-busy" />
+              )}
               <label className="field">
                 <span>Nombre de la misión</span>
                 <input
@@ -2681,7 +2729,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
               </label>
 
 
-              <button type="submit" className="btn btn-primary" disabled={rootSubmitting}>
+              <button type="submit" className="btn btn-primary" disabled={operationBusy}>
                 {rootSubmitting ? 'Creando misión (confirmando on-chain)…' : 'Create Root Mission'}
               </button>
               {rootError && (
@@ -2714,15 +2762,18 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
             </div>
 
             <form
-              className="form-grid"
+              className={`form-grid ${busyHostClass(paySubmitting)}`}
               data-testid="pay-form-inline"
+              aria-busy={paySubmitting}
               onSubmit={(e) => void handlePay(e)}
             >
+              {paySubmitting && <BusyOverlay label="Sending payment…" testId="pay-inline-busy" />}
               <label className="field">
                 <span>Source Mission</span>
                 <select
                   value={payIntent?.missionId ?? ''}
                   aria-label="Source Mission"
+                  disabled={operationBusy}
                   onChange={(e) => {
                     const found = activeMissions.find((m) => m.id === e.target.value);
                     if (found) openPayFormFor(found);
@@ -2807,7 +2858,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={paySubmitting || !!payBlockReason}
+                disabled={operationBusy || !!payBlockReason}
               >
                 {paySubmitting ? 'Sending Payment…' : 'Send Direct Payment'}
               </button>
@@ -3204,7 +3255,10 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
 
       {/* Hierarchical Delegation Modal */}
       {delegateTarget && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true">
+        <div className={`modal-backdrop ${busyHostClass(delegateSubmitting)}`} role="dialog" aria-modal="true" aria-busy={delegateSubmitting}>
+          {delegateSubmitting && (
+            <BusyOverlay label="Delegating sub-missions — confirming on-chain…" testId="delegate-busy" />
+          )}
           <div className="modal-card">
             <div className="panel-header">
               <div>
@@ -3384,7 +3438,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
                   >
                     Cancel
                   </button>
-                  <button type="submit" className="btn btn-primary" disabled={delegateSubmitting}>
+                  <button type="submit" className="btn btn-primary" disabled={operationBusy}>
                     {delegateSubmitting ? 'Delegating…' : 'Confirm Delegation'}
                   </button>
                 </div>
@@ -3396,7 +3450,8 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
 
       {/* Direct Payment Modal */}
       {payModalOpen && payDisplay && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true">
+        <div className={`modal-backdrop ${busyHostClass(paySubmitting)}`} role="dialog" aria-modal="true" aria-busy={paySubmitting}>
+          {paySubmitting && <BusyOverlay label="Sending payment…" testId="pay-modal-busy" />}
           <div className="modal-card">
             <div className="panel-header">
               <div>
@@ -3513,7 +3568,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
                   <button
                     type="submit"
                     className="btn btn-primary"
-                    disabled={paySubmitting || !!payBlockReason}
+                    disabled={operationBusy || !!payBlockReason}
                     data-testid="pay-modal-submit"
                   >
                     {paySubmitting ? 'Sending Payment…' : 'Send Direct Payment'}
@@ -3542,7 +3597,14 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
           topupTarget === 'treasury' ? 0 : topupTarget === 'sponsor' ? 100 : Number(sponsorBps) / 100;
 
         return (
-          <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Test Top-Up">
+          <div
+            className={`modal-backdrop ${busyHostClass(topupSubmitting)}`}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Test Top-Up"
+            aria-busy={topupSubmitting}
+          >
+            {topupSubmitting && <BusyOverlay label="Confirming top-up on-chain…" testId="topup-busy" />}
             <div className="modal-card">
               <div className="panel-header">
                 <div>
@@ -3608,7 +3670,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
                     >
                       Cancel
                     </button>
-                    <button type="submit" className="btn btn-primary" disabled={topupSubmitting}>
+                    <button type="submit" className="btn btn-primary" disabled={operationBusy}>
                       {topupSubmitting ? 'Confirmando on-chain…' : 'Recargar'}
                     </button>
                   </div>

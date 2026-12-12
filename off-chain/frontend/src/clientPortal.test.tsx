@@ -29,7 +29,7 @@ function withPortalEndpoints(
   extra: {
     topups?: TopUpRecord[];
     fees?: FeeRecord[];
-    onCreateRoot?: (body: Record<string, unknown>) => unknown;
+    onCreateRoot?: (body: Record<string, unknown>) => unknown | Promise<unknown>;
     onDelegate?: (missionId: string, body: Record<string, unknown>) => unknown;
     onTopUp?: (body: Record<string, unknown>) => unknown;
   } = {},
@@ -73,7 +73,7 @@ function withPortalEndpoints(
       });
     }
     if (method === 'POST' && path === '/api/missions/root' && extra.onCreateRoot) {
-      return ok(extra.onCreateRoot(body));
+      return ok(await extra.onCreateRoot(body));
     }
     const delMatch = /^\/api\/missions\/([^/]+)\/delegate$/.exec(path);
     if (method === 'POST' && delMatch && extra.onDelegate) {
@@ -377,5 +377,85 @@ describe('Client Portal (Apple-style minimalist view)', () => {
       expect(screen.queryByRole('dialog', { name: 'Delegate Sub-Missions' })).toBeNull();
     });
     expect(await screen.findByTestId('cp-mission-card-child-new')).toBeTruthy();
+  });
+
+  it('shows the closing-style busy overlay while a slow Create Root Mission is in flight', async () => {
+    const server = createMockServer({
+      orgs: [org('org-a', 'Acme Corp')],
+      missionsByOrg: { 'org-a': [] },
+      providers: [makeVendor({ providerId: 'p1', name: 'Alpha Vendor', walletAddress: VENDOR_A })],
+    });
+    const createdMission = mission({
+      id: 'slow-root',
+      name: 'Slow Campaign',
+      policy: policy({ recipients: [VENDOR_A] }),
+    });
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      withPortalEndpoints(server.fetch, {
+        onCreateRoot: async (body) => {
+          await gate;
+          server.state.missionsByOrg['org-a'] = [createdMission];
+          return {
+            operation: operation({
+              operationId: String(body.operationId),
+              kind: 'CREATE_ROOT',
+              missionId: 'slow-root',
+              amount: String(body.amount),
+              paymentState: 'CONFIRMED',
+              txHash: 'd'.repeat(64),
+            }),
+            mission: createdMission,
+          };
+        },
+      }),
+    );
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText('Client Portal');
+    await user.click(screen.getByRole('checkbox', { name: /Auto-sync/i }));
+    await user.click(screen.getByRole('button', { name: 'Client Portal' }));
+    await user.click(screen.getAllByRole('button', { name: '+ New Mission' })[0]!);
+    const createDialog = await screen.findByRole('dialog', { name: 'New Mission' });
+    await user.type(within(createDialog).getByLabelText('Mission Name'), 'Slow Campaign');
+    await user.click(within(createDialog).getByRole('button', { name: 'Create Root Mission' }));
+
+    const overlay = await screen.findByTestId('cp-create-busy');
+    expect(overlay.querySelector('.mission-card__spinner')).toBeTruthy();
+    expect(createDialog.getAttribute('aria-busy')).toBe('true');
+    // A click on the backdrop must not close the modal mid-flight.
+    await user.click(createDialog);
+    expect(screen.getByRole('dialog', { name: 'New Mission' })).toBeTruthy();
+
+    // Conflicting actions are disabled while the operation is in flight.
+    const conflicting = () => [
+      screen.getByRole('button', { name: 'Operación' }),
+      screen.getByRole('combobox', { name: 'Client selector' }),
+      screen.getByRole('button', { name: 'Top-Up' }),
+      ...screen.getAllByRole('button', { name: '+ New Mission' }),
+      within(createDialog).getByRole('button', { name: /Creating…|Create Root Mission/ }),
+    ];
+    for (const el of conflicting()) {
+      expect((el as HTMLButtonElement).disabled).toBe(true);
+    }
+
+    release!();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'New Mission' })).toBeNull();
+    });
+    expect(screen.queryByTestId('cp-create-busy')).toBeNull();
+    // …and enabled again once it settles (after the follow-up refresh).
+    await waitFor(() => {
+      expect((screen.getByRole('button', { name: 'Operación' }) as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByRole('button', { name: 'Top-Up' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    const card = await screen.findByTestId('cp-mission-card-slow-root');
+    expect((within(card).getByRole('button', { name: 'Pay' }) as HTMLButtonElement).disabled).toBe(false);
   });
 });

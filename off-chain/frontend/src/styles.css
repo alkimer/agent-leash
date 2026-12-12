@@ -498,6 +498,42 @@ p {
   }
 }
 
+/* Same closing animation, reused for any slow action (BusyOverlay.tsx). */
+.busy-host {
+  position: relative;
+}
+
+.busy-host--busy > :not(.busy-overlay) {
+  opacity: 0.45;
+  filter: grayscale(0.45);
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Modal backdrops are already fixed; keep them as the positioning context. */
+.modal-backdrop.busy-host,
+.cp-modal-backdrop.busy-host {
+  position: fixed;
+}
+
+.busy-overlay {
+  flex-direction: column;
+  gap: 10px;
+  z-index: 5;
+  pointer-events: auto;
+  cursor: progress;
+}
+
+.busy-overlay__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text, #e2e8f0);
+  background: rgba(11, 15, 23, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  padding: 4px 12px;
+  border-radius: 999px;
+}
+
 .mission-card__top {
   display: flex;
   align-items: center;
