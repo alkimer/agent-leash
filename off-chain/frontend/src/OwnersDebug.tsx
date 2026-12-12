@@ -474,81 +474,86 @@ export function DebugWalletsView({ orgId, onError, onSuccess }: Notify & { orgId
       </div>
 
       {/* Mission Tokens (ADR-002) */}
-      <div className="panel">
-        <div className="panel-header">
-          <h2>Tokens de misión ({view.missionTokens?.length ?? 0})</h2>
-          <span className="muted-note">
-            Cada misión tiene su propia clave derivada y su <code>TOKEN_MISSION</code> (<code>al_msn_…</code>).
-          </span>
-        </div>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Misión</th>
-                <th>Estado</th>
-                <th>Reservado</th>
-                <th>Token</th>
-                <th>Vence</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {(view.missionTokens ?? []).map((mt) => (
-                <tr key={mt.missionId}>
-                  <td>
-                    <div>
-                      <strong>{mt.name || truncateMiddle(mt.missionId, 8, 6)}</strong>
-                    </div>
-                    <code className="mono-dim" title={mt.missionId}>
-                      {truncateMiddle(mt.missionId, 8, 6)}
-                    </code>
-                  </td>
-                  <td>
-                    <span className={`status-badge status-badge--${mt.status.toLowerCase()}`}>
-                      {mt.status}
-                    </span>
-                  </td>
-                  <td>{formatLovelaceAsAda(mt.reserved)}</td>
-                  <td className="mono-dim">{mt.credential ? mt.credential.tokenPrefix : 'sin token activo'}</td>
-                  <td className="mono-dim">{new Date(mt.expiryMs).toLocaleString()}</td>
-                  <td className="owners-actions">
-                    {active && mt.status === 'ACTIVE' && (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-secondary"
-                          disabled={busy}
-                          onClick={() => void rotateMissionToken(mt.missionId, mt.name)}
-                        >
-                          {mt.credential ? 'Rotar token' : 'Emitir token'}
-                        </button>
-                        {mt.credential && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger"
-                            disabled={busy}
-                            onClick={() => void revokeMissionToken(mt.missionId, mt.name)}
-                          >
-                            Revocar
-                          </button>
+      {(() => {
+        const activeMissionTokens = (view.missionTokens ?? []).filter((mt) => mt.status === 'ACTIVE');
+        return (
+          <div className="panel">
+            <div className="panel-header">
+              <h2>Tokens de misión ({activeMissionTokens.length})</h2>
+              <span className="muted-note">
+                Cada misión activa tiene su propia clave derivada y su <code>TOKEN_MISSION</code> (<code>al_msn_…</code>).
+              </span>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Misión</th>
+                    <th>Estado</th>
+                    <th>Reservado</th>
+                    <th>Token</th>
+                    <th>Vence</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeMissionTokens.map((mt) => (
+                    <tr key={mt.missionId}>
+                      <td>
+                        <div>
+                          <strong>{mt.name || truncateMiddle(mt.missionId, 8, 6)}</strong>
+                        </div>
+                        <code className="mono-dim" title={mt.missionId}>
+                          {truncateMiddle(mt.missionId, 8, 6)}
+                        </code>
+                      </td>
+                      <td>
+                        <span className={`status-badge status-badge--${mt.status.toLowerCase()}`}>
+                          {mt.status}
+                        </span>
+                      </td>
+                      <td>{formatLovelaceAsAda(mt.reserved)}</td>
+                      <td className="mono-dim">{mt.credential ? mt.credential.tokenPrefix : 'sin token activo'}</td>
+                      <td className="mono-dim">{new Date(mt.expiryMs).toLocaleString()}</td>
+                      <td className="owners-actions">
+                        {active && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-secondary"
+                              disabled={busy}
+                              onClick={() => void rotateMissionToken(mt.missionId, mt.name)}
+                            >
+                              {mt.credential ? 'Rotar token' : 'Emitir token'}
+                            </button>
+                            {mt.credential && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                disabled={busy}
+                                onClick={() => void revokeMissionToken(mt.missionId, mt.name)}
+                              >
+                                Revocar
+                              </button>
+                            )}
+                          </>
                         )}
-                      </>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              {(view.missionTokens?.length ?? 0) === 0 && (
-                <tr>
-                  <td colSpan={6} className="muted-note">
-                    Este cliente todavía no tiene misiones.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                      </td>
+                    </tr>
+                  ))}
+                  {activeMissionTokens.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="muted-note">
+                        Este cliente no tiene misiones activas.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Handoff */}
       <div className="panel handoff">
