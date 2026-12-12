@@ -30,7 +30,7 @@ function withPortalEndpoints(
     topups?: TopUpRecord[];
     fees?: FeeRecord[];
     onCreateRoot?: (body: Record<string, unknown>) => unknown | Promise<unknown>;
-    onDelegate?: (missionId: string, body: Record<string, unknown>) => unknown;
+    onRotateToken?: (missionId: string) => unknown | Promise<unknown>;
     onTopUp?: (body: Record<string, unknown>) => unknown;
   } = {},
 ): typeof fetch {
@@ -75,9 +75,9 @@ function withPortalEndpoints(
     if (method === 'POST' && path === '/api/missions/root' && extra.onCreateRoot) {
       return ok(await extra.onCreateRoot(body));
     }
-    const delMatch = /^\/api\/missions\/([^/]+)\/delegate$/.exec(path);
-    if (method === 'POST' && delMatch && extra.onDelegate) {
-      return ok(extra.onDelegate(decodeURIComponent(delMatch[1]!), body));
+    const tokMatch = /^\/api\/missions\/([^/]+)\/token$/.exec(path);
+    if (method === 'POST' && tokMatch && extra.onRotateToken) {
+      return ok(await extra.onRotateToken(decodeURIComponent(tokMatch[1]!)));
     }
     if (method === 'POST' && path === '/api/admin/test-topups' && extra.onTopUp) {
       return ok(extra.onTopUp(body));
@@ -187,6 +187,20 @@ describe('Client Portal (Apple-style minimalist view)', () => {
           recordedAt: '2026-12-12T11:10:00.000Z',
         },
       ],
+      onRotateToken: (missionId) => ({
+        missionId,
+        missionToken: `al_msn_rotated_${missionId}_secret`,
+        missionCredential: {
+          credentialId: 'cred-1',
+          orgId: 'org-a',
+          kind: 'mission',
+          missionId,
+          tokenPrefix: 'al_msn_rot',
+          createdAt: '2026-12-12T11:10:00.000Z',
+          token: `al_msn_rotated_${missionId}_secret`,
+        },
+        mcpConfig: { mcpServers: {} },
+      }),
     });
 
     vi.stubGlobal('fetch', mockFetch);
@@ -212,10 +226,20 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     expect(within(rootBranch).getByText('Server Sub-Mission')).toBeTruthy();
     expect(rootBranch.querySelector('.cp-tree-children')).not.toBeNull();
 
-    // Expired mission shows Expired badge and disables Pay
+    // Pay and Delegate buttons are NOT present in Client Portal (AI agents perform them via TOKEN_MISSION)
+    const rootCard = within(portal).getByTestId('cp-mission-card-root-1');
+    expect(within(rootCard).queryByRole('button', { name: 'Pay' })).toBeNull();
+    expect(within(rootCard).queryByRole('button', { name: 'Delegate' })).toBeNull();
+
+    // Live cards expose TOKEN_MISSION and can issue/copy it
+    await user.click(within(rootCard).getByTestId('cp-issue-token-root-1'));
+    expect(await within(rootCard).findByText('al_msn_rotated_root-1_secret')).toBeTruthy();
+    expect(within(rootCard).getByTestId('cp-copy-token-root-1')).toBeTruthy();
+
+    // Expired mission shows Expired badge and has no TOKEN_MISSION issue bar
     const expiredCard = within(portal).getByTestId('cp-mission-card-expired-1');
     expect(within(expiredCard).getAllByText('Expired').length).toBeGreaterThanOrEqual(1);
-    expect(within(expiredCard).queryByRole('button', { name: 'Pay' })).toBeNull();
+    expect(within(expiredCard).queryByTestId('cp-mission-token-box-expired-1')).toBeNull();
 
     // Simple View hides technical Cardano metadata & fee rows
     expect(within(portal).queryByTestId('cp-hero-tech')).toBeNull();
@@ -257,7 +281,7 @@ describe('Client Portal (Apple-style minimalist view)', () => {
     expect(within(portal).getAllByRole('link', { name: /Cardanoscan/i }).length).toBeGreaterThan(0);
   });
 
-  it('creates a mission with Max Depth, delegates a sub-mission, and tops up funds from Client Portal', async () => {
+  it('creates a mission with Max Depth, displays TOKEN_MISSION with Copy button, and tops up funds', async () => {
     const topupBodies: Array<Record<string, unknown>> = [];
     const createdPayloads: Array<Record<string, unknown>> = [];
     const server = createMockServer({
@@ -288,28 +312,8 @@ describe('Client Portal (Apple-style minimalist view)', () => {
             txHash: 'a'.repeat(64),
           }),
           mission: createdMission,
+          missionToken: 'al_msn_created_new_root_token_999',
         };
-      },
-      onDelegate: (missionId, body) => {
-        const child = mission({
-          id: 'child-new',
-          rootId: missionId,
-          parentId: missionId,
-          name: 'Sub-Mission #1',
-          depth: 1,
-          spendable: '18000000',
-          reserved: '20000000',
-          policy: policy({ maxPayment: '10000000', recipients: [VENDOR_A] }),
-        });
-        server.state.missionsByOrg['org-a'] = [createdMission, child];
-        return operation({
-          operationId: String(body.operationId),
-          kind: 'DELEGATE',
-          missionId,
-          childIds: ['child-new'],
-          paymentState: 'CONFIRMED',
-          txHash: 'b'.repeat(64),
-        });
       },
       onTopUp: (body) => {
         topupBodies.push(body);
@@ -367,16 +371,14 @@ describe('Client Portal (Apple-style minimalist view)', () => {
 
     const card = await screen.findByTestId('cp-mission-card-new-root');
     expect(within(card).getByText('Demo Campaign')).toBeTruthy();
-
-    // Delegate sub-mission modal
-    await user.click(within(card).getByRole('button', { name: 'Delegate' }));
-    const delDialog = await screen.findByRole('dialog', { name: 'Delegate Sub-Missions' });
-    await user.click(within(delDialog).getByRole('button', { name: 'Confirm Delegation' }));
-
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog', { name: 'Delegate Sub-Missions' })).toBeNull();
-    });
-    expect(await screen.findByTestId('cp-mission-card-child-new')).toBeTruthy();
+    expect(within(card).getByTestId('cp-mission-token-new-root').textContent).toBe(
+      'al_msn_created_new_root_token_999',
+    );
+    const copyBtn = within(card).getByTestId('cp-copy-token-new-root');
+    await user.click(copyBtn);
+    expect(copyBtn.textContent).toBe('Copied');
+    expect(within(card).queryByRole('button', { name: 'Pay' })).toBeNull();
+    expect(within(card).queryByRole('button', { name: 'Delegate' })).toBeNull();
   });
 
   it('shows the closing-style busy overlay while a slow Create Root Mission is in flight', async () => {
@@ -456,6 +458,7 @@ describe('Client Portal (Apple-style minimalist view)', () => {
       expect((screen.getByRole('button', { name: 'Top-Up' }) as HTMLButtonElement).disabled).toBe(false);
     });
     const card = await screen.findByTestId('cp-mission-card-slow-root');
-    expect((within(card).getByRole('button', { name: 'Pay' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((within(card).getByRole('button', { name: 'Close' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((within(card).getByTestId('cp-issue-token-slow-root') as HTMLButtonElement).disabled).toBe(false);
   });
 });

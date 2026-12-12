@@ -662,6 +662,60 @@
   background: rgba(56, 189, 248, 0.1);
 }
 
+/* TOKEN_MISSION bar inside Mission Cards */
+.cp-token-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+.cp-token-row__info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.cp-token-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.cp-token-code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-token-code--masked {
+  color: var(--text-muted);
+}
+
+.cp-token-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.cp-token-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 /* Technical / Advanced Mode Drawer */
 .cp-tech-drawer {
   margin-top: 2px;

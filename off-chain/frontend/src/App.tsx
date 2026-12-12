@@ -281,6 +281,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
   } | null>(null);
   const [copiedTokenKey, setCopiedTokenKey] = useState<string | null>(null);
   const [tokenBusyId, setTokenBusyId] = useState<MissionId | null>(null);
+  const [issuedTokensByMission, setIssuedTokensByMission] = useState<Record<string, string>>({});
 
   // Direct Payment panel state.
   // AL-29: the whole identity of a payment (organization + mission id +
@@ -986,6 +987,9 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
               : `Misión "${trimmedName}" sin confirmar (${op.paymentState})${facts}. Guardá el operationId: consultá el estado en el log de operaciones, no repitas la creación.`,
       });
       if (res.missionToken && res.mission) {
+        const createdMissionId = res.mission.id;
+        const createdToken = res.missionToken;
+        setIssuedTokensByMission((prev) => ({ ...prev, [createdMissionId]: createdToken }));
         setIssuedTokensModal({
           title: 'TOKEN_MISSION generado para la nueva misión',
           tokens: [
@@ -1472,6 +1476,7 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
     setTokenBusyId(mission.id);
     try {
       const res = await api.rotateMissionToken(mission.id);
+      setIssuedTokensByMission((prev) => ({ ...prev, [res.missionId]: res.missionToken }));
       setIssuedTokensModal({
         title: `Nuevo TOKEN_MISSION — ${mission.name || truncateMiddle(mission.id, 8, 6)}`,
         tokens: [
@@ -2264,14 +2269,14 @@ function Workspace({ orgId, setOrgId, orgPickedRef, orgs, setOrgs, view, setView
           onRefresh={refreshAll}
           onError={showError}
           onBanner={setBanner}
-          onOpenPay={(m) => selectMissionForPay(m)}
           onCloseMission={(m) => void handleCloseMission(m, 'sponsored')}
           closingId={closingId}
           onEnsureSponsor={handleEnsureSponsor}
           ensuringSponsor={ensuringSponsor}
-          onRotateMissionToken={handleRotateMissionToken}
-          tokenBusyId={tokenBusyId}
-          onIssuedTokens={(modal) => setIssuedTokensModal(modal)}
+          issuedTokensByMission={issuedTokensByMission}
+          onStoreMissionToken={(missionId, token) =>
+            setIssuedTokensByMission((prev) => ({ ...prev, [missionId]: token }))
+          }
           operationBusy={operationBusy}
           onBusyChange={setPortalBusy}
         />
