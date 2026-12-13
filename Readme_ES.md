@@ -2,7 +2,7 @@
 
 **[Probar la demo en línea](https://agentleash.neurentia.tech/)** · En **Select Client**, elegí un cliente e ingresá la contraseña de demo `1234`.
 
-[English](Readme_EN.md) · [Pitch PDF](documentacion/PITCH_ES.pdf) · [Pitch Markdown](documentacion/PITCH_ES.md) · [Demo local](#demo-local) · [Agentes y MCP](#agentes-y-mcp) · [Evidencia](#evidencia-en-preprod)
+[English](README.md) · [Pitch PDF](docs/PITCH_ES.pdf) · [Pitch Markdown](docs/PITCH_ES.md) · [Demo local](#demo-local) · [Agentes y MCP](#agentes-y-mcp) · [Evidencia](#evidencia-en-preprod)
 
 **Delegá el presupuesto. Limitá el riesgo.**
 
@@ -10,7 +10,7 @@ Una factura manipulada convence a un agente de cambiar la cuenta de pago. ¿Cuá
 
 Agent-Leash permite que un agente divida un presupuesto entre subagentes. En Cardano, cada misión hija conserva o restringe los permisos de su padre. El contrato verifica cada operación, incluso si el modelo obedece una instrucción maliciosa.
 
-![Misión de 1.000 tADA. Datos recibe 200, Cómputo 700 y la raíz conserva 100.](documentacion/entrega/assets/mission-ES.png)
+![Misión de 1.000 tADA. Datos recibe 200, Cómputo 700 y la raíz conserva 100.](docs/assets/mission-ES.png)
 
 ## El caso de los 1.000 tADA
 
@@ -49,11 +49,11 @@ En esta prueba, la misión recibió 5 tADA, pagó 1 tADA a un proveedor autoriza
 | Pagar al proveedor | 5517023 | [`37d9fd787c…`](https://preprod.cardanoscan.io/transaction/37d9fd787cf8c487aca8ec8efe315d82f8c65a308e02fd27ffd9927eb74eda8f) |
 | Cerrar la misión y quemar su token | 5517024 | [`e70433b158…`](https://preprod.cardanoscan.io/transaction/e70433b158f110514991778c4532cf7e911ef087369848e089b332f4b3605345) |
 
-### Delegación y cierre de NAVIDAD-2026
+### Delegación y cierres en preprod
 
 En otra prueba, la raíz delegó 10 tADA por hija. La [primera transacción](https://preprod.cardanoscan.io/transaction/c892b0ff02059df54f50c7a93257b008a80e4d0f56e88e966824d258f9e97995) creó cuatro hijas y la [segunda](https://preprod.cardanoscan.io/transaction/34246653f6a948f0fbf6dbabad8540a160e4e73c2a6da9a12e9fdcf0c60eb3e6) creó otras tres. Cada hija recibió su propio token.
 
-Al cerrar, las siete hijas devolvieron 10 tADA cada una y la raíz devolvió 80 tADA. La auditoría interna del 12 de diciembre de 2026 verificó **8 cierres en varias tandas, 150 tADA devueltos y 8 credenciales revocadas**. Las comisiones de cierre sumaron 4,736568 tADA.
+Las comisiones de cierre sumaron 4,736568 tADA.
 
 | Misión | Bloque en preprod | Transacción en Cardanoscan |
 |---|---:|---|
@@ -64,7 +64,7 @@ Al cerrar, las siete hijas devolvieron 10 tADA cada una y la raíz devolvió 80 
 | Aire-Acondicionado | 5520848 | [`a607e34def…`](https://preprod.cardanoscan.io/transaction/a607e34defb901fccc7ee1e69caf60afa0a3173ae032f76e0cdcaec9b8631411) |
 | Heladera | 5521213 | [`bc4be66c9f…`](https://preprod.cardanoscan.io/transaction/bc4be66c9f2fdd2df2cbf32252250858fd18df18f21654e2d212e3148a36a4b6) |
 | Licuadora | 5521216 | [`f821e12b27…`](https://preprod.cardanoscan.io/transaction/f821e12b27ae07a99ac7dc21dd2cb62366ca66f64842ef0a3fe796d03179b64b) |
-| NAVIDAD-2026 | 5521217 | [`ac32d79a7a…`](https://preprod.cardanoscan.io/transaction/ac32d79a7ae7e2cb7b4a3a707c61a69d1b32c4d6991ae170e82b082e84acd936) |
+| Misión raíz | 5521217 | [`ac32d79a7a…`](https://preprod.cardanoscan.io/transaction/ac32d79a7ae7e2cb7b4a3a707c61a69d1b32c4d6991ae170e82b082e84acd936) |
 
 En una prueba separada con Yaci (T22), el validador `mission.spend` rechazó un pago excesivo. El constructor de transacciones detuvo un intento de usar una credencial hija contra la raíz. El caso de la factura es ilustrativo.
 
@@ -126,7 +126,7 @@ El **token de cliente** permite mantener configurado el conector entre misiones.
 | `list_missions`, `get_balance` | Misiones y saldos del cliente | Sin acceso |
 | `get_missions` | Usá `list_missions` | Misión propia y descendientes visibles |
 | `pay`, `delegate_budget`, `close_mission` | Cada llamada requiere un `missionToken` válido de la misma organización | Usa por defecto el token de la conexión |
-| `consolidate_treasury` | Agrupa UTxO de la Tesorería que contienen solo ADA. El Sponsor paga la comisión si se genera una transacción | Sin acceso |
+| `consolidate_treasury` | Aparece en el catálogo, pero la API exige permisos de operador. El token de cliente no puede ejecutarla. | Sin acceso |
 
 La creación de raíces y la administración de credenciales se realizan desde el portal o la API, según los permisos. El [servidor MCP](off-chain/src/mcp/server.ts) obtiene el identificador de misión a partir de la credencial. Indicar un `missionId` por sí solo no concede autorización.
 
@@ -153,9 +153,10 @@ Para personalizar la instalación, copiá [`.env.example`](.env.example) a `.env
 | Entorno | `CHAIN_MODE` | `NETWORK` | Uso |
 |---|---|---|---|
 | Simulador | `memory` | `devnet` | Demo local con comisiones y mínimos aproximados |
-| Yaci DevKit | `yaci` | `devnet` | Integración en una red local descartable |
+| Yaci DevKit | `yaci` | `devnet` | Pruebas con `just test-integration` en una red local descartable |
 | Cardano preprod | `preprod` | `preprod` | Transacciones públicas con tADA |
 
+Para probar el protocolo en un nodo Yaci, ejecutá `CARDANO_INIT_REQUIRE_DEVNET=1 just test-integration`. El portal de `just frontend` usa el simulador incluso con `CHAIN_MODE=yaci`.
 
 Un modo desconocido impide el arranque. Mainnet está deshabilitada. Si falta el blueprint, el módulo generado permite iniciar en modo degradado y se rechaza la firma real.
 
@@ -229,7 +230,7 @@ Ejercicio hipotético en USD por mes. Con una tarifa de 300 y un costo variable 
 | 50 | 15 000 | 15 000 | 0 |
 | 100 | 30 000 | 20 000 | +10 000 |
 
-Proponemos contactar integradores de agentes del ecosistema Cardano para conseguir tres pilotos de 30 días en preprod. Mediremos horas ahorradas, comisiones absorbidas, soporte, costos de custodia e intención de contratar. A USD 30 por hora, el cliente debe ahorrar 10 horas al mes para cubrir la tarifa solo con tiempo.
+A USD 30 por hora, el cliente debe ahorrar 10 horas al mes para cubrir la tarifa solo con tiempo.
 
 ## Alcance y próximos pasos
 
@@ -247,6 +248,6 @@ Estas son las mejoras que queremos evaluar después del MVP.
 | Credenciales de subagentes | Entregar la credencial directamente al subagente autorizado, reducir su exposición al agente padre y al historial del modelo, y permitir la recuperación tras reinicios. |
 | Seguridad y custodia | Incorporar autenticación individual del portal, evaluar KMS o HSM para proteger claves, ensayar rotación y recuperación, y realizar una auditoría independiente antes de operar con valor real. |
 | Integración comercial | Evaluar proveedores de pagos en moneda local y activos estables. Verificar cómo aplicar límites, calcular comisiones y devolver saldos para cada activo. |
-| Validación del negocio | Ejecutar pilotos con empresas y medir tiempo de aprobación ahorrado, costo por misión, soporte y disposición a pagar por la suscripción. |
+| Validación del negocio | Medir tiempo de aprobación ahorrado, costo por misión, soporte y disposición a pagar por la suscripción. |
 
 **Neurentia** · Ariel Niz & Marco Ustarroz · Cardano DevX Hackathon 2026

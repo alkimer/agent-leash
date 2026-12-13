@@ -176,8 +176,8 @@ fi
 [ "$cmd" = "start" ] || fail "Uso: $0 [start|stop|status]"
 
 # --- 1. Requisitos ------------------------------------------------------------
-command -v node >/dev/null 2>&1 || fail "Falta Node.js (>= 22). Ver docs/instalacion-local.md."
-command -v npm  >/dev/null 2>&1 || fail "Falta npm. Ver docs/instalacion-local.md."
+command -v node >/dev/null 2>&1 || fail "Falta Node.js (>= 22). Ver la sección «Demo local» de Readme_ES.md."
+command -v npm  >/dev/null 2>&1 || fail "Falta npm. Ver la sección «Demo local» de Readme_ES.md."
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
 [ "$NODE_MAJOR" -ge 22 ] || fail "Node.js $(node -v) es anterior a la versión 22 requerida."
 command -v curl >/dev/null 2>&1 || fail "Falta curl (se usa para la comprobación de salud)."

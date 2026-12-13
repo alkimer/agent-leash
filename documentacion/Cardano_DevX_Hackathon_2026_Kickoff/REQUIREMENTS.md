@@ -70,7 +70,7 @@ La rentabilidad potencial es un requisito adicional explícito de la sección 4,
 
 | Parámetro | Recomendación interna |
 |---|---|
-| Entregable | `docs/PITCH.pdf` |
+| Entregable | [Inglés](../../docs/PITCH_EN.pdf) · [Español](../../docs/PITCH_ES.pdf) |
 | Idioma | Inglés |
 | Extensión | 8 páginas (una diapositiva por página) |
 | Proporción | Horizontal 16:9 |

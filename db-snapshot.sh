@@ -14,8 +14,8 @@
 #
 # Por qué cambió (AL-25): antes el paquete salía SIEMPRE en claro con todas las
 # semillas y el token admin, y la ruta de la base estaba fija en
-# `off-chain/data/agent-leash.sqlite`, distinta de la que resuelve el código y
-# de la que documenta docs/instalacion-local.md. Ahora la ruta sale de DB_PATH
+# `off-chain/data/agent-leash.sqlite`, distinta de la que resuelve el código.
+# Ahora la ruta sale de DB_PATH
 # (la misma fuente que lee el servidor) y hay que elegir explícitamente entre un
 # paquete sin secretos o uno cifrado.
 set -euo pipefail

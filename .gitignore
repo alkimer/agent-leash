@@ -47,3 +47,7 @@ off-chain/scratch-repro/
 
 # Yaci DevKit CLI history (local tool artifact)
 yaci-cli.history
+
+# Pitch files
+docs/PITCH_*
+docs/Pitch_*

@@ -69,7 +69,7 @@ APP_PATHS=(
   "off-chain/tsconfig.json" "off-chain/frontend"
   "blueprint/plutus.json" "config" "spec"
   "Justfile" "dev.sh" "db-snapshot.sh" "deploy-vps.sh"
-  "README.md" "AGENTS.md" "CLAUDE.md" ".env.example" "pendings-v1.md" "docs"
+  "README.md" "Readme_ES.md" "AGENTS.md" "CLAUDE.md" ".env.example" "pendings-v1.md" "docs"
 )
 
 # Material que NUNCA puede viajar. Se evalúa sobre la lista final del paquete.

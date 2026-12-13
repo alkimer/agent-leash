@@ -49,11 +49,11 @@ In this run, a mission received 5 tADA, paid 1 tADA to an approved vendor and re
 | Pay the vendor | 5517023 | [`37d9fd787c…`](https://preprod.cardanoscan.io/transaction/37d9fd787cf8c487aca8ec8efe315d82f8c65a308e02fd27ffd9927eb74eda8f) |
 | Close the mission and burn its token | 5517024 | [`e70433b158…`](https://preprod.cardanoscan.io/transaction/e70433b158f110514991778c4532cf7e911ef087369848e089b332f4b3605345) |
 
-### NAVIDAD-2026 delegation and closure
+### Delegation and closures on preprod
 
 In a separate run, the root delegated 10 tADA per child in two transactions. The first created four children ([`c892b0ff02…`](https://preprod.cardanoscan.io/transaction/c892b0ff02059df54f50c7a93257b008a80e4d0f56e88e966824d258f9e97995)) and the second created three more ([`34246653f6…`](https://preprod.cardanoscan.io/transaction/34246653f6a948f0fbf6dbabad8540a160e4e73c2a6da9a12e9fdcf0c60eb3e6)). Each child received its own token.
 
-At closure, the seven children returned 10 tADA each and the root returned 80 tADA. The internal review on December 12, 2026 verified **8 closures across several batches, 150 tADA returned and 8 credentials revoked**. Closing fees totaled 4.736568 tADA.
+Closing fees totaled 4.736568 tADA.
 
 | Mission | Preprod block | Transaction on Cardanoscan |
 |---|---:|---|
@@ -64,7 +64,7 @@ At closure, the seven children returned 10 tADA each and the root returned 80 tA
 | Aire-Acondicionado | 5520848 | [`a607e34def…`](https://preprod.cardanoscan.io/transaction/a607e34defb901fccc7ee1e69caf60afa0a3173ae032f76e0cdcaec9b8631411) |
 | Heladera | 5521213 | [`bc4be66c9f…`](https://preprod.cardanoscan.io/transaction/bc4be66c9f2fdd2df2cbf32252250858fd18df18f21654e2d212e3148a36a4b6) |
 | Licuadora | 5521216 | [`f821e12b27…`](https://preprod.cardanoscan.io/transaction/f821e12b27ae07a99ac7dc21dd2cb62366ca66f64842ef0a3fe796d03179b64b) |
-| NAVIDAD-2026 | 5521217 | [`ac32d79a7a…`](https://preprod.cardanoscan.io/transaction/ac32d79a7ae7e2cb7b4a3a707c61a69d1b32c4d6991ae170e82b082e84acd936) |
+| Root mission | 5521217 | [`ac32d79a7a…`](https://preprod.cardanoscan.io/transaction/ac32d79a7ae7e2cb7b4a3a707c61a69d1b32c4d6991ae170e82b082e84acd936) |
 
 In a separate Yaci test (T22), the `mission.spend` validator rejected an excessive payment. The transaction builder stopped an attempt to use a child credential against the root. The invoice scenario is illustrative.
 
@@ -203,7 +203,7 @@ Hypothetical monthly figures in USD. At a price of 300 and a variable cost of 10
 | 50 | 15 000 | 15 000 | 0 |
 | 100 | 30 000 | 20 000 | +10 000 |
 
-We plan to recruit three 30-day preprod pilots through Cardano agent integrators. We will measure time saved, absorbed fees, support, custody costs and willingness to buy. At USD 30 per hour, a customer needs to save 10 hours a month to cover the fee through time savings alone.
+At USD 30 per hour, a customer needs to save 10 hours a month to cover the fee through time savings alone.
 
 ## Scope and next steps
 
@@ -217,6 +217,6 @@ If an operation has an uncertain outcome, check its original ID before retrying.
 - Deliver child credentials directly and support recovery after restart.
 - Add individual portal authentication, evaluate KMS or HSM custody and rehearse key rotation.
 - Assess local currency and stable assets, including fees and refunds.
-- Measure approval time, cost per mission and willingness to pay in pilots.
+- Measure approval time, cost per mission and willingness to pay.
 
 **Neurentia** · Ariel Niz & Marco Ustarroz · Cardano DevX Hackathon 2026

@@ -19,24 +19,38 @@ Agent-Leash crea y custodia las wallets de cada cliente y entrega **credenciales
 
 | Rol | Credencial | Alcance |
 |---|---|---|
-| **Operador Agent-Leash (admin)** | `API_AUTH_TOKEN` (bearer). En preprod es **obligatorio**: si no está configurado, el server genera uno en `data/private/<red>/admin-api-token`. Solo en `memory`/`devnet` sin token la API corre abierta (dev local). El dashboard local no lo pide: el proxy de Vite lo agrega solo (MVP). | Todo: alta/archivo de clientes, recargas, Distributor, config. |
-| **Cliente** (ej. FRAVEGA) | `TOKEN_CLIENTE` (`al_cli_…`), uno activo por cliente. | Su organización: wallets (`/api/client/*`), crear/cerrar misiones, rotar/revocar tokens de misión, operaciones, fees, y MCP de cliente (`create_mission`, `list_missions`, `close_mission`, `revoke_mission_token`, `get_balance`). |
-| **Misión** | `TOKEN_MISSION` (`al_msn_…`), uno activo por misión. | Lectura de *su* misión y descendientes; `pay`, `delegate`, `purchase` y **`close` (autocierre)** únicamente sobre *su* misión; MCP de misión (`get_mission`, `pay`, `delegate_budget`, `close_mission`, `get_operation`). No puede indicar como objetivo directo a su padre, sus hijas ni otra misión. Vence con `expiry_ms` y se revoca al confirmarse el `Close` de *su* misión. |
-| **Agente (legacy ADR-001)** | `al_agt_…` (compatibilidad). | Misiones asignadas a su `agent_pkh`. |
+| **Operador** | `API_AUTH_TOKEN`. En preprod, si no se configura, el servidor genera la credencial en `data/private/preprod/admin-api-token`. | Administra clientes, recargas, Distributor y configuración. |
+| **Cliente** | `TOKEN_CLIENTE` (`al_cli_…`), uno activo por cliente. | En la API administra las misiones y credenciales de su organización y consulta billeteras, operaciones y comisiones. |
+| **Misión** | `TOKEN_MISSION` (`al_msn_…`), uno activo por misión. | Consulta su misión y los descendientes visibles. Puede pagar, delegar y solicitar el cierre de su propia misión. El servicio coordina el cierre de la rama. |
+| **Agente heredado** | `al_agt_…` (compatibilidad con ADR-001). | Misiones asignadas a su `agent_pkh` en la API. |
 
-- Los tokens son aleatorios (192 bits), se muestran **una sola vez** al emitirlos y se guardan
-  solo como hash SHA-256 (`api_credentials`). Emitir uno nuevo revoca el anterior.
+Cuando la API local responde con HTTP 401, el portal solicita la credencial de operador y la mantiene en memoria hasta recargar o salir. El proxy de Vite no agrega esa credencial. La contraseña de demostración `1234` abre la vista del cliente y no concede permisos de operador.
+
+- El servidor genera credenciales aleatorias de 192 bits y guarda su hash SHA-256 en `api_credentials`. Al rotar una credencial, la anterior queda revocada.
 - Una credencial de cliente o misión fija la organización: `?orgId=` o `x-org-id` de otro cliente → `403`.
 - Header opcional `x-agent-label` permite registrar qué agente ejecutó una operación (solo auditoría).
 
+## Herramientas MCP
+
+El [servidor MCP](../off-chain/src/mcp/server.ts) ofrece el mismo catálogo por stdio y HTTP para cada tipo de conexión. Los permisos de la [API REST](../off-chain/src/api/access.ts) se aplican en cada llamada.
+
+| Herramienta | Conexión con `TOKEN_CLIENTE` | Conexión con `TOKEN_MISSION` |
+|---|---|---|
+| `get_mission`, `get_exposure`, `get_operation`, `list_operations`, `list_providers` | Consultas de la organización | Consultas dentro del alcance autorizado |
+| `list_missions`, `get_balance` | Misiones y saldos del cliente | Sin acceso |
+| `get_missions` | Usar `list_missions` | Misión propia y descendientes visibles |
+| `pay`, `delegate_budget`, `close_mission` | Cada llamada requiere un `missionToken` válido de la misma organización | Usa por defecto la credencial de conexión |
+| `consolidate_treasury` | El conector la anuncia, pero la ruta REST exige permisos de operador. El token de cliente no puede ejecutarla. | Sin acceso |
+
+La creación de raíces, la rotación y la revocación de credenciales se realizan desde el portal o la API según los permisos del usuario. El conector admite pagos directos. Las compras mediante x402 quedan fuera del MVP.
+
 ## Qué se le entrega al cliente
 
-1. URL de la API.
-2. Su `TOKEN_CLIENTE` (`al_cli_…`) + configuración MCP de cliente (con advertencia de que controla toda la Treasury).
-3. Por cada misión (raíz o delegada): `TOKEN_MISSION` (`al_msn_…`) + configuración MCP lista para copiar (preferiblemente en header `Authorization: Bearer …`, nunca en el prompt).
+1. URL de la API y configuración del [conector MCP](../Readme_ES.md#agentes-y-mcp).
+2. `TOKEN_CLIENTE` para la conexión de la organización.
+3. Un `TOKEN_MISSION` por misión para el agente correspondiente. En HTTP, la credencial de conexión se presenta en `Authorization: Bearer <token>`.
 
-**Nunca** se entregan claves privadas, frases semilla ni direcciones para gastar: los ADA solo se
-mueven por la API y firma Agent-Leash.
+Agent-Leash custodia las claves privadas y firma las transacciones. El cliente recibe credenciales del servicio.
 
 ## Ciclo de vida
 
@@ -49,8 +63,11 @@ mueven por la API y firma Agent-Leash.
 - **Creación de misión** (`POST /api/missions/root`, admin o cliente): recibe el nombre libre de la
   misión (`name`), presupuesto, política y destinatarios; el servidor deriva una clave dedicada desde
   `hd-agent-v1`, confirma `CreateRoot` en la cadena y devuelve `TOKEN_MISSION` (`al_msn_…`).
-- **Delegación** (`POST /api/missions/:id/delegate`, `TOKEN_MISSION` o admin): deriva una clave nueva
+- **Delegación** (`POST /api/missions/:id/delegate`): deriva una clave nueva
   por cada misión hija y devuelve un `TOKEN_MISSION` (`al_msn_…`) distinto por cada hija.
+  Si se pierde la respuesta, el motor de red puede devolver las credenciales de las hijas durante
+  cinco minutos al repetir la misma operación con el mismo UUID y parámetros. La caché reside
+  en memoria y se pierde al reiniciar el proceso.
 - **Rotación / Revocación sin tocar la cadena**: `POST /api/missions/:id/token` rota el `TOKEN_MISSION`;
   `POST /api/missions/:id/token/revoke` lo revoca de inmediato.
 - **Cierre** (`POST /api/missions/:id/close`, admin, cliente **o el propio `TOKEN_MISSION` de esa
@@ -100,7 +117,7 @@ Toda billetera real vive en la base con su semilla y su titular (`custody_wallet
 ## Invariantes
 
 - CLI-01: ningún cliente o token de misión puede leer ni operar misiones fuera de su alcance (otro cliente, o fuera del subárbol de la misión).
-- CLI-02: ningún token en texto plano se persiste ni se devuelve después de su emisión (incluidos replays idempotentes).
+- CLI-02: la base de credenciales conserva hashes. La recuperación temporal de credenciales de hijas se limita a la misma delegación y al proceso que las emitió.
 - CLI-03: Treasury y Sponsor de cada cliente son distintas entre sí y entre clientes.
 - CLI-04: un cliente archivado no puede operar; sus wallets y su índice de derivación se conservan.
 - CLI-05: las mnemónicas de las raíces nunca salen de la API (ni respuestas, ni logs, ni debug).
