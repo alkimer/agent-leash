@@ -43,9 +43,10 @@ MISSION_MANIFEST="$(pwd)/.mission-yaci-run.json"
 EPOCH_LENGTH="${YACI_EPOCH_LENGTH:-86400}"
 SLOT_LENGTH="${YACI_SLOT_LENGTH:-1}"
 BLOCK_TIME="${YACI_BLOCK_TIME:-1}"
-# Written by the npm `yaci-devkit` wrapper; a later `yaci-devkit` run kills the
-# PID it names.
-YACI_PIDFILE="$HOME/.yaci-cli/yaci-cli.pid"
+. ./scripts/yaci-lock.sh
+yaci_lock
+# Clear evidence only after the previous run has finished verifying it.
+rm -f "$MISSION_MANIFEST"
 
 if ! command -v yaci-devkit >/dev/null 2>&1; then
   if [ -n "${CARDANO_INIT_REQUIRE_DEVNET:-}" ]; then
@@ -122,13 +123,21 @@ teardown() {
   status=${1:-$?}
   trap - EXIT INT TERM # run once, even when a signal's exit re-fires EXIT
   if [ "$status" -ne 0 ]; then
-    echo "Recent devnet log:"
-    tail -n 80 "$LOG" 2>/dev/null || true
+    # Yaci's startup log contains temporary private keys. Keep the failing
+    # assertion visible instead of printing the last 80 lines of that log.
+    echo "✗ Yaci failed during $stage (exit $status). See the error above." >&2
+    if [ "$stage" = "startup" ]; then
+      if grep -Eqi 'address (already )?in use' "$LOG" 2>/dev/null; then
+        echo "Port in use. Stop the local demo with 'just frontend-stop' and check port 3001." >&2
+      fi
+      echo "Local startup log: devnet/$LOG (contains temporary keys, do not share)." >&2
+    fi
   fi
   echo "Tearing down the ephemeral devnet ..."
   stop_devnet
   exit "$status"
 }
+stage=startup
 trap teardown EXIT
 trap 'teardown 130' INT
 trap 'teardown 143' TERM
@@ -142,11 +151,11 @@ DEVKIT_ARGS="--enable-yaci-store --epoch-length $EPOCH_LENGTH --slot-length $SLO
 echo "  genesis: epoch-length=$EPOCH_LENGTH slot-length=$SLOT_LENGTH block-time=$BLOCK_TIME"
 if command -v setsid >/dev/null 2>&1; then
   # shellcheck disable=SC2086 # word splitting is intended for the flag list
-  nohup setsid yaci-devkit up $DEVKIT_ARGS >"$LOG" 2>&1 &
+  nohup setsid yaci-devkit up $DEVKIT_ARGS 9>&- >"$LOG" 2>&1 &
 else
   set -m 2>/dev/null
   # shellcheck disable=SC2086 # word splitting is intended for the flag list
-  nohup yaci-devkit up $DEVKIT_ARGS >"$LOG" 2>&1 &
+  nohup yaci-devkit up $DEVKIT_ARGS 9>&- >"$LOG" 2>&1 &
   set +m
 fi
 DEVNET_PID=$!
@@ -162,6 +171,7 @@ const probeAddress = 'addr_test1vqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqd
 const deadline = Date.now() + 150000;
 let firstHeight;
 let chainReady = false;
+let lastTip = 'no response';
 let lastFaucet = 'no response';
 let faucetAttempt = 0;
 const probe = async () => {
@@ -171,10 +181,12 @@ const probe = async () => {
         fetch(url, { signal: AbortSignal.timeout(5000) }),
         fetch(adminUrl, { signal: AbortSignal.timeout(5000) }),
       ]);
+      lastTip = 'indexer HTTP ' + res.status + ', admin HTTP ' + admin.status;
       if (res.ok && admin.ok) {
         const block = await res.json();
         const { tips } = await admin.json();
         const tip = tips?.find((value) => value.nodeName === 'node-1');
+        lastTip += ', node height ' + tip?.blockNumber + ', indexer height ' + block.height;
         if (Number.isInteger(tip?.blockNumber) && tip.blockNumber >= 0 &&
             Number.isInteger(block.height) && block.height >= 0) {
           firstHeight ??= tip.blockNumber;
@@ -215,12 +227,14 @@ const probe = async () => {
       faucetAttempt += 1;
       lastFaucet = String(err);
       console.log('  faucet attempt ' + faucetAttempt + ' threw: ' + lastFaucet);
+    } else {
+      lastTip = err.cause?.code ?? err.message;
     }
   }
   if (Date.now() > deadline) {
     console.error(chainReady
       ? 'timed out waiting for the devnet faucet (last response: ' + lastFaucet + ')'
-      : 'timed out waiting for the devnet node and indexer');
+      : 'timed out waiting for the devnet node and indexer (' + lastTip + ')');
     process.exit(1);
   }
   setTimeout(probe, 3000);
@@ -230,6 +244,7 @@ probe();
 
 # Devnet is up. Point the test at it explicitly (overrides ../.env) and run the
 # standalone smoke test.
+stage="indexer and blueprint checks"
 INDEXER_URL="$API_URL" node integration.test.mjs
 
 # Run any off-chain or fullstack component's suite against this devnet too.
@@ -238,12 +253,13 @@ INDEXER_URL="$API_URL" node integration.test.mjs
 # and E2E suites gate on that label, not on a bare INDEXER_URL — that was the
 # AL-20 defect, where a .env pointing at Demeter/preprod silently enabled tests
 # named after the Yaci devnet.
-rm -f "$MISSION_MANIFEST"
 ran_mission_e2e=0
 for component in off-chain protocol; do
   if [ -f "../$component/Justfile" ]; then
+    stage="$component integration and E2E tests"
     echo "Running $component integration + E2E tests against the devnet (CHAIN_MODE=yaci) ..."
-    CHAIN_MODE=yaci \
+    CHAIN_MODE=yaci NETWORK=devnet CARDANO_NETWORK=devnet \
+    DEMETER_API_KEY= BLOCKFROST_PROJECT_ID= \
     INDEXER_URL="$API_URL" \
     YACI_ADMIN_URL="http://localhost:10000" \
     MISSION_E2E_MANIFEST="$MISSION_MANIFEST" \
@@ -254,6 +270,7 @@ done
 
 # The protocol's own journey must have run. A green GiftCard smoke test is NOT a
 # substitute: it exercises the scaffold example, not the `mission` validator.
+stage="T22 manifest validation"
 if [ -n "${CARDANO_INIT_REQUIRE_DEVNET:-}" ]; then
   if [ "$ran_mission_e2e" -eq 0 ]; then
     echo "✗ No off-chain component to run the mission E2E against, but CARDANO_INIT_REQUIRE_DEVNET is set."

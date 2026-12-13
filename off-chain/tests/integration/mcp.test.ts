@@ -253,7 +253,9 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
     expect(x402Text).toMatch(/purchase_service not found/);
   });
 
-  it('supports end-to-end TOKEN_CLIENTE -> create_mission -> TOKEN_MISSION -> pay/delegate_budget over stdio', async () => {
+  // This journey starts two real tsx processes. Allow for cold starts under
+  // concurrent builds without changing the timeout for the other tests.
+  it('authorizes mission payments and delegation over client and mission stdio connections', { timeout: 20_000 }, async () => {
     const offChainDir = resolve(import.meta.dirname, '../..');
     // Provision a client org via REST
     const orgRes = await fetch(`${baseUrl}/api/orgs`, {
@@ -390,6 +392,54 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
       const childToken = clientDelegated.data.childMissions![0]!.missionToken;
       expect(childToken).toMatch(/^al_msn_/);
 
+      // Mismatch guard: passing explicit missionId != missionToken MUST fail with FORBIDDEN (never silently debit token's mission)
+      const mismatchPay = await clientMcp.callTool({
+        name: 'pay',
+        arguments: {
+          missionId: childId,
+          missionToken: created.data.missionToken,
+          operationId: randomUUID(),
+          recipient: TEST_ACTORS.V.address,
+          amount: '2000000',
+        },
+      });
+      expect(mismatchPay.isError).toBe(true);
+      const mismatchPayParsed = parseToolJson<unknown>(
+        mismatchPay as { content: Array<{ type: string; text?: string }> },
+      );
+      expect(mismatchPayParsed.ok).toBe(false);
+      if (!mismatchPayParsed.ok) expect(mismatchPayParsed.error.code).toBe('FORBIDDEN');
+
+      const mismatchDelegate = await clientMcp.callTool({
+        name: 'delegate_budget',
+        arguments: {
+          missionId: childId,
+          missionToken: created.data.missionToken,
+          operationId: randomUUID(),
+          children: [
+            {
+              amount: '5000000',
+              policy: {
+                maxPayment: '5000000',
+                recipients: [TEST_ACTORS.V.address],
+                expiryMs: DEFAULT_FUTURE_EXPIRY_MS,
+                mayDelegate: false,
+              },
+            },
+          ],
+        },
+      });
+      expect(mismatchDelegate.isError).toBe(true);
+
+      const mismatchClose = await clientMcp.callTool({
+        name: 'close_mission',
+        arguments: {
+          missionId: childId,
+          missionToken: created.data.missionToken,
+        },
+      });
+      expect(mismatchClose.isError).toBe(true);
+
       // Connector pays from child mission using childToken (no missionId needed)
       const clientPayRes = await clientMcp.callTool({
         name: 'pay',
@@ -432,6 +482,24 @@ describe('Integration: C06 MCP stdio Server + Agent-Leash API', () => {
       const missionMcp = new Client({ name: 'mission-worker', version: '1.0.0' });
       await missionMcp.connect(missionTransport);
       try {
+        // Direct TOKEN_MISSION also rejects explicit missionId != its own mission
+        const directMismatchPay = await missionMcp.callTool({
+          name: 'pay',
+          arguments: {
+            missionId: childId,
+            operationId: randomUUID(),
+            recipient: TEST_ACTORS.V.address,
+            amount: '3000000',
+          },
+        });
+        expect(directMismatchPay.isError).toBe(true);
+
+        const directMismatchClose = await missionMcp.callTool({
+          name: 'close_mission',
+          arguments: { missionId: childId },
+        });
+        expect(directMismatchClose.isError).toBe(true);
+
         const payRes = await missionMcp.callTool({
           name: 'pay',
           arguments: {

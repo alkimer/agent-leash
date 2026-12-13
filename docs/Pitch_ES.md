@@ -1,18 +1,12 @@
-Somos Neurentia, un emprendimiento tecnológico con un objetivo claro: construir negocios en la nueva economía de agentes autónomos de inteligencia artificial.
+Somos Neurentia. Construimos herramientas para que las empresas puedan delegar decisiones de compra en agentes de inteligencia artificial sin perder el control de su dinero.
 
-Imaginemos que mañana le decimos a nuestro asistente de IA:
+Imaginemos que falta una semana para la fiesta de fin de año de una empresa y el equipo de Compras le hace este pedido a su asistente de IA.
 
-«Necesito tres litros de leche, dos kilos de carne, arroz y artículos de limpieza. Buscá las mejores ofertas en los supermercados, aprovechá las promociones, organizá las entregas para mañana a la mañana y no gastes más de 100.000 pesos».
+> «Para el sorteo de la fiesta de fin de año necesitamos un televisor, una cafetera y una licuadora. Compará ofertas entre los proveedores aprobados y coordiná la entrega en la oficina antes del viernes. Tenés un máximo de 2 millones de pesos, con envío incluido».
 
-Con las herramientas e integraciones adecuadas, la inteligencia artificial podría encargarse de todo: buscar, comparar, negociar, comprar y coordinar las entregas.
+El asistente podría encargarle a un agente que busque el televisor y a otro que consiga los electrodomésticos. Mientras los dos negocian en paralelo, ¿cómo hacemos para que entre ambos no gasten de más y todavía quede dinero para el envío?
 
-Pero existe una pregunta fundamental:
-
-**¿Cómo le damos autonomía financiera a un agente de inteligencia artificial sin perder el control de nuestro dinero?**
-
-¿Qué sucede si el agente comete un error, interpreta incorrectamente una instrucción o es víctima de un ataque de prompt injection?
-
-Nuestra filosofía parte de un principio:
+Y si al momento de pagar una página le indica al agente que transfiera a otra cuenta, ¿quién frena esa operación?
 
 **La inteligencia de un agente puede ser probabilística, pero sus límites financieros deben ser determinísticos.**
 

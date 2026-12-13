@@ -38,9 +38,13 @@ test:
 # use the Docker distribution instead, replace the last line with the devkit
 # directory's `./bin/devkit.sh start`. See ./README.md.
 dev:
+    #!/bin/sh
+    set -eu
+    . ./scripts/yaci-lock.sh
+    yaci_lock
     node scripts/set-env.mjs
-    @echo "Starting Yaci DevKit devnet (Ctrl-C to stop) ..."
-    yaci-devkit up --enable-yaci-store
+    echo "Starting Yaci DevKit devnet (Ctrl-C to stop) ..."
+    yaci-devkit up --enable-yaci-store 9>&-
 
 # A devnet leaves nothing to build. `clean` stops a devnet if one is still
 # running and clears the connection details it published to ../.env. The npm

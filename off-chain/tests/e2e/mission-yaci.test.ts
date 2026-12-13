@@ -410,6 +410,20 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
   };
 }
 
+function closeDiagnostic(op: Operation): string {
+  const branch = op.result?.cascade;
+  return JSON.stringify({
+    operationId: op.operationId,
+    state: op.paymentState,
+    phase: branch?.phase,
+    completed: branch?.completedNodes,
+    total: branch?.totalNodes,
+    blockedOn: branch?.blockingMissionId,
+    txHash: branch?.blockingTxHash,
+    reason: branch?.lastReason ?? op.result?.message,
+  });
+}
+
 // ────────────────────────────────── the test ────────────────────────────────
 
 (canRun ? describe : describe.skip)('T22 — mission journey on Yaci', () => {
@@ -951,7 +965,7 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         expect(closeRes.status).toBe(200);
         const closeJson = (await closeRes.json()) as { ok: boolean; data: Operation };
         expect(closeJson.ok).toBe(true);
-        expect(closeJson.data.paymentState).toBe('CONFIRMED');
+        expect(closeJson.data.paymentState, closeDiagnostic(closeJson.data)).toBe('CONFIRMED');
 
         const cascade = closeJson.data.result?.cascade;
         expect(cascade, 'cascade progress must be returned').toBeDefined();
@@ -1126,7 +1140,7 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
         expect(acceptedJson.data.paymentState).not.toBe('CONFIRMED');
 
         // Poll public UUID operation endpoint until the entire branch finishes CONFIRMED.
-        let finalOp: Operation | null = null;
+        let finalOp = acceptedJson.data;
         const deadline = Date.now() + 90_000;
         while (Date.now() < deadline) {
           const pollRes = await fetch(`${asyncServer.baseUrl}/api/operations/${asyncOpId}`, {
@@ -1134,18 +1148,16 @@ function missionViewOf(datum: MissionDatum, utxo: ChainUtxo, parentId: string | 
           });
           expect(pollRes.status).toBe(200);
           const pollJson = (await pollRes.json()) as { ok: boolean; data: Operation };
-          if (pollJson.data.paymentState === 'CONFIRMED') {
-            finalOp = pollJson.data;
-            break;
-          }
-          if (pollJson.data.paymentState === 'FAILED') {
-            throw new Error(`Async Yaci cascade failed: ${JSON.stringify(pollJson.data)}`);
+          finalOp = pollJson.data;
+          if (finalOp.paymentState === 'CONFIRMED') break;
+          if (finalOp.paymentState === 'FAILED') {
+            throw new Error(`Async Yaci cascade failed: ${closeDiagnostic(finalOp)}`);
           }
           await new Promise((r) => setTimeout(r, 500));
         }
-        expect(finalOp, 'async cascade must settle via public UUID polling').not.toBeNull();
+        expect(finalOp.paymentState, closeDiagnostic(finalOp)).toBe('CONFIRMED');
 
-        const asyncCascade = finalOp!.result?.cascade;
+        const asyncCascade = finalOp.result?.cascade;
         expect(asyncCascade).toBeDefined();
         expect(asyncCascade!.phase).toBe('CONFIRMED');
         expect(asyncCascade!.totalNodes).toBe(2);

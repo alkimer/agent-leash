@@ -130,6 +130,23 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
    *  - Under `TOKEN_MISSION`, `missionToken` is optional (defaults to the connection's token).
    *  - In open local dev mode (no token), falls back to the unauthenticated local client + `missionId`.
    */
+  const verifyMissionMatch = (
+    resolvedId: string,
+    explicitId?: string,
+  ): Result<string> => {
+    if (explicitId && explicitId !== resolvedId) {
+      return {
+        ok: false,
+        error: createApiError(
+          ErrorCodes.FORBIDDEN,
+          `missionId '${explicitId}' does not match missionToken (authorized for '${resolvedId}')`,
+          false,
+        ),
+      };
+    }
+    return { ok: true, data: resolvedId };
+  };
+
   const resolveMissionClient = async (
     missionToken?: string,
     explicitMissionId?: string,
@@ -179,7 +196,9 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
           ),
         };
       }
-      return { ok: true, data: { client: missionApi, missionId: who.data.missionId } };
+      const matched = verifyMissionMatch(who.data.missionId, explicitMissionId);
+      if (!matched.ok) return matched;
+      return { ok: true, data: { client: missionApi, missionId: matched.data } };
     }
 
     const effectiveToken = trimmed || token;
@@ -199,7 +218,9 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
           ? api
           : new AgentLeashApiClient({ apiUrl, token: effectiveToken, agentLabel });
       if (effectiveToken === token && defaultMissionId) {
-        return { ok: true, data: { client: missionApi, missionId: defaultMissionId } };
+        const matched = verifyMissionMatch(defaultMissionId, explicitMissionId);
+        if (!matched.ok) return matched;
+        return { ok: true, data: { client: missionApi, missionId: matched.data } };
       }
       const who = await missionApi.whoami();
       if (!who.ok) return who;
@@ -213,7 +234,9 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
           ),
         };
       }
-      return { ok: true, data: { client: missionApi, missionId: who.data.missionId } };
+      const matched = verifyMissionMatch(who.data.missionId, explicitMissionId);
+      if (!matched.ok) return matched;
+      return { ok: true, data: { client: missionApi, missionId: matched.data } };
     }
 
     const fallbackId = explicitMissionId ?? defaultMissionId;
