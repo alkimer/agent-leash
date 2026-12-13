@@ -1,70 +1,43 @@
-# Agent-Leash
+# Agent-Leash · ¿Cuánto puede costar una instrucción maliciosa?
 
-[English](PITCH_EN.md) · [Pitch PDF](PITCH_ES.pdf) · [README](../Readme_ES.md)
+[English](PITCH_EN.md) · [Presentación PDF](PITCH_ES.pdf) · [Guía técnica](../Readme_ES.md) · [Demo](https://agentleash.neurentia.tech/)
 
-**Delegá el presupuesto. Limitá el riesgo.**
+## 1 · La factura que pasa el primer control
 
-Una factura manipulada convence a un agente de cambiar la cuenta de pago. ¿Cuánto dinero queda expuesto?
+Imaginá que dirigís Tesorería. Autorizaste a un agente a gastar 1.000 tADA y a trabajar con dos proveedores. Una factura le pide al subagente de Datos que envíe 40 al proveedor B.
 
-Agent-Leash permite que un agente divida un presupuesto entre subagentes. En Cardano, cada misión hija conserva o restringe los permisos de su padre. El contrato verifica cada operación, incluso si el modelo obedece una instrucción maliciosa.
+El monto está dentro del límite. B es un proveedor aprobado por tu empresa. ¿Autorizarías la transferencia?
 
-![Misión de 1.000 tADA. Datos recibe 200, Cómputo 700 y la raíz conserva 100.](entrega/assets/mission-ES.png)
+Falta un dato. **Datos solo tiene permiso para pagarle a A.** Con Agent-Leash, el contrato de Cardano rechaza el pago a B aunque la IA haya decidido obedecer.
 
-## El caso de los 1.000 tADA
+## 2 · Cuánto queda expuesto
 
-Tesorería autoriza a un coordinador a pagar hasta 200 tADA por operación a los proveedores A y B hasta el viernes. El coordinador crea dos misiones hijas con `delegate_budget`. Cada subagente recibe solo su credencial.
+![El coordinador conserva 100 tADA, delega 200 a Datos y 700 a Cómputo.](entrega/assets/mission-ES.png)
 
-El agente de Datos recibe una factura que le pide enviar 40 tADA a B. B está autorizado en la raíz, pero Datos solo puede pagar a A. El contrato rechaza el pago aunque el importe sea válido. Una dirección desconocida también quedaría excluida.
+Ahora cambiemos la factura. Esta vez pide pagarle a A. El contrato no sabe si el servicio se prestó. El agente podría repetir pagos permitidos de hasta 50 tADA.
 
-Una *prompt injection* aún podría inducir pagos repetidos a A. Con esa única credencial, el gasto queda limitado a **200 tADA de capital**. Los otros **800 tADA** quedan fuera de su alcance. El Sponsor paga las comisiones aparte. El contrato no valida facturas ni entregas.
+Ahí importa cómo repartimos el dinero. Con la credencial de Datos, el riesgo sobre el capital queda acotado a su asignación de 200 tADA. **Los otros 800 quedan fuera de su alcance.** El Sponsor cubre las comisiones por separado.
 
-## Por qué Cardano
+El [portal de Cardano](https://developers.cardano.org/x402/#spending-control) propone hacer cumplir el presupuesto en cadena. Extendimos esa idea a equipos de agentes. Cada delegación reparte fondos existentes y solo puede mantener o reducir los permisos.
 
-El [portal de Cardano](https://developers.cardano.org/x402/#spending-control) describe un cliente Express que limita cada pago y propone imponer el presupuesto mediante un contrato. Un tope por pago deja abierta otra pregunta. ¿Cuánto pueden gastar varios agentes en conjunto?
+## 3 · Lo que ya comprobamos
 
-Cada misión tiene su propia salida en Cardano. Al delegar, el contrato exige que el saldo retenido y las asignaciones sumen el saldo anterior. Verifica destinatarios, tope por pago, vencimiento y profundidad. Una hija puede volver a delegar solo si la política lo permite.
+La factura es un ejemplo. En una prueba real de cierre en Cardano preprod, Tesorería recuperó **150 tADA en ocho cierres** realizados en varias tandas. El servicio revocó las ocho credenciales. En otra prueba, sobre Yaci, el validador rechazó un pago superior al máximo.
 
-Proyecto generado con `cardano-init`. La [política Aiken](../on-chain/lib/mission/policy.ak) usa `is_authorized` de ContractsLibrary. Consultá la [especificación de misión](../spec/mission.md) y el [validador](../on-chain/validators/mission.ak).
+En la [evidencia técnica](../Readme_ES.md#evidencia-en-preprod) se pueden consultar los bloques, las comisiones y el alcance de cada prueba. El MVP opera con fondos de prueba y el servicio custodia las claves.
 
-## Evidencia en preprod
+## 4 · Por qué pagaría una empresa
 
-En la prueba NAVIDAD-2026, siete misiones devolvieron 10 tADA cada una y la raíz devolvió 80. La auditoría interna del 12 de diciembre de 2026 verificó **8 cierres en varias tandas, 150 tADA devueltos y 8 credenciales revocadas**. Las comisiones de cierre sumaron 4,736568 tADA.
+Nuestro primer comprador sería un responsable de Tesorería que ya paga en ADA a proveedores habituales. Queremos medir cuánto tiempo dedica a revisar pagos que cumplen las mismas reglas todas las semanas.
 
-| Misión | Bloque en preprod | Prefijo de transacción |
-|---|---:|---|
-| Microondas | 5520797 | `4ca125e158` |
-| Cafetera | 5520798 | `f9d4bbc16a` |
-| Lavarropas | 5520824 | `3aaabbedda` |
-| Televisor | 5520847 | `b7c8731685` |
-| Aire-Acondicionado | 5520848 | `a607e34def` |
-| Heladera | 5521213 | `bc4be66c9f` |
-| Licuadora | 5521216 | `f821e12b27` |
-| NAVIDAD-2026 | 5521217 | `ac32d79a7a` |
+Proponemos cobrar por organización para operar el servicio, administrar credenciales, conciliar movimientos y dar soporte. Buscaríamos tres pilotos de 30 días a través de integradores de agentes en Cardano. A USD 30 por hora, ahorrar diez horas al mes justificaría una cuota de USD 300 solo por tiempo ahorrado.
 
-En una prueba separada con Yaci (T22), el validador `mission.spend` rechazó un pago excesivo. El constructor de transacciones detuvo un intento de usar una credencial hija contra la raíz. El caso de la factura es ilustrativo.
+## 5 · La prueba comercial
 
-El MVP admite transferencias directas de tADA en preprod, con claves bajo custodia del servicio. El agente solicita el cierre y el servicio firma como propietario para devolver el saldo a la dirección preestablecida. La API coordina el cierre de cada rama desde las hojas.
+Si cada cuenta cuesta USD 100 al mes y se factura a USD 300, quedan USD 200 para cubrir costos fijos. Con USD 10.000 mensuales de estructura, necesitamos 50 organizaciones para alcanzar el equilibrio. Si atender cada cuenta cuesta USD 150, necesitamos 67.
 
-## Quién paga y por qué
+Son supuestos por validar. Los pilotos deben medir ahorro, costos y disposición a pagar. Antes de operar con dinero real necesitamos reforzar la recuperación ante fallos, la entrega de credenciales y la seguridad de la custodia, y realizar una auditoría independiente.
 
-Nuestro primer cliente objetivo es el responsable de Tesorería de una organización que ya paga en ADA a proveedores recurrentes y quiere delegar pagos en agentes. Hoy puede revisar cada solicitud manualmente. Con Agent-Leash define límites por misión y revisa excepciones y saldos.
+**La IA puede equivocarse. Tesorería decide de antemano cuánto capital pone en juego.**
 
-Proponemos cobrar una suscripción por organización por la operación del servicio, las credenciales, la conciliación y el soporte. La integración inicial se cotizaría aparte. El modelo excluye el capital administrado y los ingresos por suministro de ADA.
-
-## Economía por cliente
-
-Ejercicio hipotético en USD por mes. Con una tarifa de 300 y un costo variable de 100 por cuenta, cada organización aporta 200 para cubrir 10.000 de costos fijos. El equilibrio se alcanza con **50 organizaciones**. Si el costo variable sube a 150, hacen falta 67.
-
-| Organizaciones | Ingresos | Costos totales | Resultado operativo |
-|---:|---:|---:|---:|
-| 25 | 7 500 | 12 500 | −5 000 |
-| 50 | 15 000 | 15 000 | 0 |
-| 100 | 30 000 | 20 000 | +10 000 |
-
-Proponemos contactar integradores de agentes del ecosistema Cardano para conseguir tres pilotos de 30 días en preprod. Mediremos horas ahorradas, comisiones absorbidas, soporte, costos de custodia e intención de contratar. A USD 30 por hora, el cliente debe ahorrar 10 horas al mes para cubrir la tarifa solo con tiempo.
-
-## Alcance y próximos pasos
-
-Antes de operar con valor real, priorizamos la conciliación tras fallos, la entrega segura de credenciales y una auditoría independiente. Las compras x402 y mainnet quedan fuera del MVP. Precios, costos y demanda siguen sin validar.
-
-**Neurentia** · Ariel Niz & Marco Ustarroz · Cardano DevX Hackathon 2026
+Ariel Niz y Marco Ustarroz · Neurentia
