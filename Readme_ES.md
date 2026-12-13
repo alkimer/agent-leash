@@ -1,30 +1,51 @@
 # Agent-Leash
 
-**Autonomía financiera sin perder el control.**
+**[Probar la demo en línea](https://agentleash.neurentia.tech/)** · En **Select Client**, elegí un cliente e ingresá la contraseña de demo `1234`.
 
-En **Neurentia** desarrollamos Agent-Leash para que puedas asignarle un presupuesto a un agente de IA y decidir de antemano cuánto puede gastar, a quién puede pagar y hasta cuándo. El agente puede delegar parte de ese presupuesto y devolver el remanente cuando termina. Los contratos inteligentes de Cardano hacen cumplir las reglas, independientemente del modelo de IA que uses.
+[English](Readme_EN.md) · [Pitch PDF](documentacion/PITCH_ES.pdf) · [Pitch Markdown](documentacion/PITCH_ES.md) · [Demo local](#demo-local) · [Agentes y MCP](#agentes-y-mcp) · [Evidencia](#evidencia-en-preprod)
 
-[Probar la demo](#demo-local) · [Conectar un agente](#agentes-y-mcp) · [Ver transacciones](#evidencia-en-preprod) · [Leer el pitch](docs/pitch/PITCH.md) · [Próximos pasos](#hoja-de-ruta)
+**Delegá el presupuesto. Limitá el riesgo.**
 
-## ¿Le confiarías a un agente de IA el presupuesto para los regalos de fin de año?
+Una factura manipulada convence a un agente de cambiar la cuenta de pago. ¿Cuánto dinero queda expuesto?
 
-Imaginá que el equipo de Compras de una empresa le hace este pedido a su asistente de IA.
+Agent-Leash permite que un agente divida un presupuesto entre subagentes. En Cardano, cada misión hija conserva o restringe los permisos de su padre. El contrato verifica cada operación, incluso si el modelo obedece una instrucción maliciosa.
 
-> «Para el sorteo de la fiesta de fin de año necesitamos un televisor, una cafetera y una licuadora. Compará ofertas entre los proveedores aprobados y coordiná la entrega en la oficina antes del viernes. Tenés un máximo de 2 millones de pesos, con envío incluido».
+![Misión de 1.000 tADA. Datos recibe 200, Cómputo 700 y la raíz conserva 100.](documentacion/entrega/assets/mission-ES.png)
 
-El asistente encuentra una oferta para el televisor. Al momento de pagar, la página del vendedor le pide que transfiera el dinero a una cuenta distinta de la que aprobó la empresa. ¿Qué impide que el agente siga esa instrucción?
+## El caso de los 1.000 tADA
 
-**La inteligencia de un agente puede ser probabilística, pero sus límites financieros deben ser determinísticos.**
+Tesorería autoriza a un coordinador a pagar hasta 200 tADA por operación a los proveedores A y B hasta el viernes. El coordinador crea dos misiones hijas con `delegate_budget`. Cada subagente recibe solo su credencial.
 
-Con Agent-Leash, Compras crea una **misión** con el presupuesto, las direcciones de pago autorizadas, un máximo por pago y un vencimiento. El agente principal puede asignar hasta 1.200.000 pesos a un subagente para el televisor y 700.000 a otro para la cafetera y la licuadora. Le quedan 100.000 para el envío.
+El agente de Datos recibe una factura que le pide enviar 40 tADA a B. B está autorizado en la raíz, pero Datos solo puede pagar a A. El contrato rechaza el pago aunque el importe sea válido. Una dirección desconocida también quedaría excluida.
 
-Aunque el agente acepte el cambio de cuenta, el contrato rechaza el pago a una dirección sin autorización. Cuando termina la compra, el agente puede cerrar la misión y el dinero sobrante vuelve a la Tesorería de la empresa. Verificar que lleguen los regalos correctos sigue siendo tarea de Compras.
-
-**Estado del MVP.** Los importes en pesos son ilustrativos. El sistema opera con ADA de prueba (tADA) en la red pública de pruebas de Cardano, `preprod`. Agent-Leash custodia las claves y realiza transferencias directas. El procesamiento de pesos, las compras mediante x402 y la operación en mainnet quedan fuera del MVP.
+Una *prompt injection* aún podría inducir pagos repetidos a A. Con esa única credencial, el gasto queda limitado a **200 tADA de capital**. Los otros **800 tADA** quedan fuera de su alcance. El Sponsor paga las comisiones aparte. El contrato no valida facturas ni entregas.
 
 ## Por qué Cardano
 
-El [portal de desarrolladores de Cardano](https://developers.cardano.org/x402/#spending-control) describe cómo un presupuesto depositado en un contrato inteligente puede imponer límites de gasto en la propia red. Agent-Leash aplica esa idea a una jerarquía de agentes. La delegación reduce el saldo de la misión padre y crea saldos independientes para las hijas. El validador comprueba cada transición.
+El [portal de Cardano](https://developers.cardano.org/x402/#spending-control) describe un cliente Express que limita cada pago y propone imponer el presupuesto mediante un contrato. Un tope por pago deja abierta otra pregunta. ¿Cuánto pueden gastar varios agentes en conjunto?
+
+Cada misión tiene su propia salida en Cardano. Al delegar, el contrato exige que el saldo retenido y las asignaciones sumen el saldo anterior. Verifica destinatarios, tope por pago, vencimiento y profundidad. Una hija puede volver a delegar solo si la política lo permite.
+
+Proyecto generado con `cardano-init`. La [política Aiken](on-chain/lib/mission/policy.ak) usa `is_authorized` de ContractsLibrary. Consultá la [especificación de misión](spec/mission.md) y el [validador](on-chain/validators/mission.ak).
+
+## Evidencia en preprod
+
+En la prueba NAVIDAD-2026, siete misiones devolvieron 10 tADA cada una y la raíz devolvió 80. La auditoría interna del 12 de diciembre de 2026 verificó **8 cierres en varias tandas, 150 tADA devueltos y 8 credenciales revocadas**. Las comisiones de cierre sumaron 4,736568 tADA.
+
+| Misión | Bloque en preprod | Prefijo de transacción |
+|---|---:|---|
+| Microondas | 5520797 | `4ca125e158` |
+| Cafetera | 5520798 | `f9d4bbc16a` |
+| Lavarropas | 5520824 | `3aaabbedda` |
+| Televisor | 5520847 | `b7c8731685` |
+| Aire-Acondicionado | 5520848 | `a607e34def` |
+| Heladera | 5521213 | `bc4be66c9f` |
+| Licuadora | 5521216 | `f821e12b27` |
+| NAVIDAD-2026 | 5521217 | `ac32d79a7a` |
+
+En una prueba separada con Yaci (T22), el validador `mission.spend` rechazó un pago excesivo. El constructor de transacciones detuvo un intento de usar una credencial hija contra la raíz. El caso de la factura es ilustrativo.
+
+El MVP admite transferencias directas de tADA en preprod, con claves bajo custodia del servicio. El agente solicita el cierre y el servicio firma como propietario para devolver el saldo a la dirección preestablecida. La API coordina el cierre de cada rama desde las hojas.
 
 ## Demo local
 
@@ -100,11 +121,11 @@ Un agente puede cerrar su misión cuando cumple el objetivo o decide que no pued
 2. Si el estado de una hija es incierto, sus antecesoras esperan. Los cierres ya confirmados se mantienen. El coordinador puede reanudar el trabajo tras un reinicio.
 3. Con `async: true`, la API devuelve HTTP 202 si queda trabajo pendiente. Consultá el mismo UUID con `get_operation` o `GET /api/operations/:operationId`. Tras la revocación, el cliente autorizado puede seguir consultando el resultado.
 
-El vencimiento impide nuevos pagos y delegaciones. Para recuperar el remanente hay que cerrar la misión. Ver [ADR-003](docs/adr/ADR-003-autocierre-de-mision.md).
+El vencimiento impide nuevos pagos y delegaciones. Para recuperar el remanente hay que cerrar la misión.
 
 ## Configuración y redes (RT-11 a RT-13)
 
-Para personalizar la instalación, copiá [`.env.example`](.env.example) a `.env`. La [guía de instalación](docs/instalacion-local.md) detalla las dependencias.
+Para personalizar la instalación, copiá [`.env.example`](.env.example) a `.env`. En preprod configurá el acceso al proveedor, la autenticación administrativa y `KEY_ROOT_SECRET_FILE` con la ruta absoluta de la clave externa existente (0600). Respaldala por separado. Nunca la sobrescribas. Conservá los endpoints administrados por el proveedor.
 
 | Entorno | `CHAIN_MODE` | `NETWORK` | Uso |
 |---|---|---|---|
@@ -113,17 +134,19 @@ Para personalizar la instalación, copiá [`.env.example`](.env.example) a `.env
 | Cardano preprod | `preprod` | `preprod` | Transacciones públicas con tADA |
 
 
+Un modo desconocido impide el arranque. Mainnet está deshabilitada. Si falta el blueprint, el módulo generado permite iniciar en modo degradado y se rechaza la firma real.
+
 ## Arquitectura y reglas del protocolo
 
 | Componente | Responsabilidad |
 |---|---|
 | [Validadores Aiken](on-chain/validators/mission.ak) | Verificar las reglas de gasto, delegación, emisión y cierre en Cardano |
-| [Blueprint CIP-57](blueprint/plutus.json) | Compartir el contrato compilado con el motor TypeScript |
-| [Motor de transacciones](off-chain/src/chain/) | Construir y firmar transacciones con MeshJS y comprobar su confirmación |
-| [API REST](off-chain/src/api/) y [MCP](off-chain/src/mcp/) | Autorizar solicitudes, coordinar cierres y conectar agentes |
-| [SQLite](off-chain/src/storage/) | Persistir misiones, operaciones, credenciales y claves raíz cifradas en preprod |
-| [Portal React y Vite](off-chain/frontend/) | Administrar presupuestos y consultar movimientos |
-| [Yaci DevKit](devnet/) | Ejecutar pruebas de integración en una red local |
+| Blueprint CIP-57 (`blueprint/plutus.json`) | Compartir el contrato compilado con el motor TypeScript |
+| [Motor de transacciones](../../off-chain/src/chain/) | Construir y firmar transacciones con MeshJS y comprobar su confirmación |
+| [API REST](../../off-chain/src/api/) y [MCP](../../off-chain/src/mcp/) | Autorizar solicitudes, coordinar cierres y conectar agentes |
+| [SQLite](../../off-chain/src/storage/) | Persistir misiones, operaciones, credenciales y claves raíz cifradas en preprod |
+| [Portal React y Vite](../../off-chain/frontend/) | Administrar presupuestos y consultar movimientos |
+| [Yaci DevKit](../../devnet/) | Ejecutar pruebas de integración en una red local |
 
 ## Compilación y pruebas
 
@@ -139,7 +162,7 @@ just frontend-stop &&
   CHAIN_MODE=memory INDEXER_URL= just test
 ```
 
-`just test` ya incluye `just test-integration`. Si dos ejecuciones coinciden, la segunda espera su turno para usar Yaci. Si tenés una red persistente abierta con `just dev`, detenela con Ctrl+C en su terminal antes de probar.
+`just test` ya incluye `just test-integration`. Si dos ejecuciones coinciden, la segunda espera su turno para usar Yaci. Si tenés una red persistente abierta con `just -f devnet/Justfile dev`, detenela con Ctrl+C en su terminal antes de probar.
 
 Para ejecutar únicamente una etapa (RT-05 a RT-07), elegí el comando correspondiente con las dependencias instaladas y la demo detenida.
 
@@ -151,21 +174,29 @@ CHAIN_MODE=memory INDEXER_URL= just test-off-chain
 CARDANO_INIT_REQUIRE_DEVNET=1 just test-integration
 ```
 
-## Neurentia y el modelo de negocio (RT-14 y RT-17)
+## Quién paga y por qué
 
-Somos **Ariel Niz y Marco Ustarroz**, los dos ingenieros detrás de **Neurentia**. 
+Nuestro primer cliente objetivo es el responsable de Tesorería de una organización que ya paga en ADA a proveedores recurrentes y quiere delegar pagos en agentes. Hoy puede revisar cada solicitud manualmente. Con Agent-Leash define límites por misión y revisa excepciones y saldos.
 
-Nuestro primer mercado son empresas que delegan compras o contratación de servicios en agentes. Un área de compras podría definir proveedores y presupuestos una vez, revisar los movimientos y recuperar los saldos sin aprobar cada pago manualmente.
+Proponemos cobrar una suscripción por organización por la operación del servicio, las credenciales, la conciliación y el soporte. La integración inicial se cotizaría aparte. El modelo excluye el capital administrado y los ingresos por suministro de ADA.
 
-Proponemos suscripciones SaaS por organización, suministro opcional de ADA y servicios de integración empresarial. La hipótesis comercial es que el ahorro en tiempo de supervisión justifique el precio del servicio. Para evaluar la rentabilidad necesitamos medir los ingresos por cliente y descontar las comisiones de red que absorbamos, la infraestructura, la custodia y el soporte. El MVP simula precios y recargas. Todavía falta validar la demanda comercial.
+## Economía por cliente
 
-A largo plazo aspiramos a conectar compradores, proveedores y prestadores de servicios financieros en la economía de agentes, con un papel análogo al de Mercado Pago en la economía digital. [Leer el pitch completo](docs/pitch/PITCH.md).
+Ejercicio hipotético en USD por mes. Con una tarifa de 300 y un costo variable de 100 por cuenta, cada organización aporta 200 para cubrir 10.000 de costos fijos. El equilibrio se alcanza con **50 organizaciones**. Si el costo variable sube a 150, hacen falta 67.
 
-## Alcance y límites actuales
+| Organizaciones | Ingresos | Costos totales | Resultado operativo |
+|---:|---:|---:|---:|
+| 25 | 7 500 | 12 500 | −5 000 |
+| 50 | 15 000 | 15 000 | 0 |
+| 100 | 30 000 | 20 000 | +10 000 |
 
-- **Custodia.** Agent-Leash administra las claves de Tesorería, Sponsor, distribuidor y agentes. El servicio controla quién puede solicitar operaciones y conserva las claves raíz cifradas en preprod.
-- **Política de gasto.** Varios pagos válidos pueden agotar el presupuesto. El propietario debe verificar las direcciones permitidas. El contrato puede excluir la clave del agente, pero desconoce si la misma persona controla otra dirección.
-- **Confirmaciones.** Dos operaciones sobre la misma misión compiten por la misma salida. Si una creación, pago o delegación queda en estado incierto, consultá el identificador original antes de reintentar. La API permite conciliar mediante `POST /api/operations/:operationId/reconcile`.
+Proponemos contactar integradores de agentes del ecosistema Cardano para conseguir tres pilotos de 30 días en preprod. Mediremos horas ahorradas, comisiones absorbidas, soporte, costos de custodia e intención de contratar. A USD 30 por hora, el cliente debe ahorrar 10 horas al mes para cubrir la tarifa solo con tiempo.
+
+## Alcance y próximos pasos
+
+Antes de operar con valor real, priorizamos la conciliación tras fallos, la entrega segura de credenciales y una auditoría independiente. Las compras x402 y mainnet quedan fuera del MVP. Precios, costos y demanda siguen sin validar.
+
+Si una operación queda en estado incierto, consultá su identificador antes de reintentar. La API admite `POST /api/operations/:operationId/reconcile`.
 
 ## Hoja de ruta
 
@@ -179,3 +210,4 @@ Estas son las mejoras que queremos evaluar después del MVP.
 | Integración comercial | Evaluar proveedores de pagos en moneda local y activos estables. Verificar cómo aplicar límites, calcular comisiones y devolver saldos para cada activo. |
 | Validación del negocio | Ejecutar pilotos con empresas y medir tiempo de aprobación ahorrado, costo por misión, soporte y disposición a pagar por la suscripción. |
 
+**Neurentia** · Ariel Niz & Marco Ustarroz · Cardano DevX Hackathon 2026

@@ -1,0 +1,359 @@
+# Cardano DevX Hackathon 2026 — Kick-off
+
+> Transcripción de las 19 diapositivas originales del kickoff del 10 de diciembre de 2026. Se conserva el texto en inglés y el orden de presentación. Se normalizan los saltos de línea y se omiten los logos, los encabezados y pies de página repetitivos. No se incorporan interpretaciones, traducciones ni contenido de la sesión oral de preguntas y respuestas.
+
+## Slide 01 / 19 — Build DeFi on Cardano.
+
+**ONLINE HACKATHON · KICK-OFF**
+
+# Build DeFi on Cardano.
+
+Cardano DevX Hackathon 2026. Learn, scaffold with `cardano-init`, compose with `ContractsLibrary`.
+
+**10–13 DEC · HACK · 14–15 DEC · PITCH · HOSTED ON DISCORD · $20,000 IN PRIZES**
+
+alwaystrue
+
+---
+
+## Slide 02 / 19 — Who's behind it
+
+### Thank you to the people making this happen.
+
+- **RUN BY:** alwaystrue
+- **SPONSORED BY:** Input | Output
+- **WITH SUPPORT FROM:** Cardano Foundation; demeter
+
+---
+
+## Slide 03 / 19 — The challenge
+
+**01**
+
+### The challenge
+
+What to build, and what to build it with.
+
+---
+
+## Slide 04 / 19 — The brief
+
+### Build a business, not a demo.
+
+We are looking for projects that can be profitable on mainnet. On Cardano today that most likely means DeFi, and in the Business Phase your pitch has to show where the money comes from.
+
+#### 01 — WHO PAYS
+
+**A real customer**
+
+Name the users, and why they would choose you over what already exists.
+
+#### 02 — HOW IT EARNS
+
+**A revenue model**
+
+Fees, spreads, subscriptions: show how the protocol makes money, and when it covers its costs.
+
+#### 03 — WHY NOW
+
+**A measured gap**
+
+Build what the Cardano DeFi ecosystem is missing, not a copy of what it already has.
+
+---
+
+## Slide 05 / 19 — dApps to build · AlphaGrowth DeFi audit
+
+### Build where Cardano DeFi is short.
+
+AlphaGrowth’s DeFi audit scored Cardano 51.3 / 100 (Ethereum 96.3, Sui 72.3). Each dApp below sits in one of its weakest categories, built from contracts ContractsLibrary already ships.
+
+| Category | Score | dApp | Contracts |
+|---|---:|---|---|
+| INCENTIVES & POINTS | 28.8 | Vested reward campaigns | Vesting · Event-triggered assets |
+| INCENTIVES & POINTS | 28.8 | On-chain loyalty points | Event-triggered assets |
+| RWA & TOKENIZATION | 42.5 | Tokenised revenue shares | Event-triggered assets · Vesting |
+| MULTISIG & TREASURY | 43.8 | Team treasury and payroll | Smart wallet · Vesting |
+| MULTISIG & TREASURY | 43.8 | Community-run protocol | DAO · Settings |
+| WALLETS | 50.0 | Business smart accounts | Smart wallet · Settings |
+
+---
+
+## Slide 06 / 19 — The toolkit
+
+### Learn. Scaffold. Compose.
+
+#### 01 — LEARN
+
+**Cardano onboarding**
+
+The new hands-on onboarding on the Cardano Developer Portal, built by alwaystrue with the Cardano Foundation: from UTxOs and validators to testing, security and production.
+
+`developers.cardano.org`
+
+#### 02 — SCAFFOLD
+
+**cardano-init**
+
+One command generates a complete protocol monorepo, on-chain, off-chain and a local devnet, already wired together and passing its tests.
+
+`input-output-hk/cardano-init`
+
+#### 03 — COMPOSE
+
+**ContractsLibrary**
+
+Standardised, reusable contracts with off-chain builders and specifications. Deploy them, compose them, or fork them instead of starting from zero.
+
+`input-output-hk/contracts-library`
+
+---
+
+## Slide 07 / 19 — How it runs
+
+**02**
+
+### Two phases: hack, then pitch.
+
+Hacking Phase, 10–13 Dec: build it. Business Phase, 14–15 Dec: turn it into a business, or stop at the deadline with your pitch in the final commit.
+
+---
+
+## Slide 08 / 19 — Hacking Phase
+
+**HACKING PHASE · 10–13 DEC · ALL TIMES UTC**
+
+### Build the project: the code comes first, the pitch later.
+
+#### 10 Dec · 12:00 — Hackathon opens
+
+Register individually. Create a public repo whose first commit is a cardano-init project.
+
+#### 10 Dec — Kickoff form
+
+Until 23:59: team name, every member’s name and email, the repo URL.
+
+#### 10–13 Dec — Build
+
+Validators on preprod, tests and a frontend. Code first, pitch later.
+
+#### 13 Dec · 18:00 — Submission deadline
+
+Final form: repo URL, final commit SHA, optional hosted frontend. Stopping here? Put your pitch PDF in that commit.
+
+---
+
+## Slide 09 / 19 — Business Phase
+
+**BUSINESS PHASE · 14–15 DEC · ALL TIMES UTC**
+
+### Show that it can be a business.
+
+Optional: teams that stop at the deadline with their pitch in the final commit are still in the running to win.
+
+#### 14 Dec — Pitch preparation
+
+Teams continuing prepare a pitch showing their project’s possible profitability. Judges pick the shortlist.
+
+#### 15 Dec — Shortlist presentations
+
+Shortlisted teams present on a recorded ~20 minute call. Everyone else has the pitch PDF in the repo by 18:00.
+
+#### By 20 Dec · 18:00 — Winners notified
+
+Winners verify and claim their prize by 12:00 on 28 December.
+
+---
+
+## Slide 10 / 19 — Your repository
+
+### What the judged commit must contain.
+
+- A new project, public from the start, created after 12:00 on 10 Dec
+- First commit generated by `cardano-init`
+- `just build` and `just test` pass, devnet end-to-end tests included
+- Tests for your own validators
+- Validators on preprod; script addresses and policy IDs in the README
+- README lists the team and gives an overview of the project
+- Frontend runs against preprod with one documented command, e.g. `just frontend`
+- Ships a `.env.example` and takes a preprod provider key, e.g. from Demeter
+
+---
+
+## Slide 11 / 19 — Winning
+
+**03**
+
+### Winning
+
+What’s on the table, and how the judges decide.
+
+---
+
+## Slide 12 / 19 — Prize pool
+
+### $20,000
+
+| Place | Prize |
+|---|---:|
+| 1ST PLACE | $10,000 |
+| 2ND PLACE | $6,000 |
+| 3RD PLACE | $4,000 |
+
+USD, FUNDED BY Input | Output
+
+---
+
+## Slide 13 / 19 — Beyond the prize pool
+
+### Everyone who competes takes something home.
+
+#### demeter
+
+**Flexible plan**
+
+Every team that competes.
+
+**Pro I plan**
+
+Every shortlisted team.
+
+**Pro II plan**
+
+The winning teams.
+
+#### Cardano Foundation
+
+**$5,000 to ship**
+
+One team, chosen by alwaystrue, to deliver its product on mainnet.
+
+#### alwaystrue
+
+**Mainnet support**
+
+Technical support for promising teams, all the way to mainnet.
+
+---
+
+## Slide 14 / 19 — Judging
+
+### Meet the judges.
+
+| Name | Organisation | Handle |
+|---|---|---|
+| Robertino Martinez | ALWAYSTRUE | @theroberm |
+| Bora Oben | CARDANO FOUNDATION | @boraonchain |
+| Santiago Carmuega | TXPIPE | @santicarmuega |
+
+---
+
+## Slide 15 / 19 — Judging
+
+### What the judges look for.
+
+Every eligible entry is scored on five criteria. Only new functionality built for the hackathon is judged.
+
+#### 01 — Technical execution
+
+Architecture, code quality and engineering.
+
+#### 02 — Innovation
+
+How new the idea is, and how well it applies in the real world.
+
+#### 03 — Completion
+
+Is the project complete?
+
+#### 04 — Security
+
+Is the protocol secure?
+
+#### 05 — Tools
+
+Does the protocol use cardano-init and ContractsLibrary correctly?
+
+---
+
+## Slide 16 / 19 — Fair play
+
+### Rules worth repeating.
+
+- Projects begun before the hackathon are not accepted, even in a fresh repository.
+- Bring in other open-source work if you like, but identify it clearly.
+- Write for people, not for tools: instructions aimed at automated reviewers disqualify the entry.
+- One entry per individual or team. The team decides how to split a prize.
+- The official rules at alwaystrue.io/terms-hackathon take precedence over these slides.
+
+---
+
+## Slide 17 / 19 — Getting started
+
+**04**
+
+### Your first hour
+
+Five things to do before anything else.
+
+---
+
+## Slide 18 / 19 — Right now
+
+### Get set up today.
+
+#### 01 — JOIN
+
+**Discord**
+
+The hackathon lives there: announcements, questions and help.
+
+`discord.gg/DFQgWhMYmy`
+
+#### 02 — REGISTER
+
+**Every member**
+
+Each team member registers individually.
+
+#### 03 — SCAFFOLD
+
+**cardano-init**
+
+Generate the project. That is your repository’s first commit.
+
+#### 04 — PUBLISH
+
+**Public repo**
+
+Push it to a public GitHub repository straight away.
+
+#### 05 — SUBMIT
+
+**Kickoff form**
+
+By 23:59 today: team name, every member’s name and email, the repo URL.
+
+---
+
+## Slide 19 / 19 — Closing
+
+**ONLINE · $20,000 IN PRIZES · 10–15 DECEMBER 2026**
+
+### Questions? Then go build.
+
+**HACKATHON HUB · DISCORD**
+
+`discord.gg/DFQgWhMYmy`
+
+**EVERYTHING ON ONE PAGE**
+
+`alwaystrue.io/hackathon`
+
+**OFFICIAL RULES**
+
+`alwaystrue.io/terms-hackathon`
+
+**ANYTHING ELSE**
+
+`contact@alwaystrue.io`
