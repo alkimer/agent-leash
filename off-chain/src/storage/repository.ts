@@ -1659,6 +1659,19 @@ export class SqliteMissionStore implements MissionStorePort {
     return rows.map(rowToTopUp);
   }
 
+  async listAllTopUps(network: Network, limit = 100): Promise<TopUpRecord[]> {
+    const rows = this.database
+      .prepare(
+        `SELECT * FROM topups
+         WHERE network = ?
+         ORDER BY created_at DESC, topup_id ASC
+         LIMIT ?`,
+      )
+      .all(network, limit) as TopUpRow[];
+
+    return rows.map(rowToTopUp);
+  }
+
   async recordFee(
     input: RecordFeeInput,
   ): Promise<{ fee: FeeRecord; created: boolean }> {

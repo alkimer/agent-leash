@@ -86,6 +86,7 @@ import {
 } from '../shared/index.js';
 import type { MissionTreeNode, SqliteMissionStore } from '../storage/index.js';
 import { createAccessMiddleware, generateToken, getPrincipal, type Principal } from './access.js';
+import { buildHouseWalletTransactions } from './house-wallets.js';
 import {
   CascadeCoordinator,
   type CascadeNodeRunner,
@@ -3585,6 +3586,22 @@ export function createApp(deps: ApiDependencies): Express {
       const orgId = queryString(req.query.orgId) ?? defaultOrgId;
       const topups = await deps.store.listTopUps(orgId, deps.network);
       sendResult(res, ok(topups));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/house-wallets/transactions', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const addressFilter = queryString(req.query.address);
+      const payload = await buildHouseWalletTransactions({
+        store: deps.store,
+        chain: deps.chain,
+        network: deps.network,
+        houseWallets: [{ role: 'distributor', address: distributorAddress, walletRef: 'distributor' }],
+        addressFilter,
+      });
+      sendResult(res, ok(payload));
     } catch (error) {
       next(error);
     }

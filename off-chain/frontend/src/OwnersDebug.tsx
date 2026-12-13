@@ -101,9 +101,14 @@ function SecretBox({ secret, onDismiss }: { secret: RevealedSecret; onDismiss: (
 export function OwnersView({
   onOpenDebug,
   onOrgsChanged,
+  onClientTokenIssued,
   onError,
   onSuccess,
-}: Notify & { onOpenDebug: (orgId: string) => void; onOrgsChanged: () => void }) {
+}: Notify & {
+  onOpenDebug: (orgId: string) => void;
+  onOrgsChanged: () => void;
+  onClientTokenIssued?: (orgId: string, token: string) => void;
+}) {
   const [orgs, setOrgs] = useState<OrgSummary[]>([]);
   const [showArchived, setShowArchived] = useState(false);
   const [newName, setNewName] = useState('');
@@ -138,6 +143,9 @@ export function OwnersView({
         ...(res.mcpConfig ? { mcpConfig: res.mcpConfig } : {}),
         apiBaseUrl: res.apiBaseUrl,
       });
+      if (res.clientCredential?.token) {
+        onClientTokenIssued?.(res.org.orgId, res.clientCredential.token);
+      }
       onSuccess(`Cliente ${res.org.orgId} creado con su Treasury y su Sponsor.`);
       setNewName('');
       await load();

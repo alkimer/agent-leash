@@ -10,6 +10,7 @@ import {
   errCode,
   ok,
   type Address,
+  type AddressTxSummary,
   type ApiError,
   type ChainPort,
   type ChainUtxo,
@@ -334,6 +335,44 @@ export class InMemoryChainProvider implements ChainPort {
       }
     }
     return result;
+  }
+
+  async listAddressTransactions(address: Address, limit = 25): Promise<AddressTxSummary[]> {
+    const txs = [...this.confirmedTxs.values()].reverse();
+    const out: AddressTxSummary[] = [];
+    for (const tx of txs) {
+      let sent = 0n;
+      for (const ref of tx.spendInputs ?? tx.inputs) {
+        const key = outRefKey(ref);
+        const spent = this.historicalOutputs.get(key) ?? this.utxos.get(key);
+        if (spent?.address === address) {
+          sent += BigInt(spent.lovelace);
+        }
+      }
+      let received = 0n;
+      const counterparties: Address[] = [];
+      const seenCp = new Set<string>();
+      for (const o of tx.outputs) {
+        if (o.address === address) {
+          received += BigInt(o.lovelace);
+        } else if (!seenCp.has(o.address)) {
+          seenCp.add(o.address);
+          counterparties.push(o.address);
+        }
+      }
+      if (sent === 0n && received === 0n) continue;
+      out.push({
+        txHash: tx.txHash,
+        blockTimeMs: tx.confirmedAt ? Date.parse(tx.confirmedAt) : undefined,
+        receivedLovelace: received.toString(),
+        sentLovelace: sent.toString(),
+        netLovelace: (received - sent).toString(),
+        fee: tx.fee,
+        counterparties,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
   }
 
   async protocolParams(): Promise<unknown> {
@@ -793,6 +832,80 @@ export class DemeterBlockfrostProvider implements ChainPort {
       ErrorCodes.CHAIN_UNAVAILABLE,
       `UTxO listing for ${address} exceeded ${this.maxPages} pages of ${this.pageSize}; refusing to report a truncated balance`,
       true,
+    );
+  }
+
+  async listAddressTransactions(address: Address, limit = 25): Promise<AddressTxSummary[]> {
+    const count = Math.max(1, Math.min(limit, 50));
+    let entries: Array<{
+      tx_hash: string;
+      tx_index?: number;
+      block_height?: number;
+      block_time?: number;
+    }> | null;
+    try {
+      entries = await this.requestJson(
+        `/addresses/${address}/transactions?count=${count}&page=1&order=desc`,
+        { allow404: true },
+      );
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return [];
+    }
+    const lovelaceOf = (amount?: Array<{ unit: string; quantity: string }>): bigint => {
+      const entry = amount?.find((a) => a.unit === 'lovelace');
+      return entry ? BigInt(entry.quantity) : 0n;
+    };
+    return Promise.all(
+      entries.slice(0, count).map(async (item): Promise<AddressTxSummary> => {
+        let received = 0n;
+        let sent = 0n;
+        const counterparties: Address[] = [];
+        const seenCp = new Set<string>();
+        try {
+          const utxoInfo = await this.requestJson<{
+            inputs?: Array<{
+              address?: string;
+              amount?: Array<{ unit: string; quantity: string }>;
+              reference?: boolean;
+              collateral?: boolean;
+            }>;
+            outputs?: Array<{
+              address?: string;
+              amount?: Array<{ unit: string; quantity: string }>;
+              collateral?: boolean;
+            }>;
+          }>(`/txs/${item.tx_hash}/utxos`, { allow404: true });
+          for (const inp of utxoInfo?.inputs ?? []) {
+            if (inp.reference || inp.collateral) continue;
+            if (inp.address === address) {
+              sent += lovelaceOf(inp.amount);
+            }
+          }
+          for (const out of utxoInfo?.outputs ?? []) {
+            if (out.collateral || !out.address) continue;
+            if (out.address === address) {
+              received += lovelaceOf(out.amount);
+            } else if (!seenCp.has(out.address)) {
+              seenCp.add(out.address);
+              counterparties.push(out.address);
+            }
+          }
+        } catch {
+          // Best-effort detail lookup; keep hash and timestamp.
+        }
+        return {
+          txHash: item.tx_hash,
+          ...(typeof item.block_height === 'number' ? { blockHeight: item.block_height } : {}),
+          ...(typeof item.block_time === 'number' ? { blockTimeMs: item.block_time * 1000 } : {}),
+          receivedLovelace: received.toString(),
+          sentLovelace: sent.toString(),
+          netLovelace: (received - sent).toString(),
+          counterparties,
+        };
+      }),
     );
   }
 

@@ -3,6 +3,7 @@ import { BUSY_HINT, BusyOverlay, busyHostClass } from './BusyOverlay';
 import { api, ApiClientError, hasSessionToken, setSessionToken, recoverMissionCommands } from './api';
 import { ClientPortalView } from './ClientPortalView';
 import { DebugWalletsView, OwnersView, RealWalletsInventory } from './OwnersDebug';
+import { AgentLeashWalletsView } from './AgentLeashWalletsView';
 import { ProvidersView } from './ProvidersView';
 import type {
   CascadeProgress,
@@ -67,7 +68,7 @@ import {
 
 type AmountUnit = 'ada' | 'lovelace';
 type OrgId = string;
-type View = 'ops' | 'client' | 'owners' | 'providers' | 'debug';
+type View = 'ops' | 'client' | 'owners' | 'providers' | 'debug' | 'house';
 type LogTab = 'operations' | 'fees' | 'topups';
 
 const utf8Encoder = new TextEncoder();
@@ -219,7 +220,13 @@ function resolveInitialUrlMode(): { view: View; debug: boolean } {
     const params = new URLSearchParams(window.location.search);
     const paramView = params.get('view')?.toLowerCase();
     const target = paramView || hash.replace(/^#/, '');
-    if (target === 'ops' || target === 'owners' || target === 'providers' || target === 'debug') {
+    if (
+      target === 'ops' ||
+      target === 'owners' ||
+      target === 'providers' ||
+      target === 'debug' ||
+      target === 'house'
+    ) {
       return { view: target, debug: true };
     }
   }
@@ -335,6 +342,7 @@ function Workspace({
   const [copiedTokenKey, setCopiedTokenKey] = useState<string | null>(null);
   const [tokenBusyId, setTokenBusyId] = useState<MissionId | null>(null);
   const [issuedTokensByMission, setIssuedTokensByMission] = useState<Record<string, string>>({});
+  const [issuedClientTokensByOrg, setIssuedClientTokensByOrg] = useState<Record<string, string>>({});
 
   // Direct Payment panel state.
   // AL-29: the whole identity of a payment (organization + mission id +
@@ -2375,7 +2383,8 @@ function Workspace({
               ['ops', 'Operación'],
               ['owners', 'Clients'],
               ['providers', 'Vendors'],
-              ['debug', 'Debug · Wallets'],
+              ['debug', 'Debug · Client Wallets'],
+              ['house', 'Agent-Leash Wallets'],
             ] as Array<[View, string]>
           ).map(([key, label]) => (
             <button
@@ -2532,7 +2541,12 @@ function Workspace({
           onStoreMissionToken={(missionId, token) =>
             setIssuedTokensByMission((prev) => ({ ...prev, [missionId]: token }))
           }
+          issuedClientTokensByOrg={issuedClientTokensByOrg}
+          onStoreClientToken={(targetOrgId, token) =>
+            setIssuedClientTokensByOrg((prev) => ({ ...prev, [targetOrgId]: token }))
+          }
           operationBusy={operationBusy}
+          canTopUp={debugMode}
           onBusyChange={setPortalBusy}
         />
       )}
@@ -2544,6 +2558,9 @@ function Workspace({
             setView('debug');
           }}
           onOrgsChanged={() => void refreshOrgs()}
+          onClientTokenIssued={(targetOrgId, token) =>
+            setIssuedClientTokensByOrg((prev) => ({ ...prev, [targetOrgId]: token }))
+          }
           onError={showError}
           onSuccess={showSuccess}
         />
@@ -2567,6 +2584,14 @@ function Workspace({
 
       {!needsToken && !showingClientGate && debugMode && view === 'debug' && orgId && (
         <DebugWalletsView orgId={orgId} onError={showError} onSuccess={showSuccess} />
+      )}
+
+      {!needsToken && !showingClientGate && debugMode && view === 'house' && (
+        <AgentLeashWalletsView
+          network={manifest?.network ?? wallets?.network ?? health?.network}
+          distributor={distributor}
+          onError={showError}
+        />
       )}
 
       {!needsToken && !showingClientGate && debugMode && view === 'ops' && (

@@ -231,6 +231,13 @@ describe('C04 preprod real engine (ADR-001 D2–D5)', () => {
     });
     expect(topup.json.ok).toBe(false);
     expect(topup.json.error?.code).toBe('INSUFFICIENT_FUNDS');
+
+    const houseTx = await call('GET', '/api/admin/house-wallets/transactions', { token: ADMIN });
+    expect(houseTx.status).toBe(200);
+    expect(houseTx.json.ok).toBe(true);
+    expect(houseTx.json.data.network).toBe('preprod');
+    expect(Array.isArray(houseTx.json.data.transactions)).toBe(true);
+    expect((await call('GET', '/api/admin/house-wallets/transactions')).status).toBe(401);
   });
 
   it.each(['CREATE_ROOT', 'PAY', 'DELEGATE'] as const)(
