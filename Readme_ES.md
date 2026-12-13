@@ -26,22 +26,45 @@ El [portal de Cardano](https://developers.cardano.org/x402/#spending-control) de
 
 Cada misión tiene su propia salida en Cardano. Al delegar, el contrato exige que el saldo retenido y las asignaciones sumen el saldo anterior. Verifica destinatarios, tope por pago, vencimiento y profundidad. Una hija puede volver a delegar solo si la política lo permite.
 
-Proyecto generado con `cardano-init`. La [política Aiken](on-chain/lib/mission/policy.ak) usa `is_authorized` de ContractsLibrary. Consultá la [especificación de misión](spec/mission.md) y el [validador](on-chain/validators/mission.ak).
+Consultá la [especificación de las misiones](spec/mission.md) y las [reglas de gasto y delegación](on-chain/lib/mission/).
 
 ## Evidencia en preprod
 
-En la prueba NAVIDAD-2026, siete misiones devolvieron 10 tADA cada una y la raíz devolvió 80. La auditoría interna del 12 de diciembre de 2026 verificó **8 cierres en varias tandas, 150 tADA devueltos y 8 credenciales revocadas**. Las comisiones de cierre sumaron 4,736568 tADA.
+### Contrato de misiones (RT-09)
 
-| Misión | Bloque en preprod | Prefijo de transacción |
+El [validador de misiones](on-chain/validators/mission.ak) controla el gasto y la emisión y quema de tokens. Como ambas funciones usan el mismo script, su hash coincide con el *policy ID*. Podés comparar estos valores con el [manifiesto de preprod](config/preprod.json).
+
+| Identificador | Valor en Cardano preprod |
+|---|---|
+| Dirección del contrato | `addr_test1wqxu6arwn46zy6usrqm3t4kmdjd4ld0x3m6cg85qhv2adcge4xw3t` |
+| Hash del script y *policy ID* | `0dcd746e9d74226b90183715d6db6c9b5fb5e68ef5841e80bb15d6e1` |
+
+### Creación, pago y cierre (RT-08)
+
+En esta prueba, la misión recibió 5 tADA, pagó 1 tADA a un proveedor autorizado y devolvió 4 tADA a la Tesorería.
+
+| Operación | Bloque | Transacción en Cardanoscan |
 |---|---:|---|
-| Microondas | 5520797 | `4ca125e158` |
-| Cafetera | 5520798 | `f9d4bbc16a` |
-| Lavarropas | 5520824 | `3aaabbedda` |
-| Televisor | 5520847 | `b7c8731685` |
-| Aire-Acondicionado | 5520848 | `a607e34def` |
-| Heladera | 5521213 | `bc4be66c9f` |
-| Licuadora | 5521216 | `f821e12b27` |
-| NAVIDAD-2026 | 5521217 | `ac32d79a7a` |
+| Crear la raíz y emitir su token | 5517022 | [`e0cdb2a504…`](https://preprod.cardanoscan.io/transaction/e0cdb2a5048ee0bf8dd73298ade18c28a85e5754d742ff5becc7aa9b993b1fdf) |
+| Pagar al proveedor | 5517023 | [`37d9fd787c…`](https://preprod.cardanoscan.io/transaction/37d9fd787cf8c487aca8ec8efe315d82f8c65a308e02fd27ffd9927eb74eda8f) |
+| Cerrar la misión y quemar su token | 5517024 | [`e70433b158…`](https://preprod.cardanoscan.io/transaction/e70433b158f110514991778c4532cf7e911ef087369848e089b332f4b3605345) |
+
+### Delegación y cierre de NAVIDAD-2026
+
+En otra prueba, la raíz delegó 10 tADA por hija. La [primera transacción](https://preprod.cardanoscan.io/transaction/c892b0ff02059df54f50c7a93257b008a80e4d0f56e88e966824d258f9e97995) creó cuatro hijas y la [segunda](https://preprod.cardanoscan.io/transaction/34246653f6a948f0fbf6dbabad8540a160e4e73c2a6da9a12e9fdcf0c60eb3e6) creó otras tres. Cada hija recibió su propio token.
+
+Al cerrar, las siete hijas devolvieron 10 tADA cada una y la raíz devolvió 80 tADA. La auditoría interna del 12 de diciembre de 2026 verificó **8 cierres en varias tandas, 150 tADA devueltos y 8 credenciales revocadas**. Las comisiones de cierre sumaron 4,736568 tADA.
+
+| Misión | Bloque en preprod | Transacción en Cardanoscan |
+|---|---:|---|
+| Microondas | 5520797 | [`4ca125e158…`](https://preprod.cardanoscan.io/transaction/4ca125e15808ba0c0953d1e9ff13ac8f7d6f4724cd5139b564866bb87c2b3b9b) |
+| Cafetera | 5520798 | [`f9d4bbc16a…`](https://preprod.cardanoscan.io/transaction/f9d4bbc16a3fd00e27f2212fd42928f8ed6915bd32255d49660a787a19a8dfdc) |
+| Lavarropas | 5520824 | [`3aaabbedda…`](https://preprod.cardanoscan.io/transaction/3aaabbeddac6aee43a2336c04467642b3d0dcb9e7bb0e21a3c90e117cf5ed632) |
+| Televisor | 5520847 | [`b7c8731685…`](https://preprod.cardanoscan.io/transaction/b7c8731685a00299258c571c2715935a7843320bc751ef4e2b290a4402c5c2ad) |
+| Aire-Acondicionado | 5520848 | [`a607e34def…`](https://preprod.cardanoscan.io/transaction/a607e34defb901fccc7ee1e69caf60afa0a3173ae032f76e0cdcaec9b8631411) |
+| Heladera | 5521213 | [`bc4be66c9f…`](https://preprod.cardanoscan.io/transaction/bc4be66c9f2fdd2df2cbf32252250858fd18df18f21654e2d212e3148a36a4b6) |
+| Licuadora | 5521216 | [`f821e12b27…`](https://preprod.cardanoscan.io/transaction/f821e12b27ae07a99ac7dc21dd2cb62366ca66f64842ef0a3fe796d03179b64b) |
+| NAVIDAD-2026 | 5521217 | [`ac32d79a7a…`](https://preprod.cardanoscan.io/transaction/ac32d79a7ae7e2cb7b4a3a707c61a69d1b32c4d6991ae170e82b082e84acd936) |
 
 En una prueba separada con Yaci (T22), el validador `mission.spend` rechazó un pago excesivo. El constructor de transacciones detuvo un intento de usar una credencial hija contra la raíz. El caso de la factura es ilustrativo.
 
@@ -141,12 +164,28 @@ Un modo desconocido impide el arranque. Mainnet está deshabilitada. Si falta el
 | Componente | Responsabilidad |
 |---|---|
 | [Validadores Aiken](on-chain/validators/mission.ak) | Verificar las reglas de gasto, delegación, emisión y cierre en Cardano |
-| Blueprint CIP-57 (`blueprint/plutus.json`) | Compartir el contrato compilado con el motor TypeScript |
-| [Motor de transacciones](../../off-chain/src/chain/) | Construir y firmar transacciones con MeshJS y comprobar su confirmación |
-| [API REST](../../off-chain/src/api/) y [MCP](../../off-chain/src/mcp/) | Autorizar solicitudes, coordinar cierres y conectar agentes |
-| [SQLite](../../off-chain/src/storage/) | Persistir misiones, operaciones, credenciales y claves raíz cifradas en preprod |
-| [Portal React y Vite](../../off-chain/frontend/) | Administrar presupuestos y consultar movimientos |
-| [Yaci DevKit](../../devnet/) | Ejecutar pruebas de integración en una red local |
+| [Blueprint CIP-57](blueprint/plutus.json) | Compartir el contrato compilado con el motor TypeScript |
+| [Motor de transacciones](off-chain/src/chain/) | Construir y firmar transacciones con MeshJS y comprobar su confirmación |
+| [API REST](off-chain/src/api/) y [MCP](off-chain/src/mcp/) | Autorizar solicitudes, coordinar cierres y conectar agentes |
+| [SQLite](off-chain/src/storage/) | Persistir misiones, operaciones, credenciales y claves raíz cifradas en preprod |
+| [Portal React y Vite](off-chain/frontend/) | Administrar presupuestos y consultar movimientos |
+| [Yaci DevKit](devnet/) | Ejecutar pruebas de integración en una red local |
+
+## Aportes del equipo y componentes reutilizados (RT-15)
+
+Durante el hackathon, el equipo de Neurentia desarrolló el [contrato de misiones](on-chain/validators/mission.ak) y sus [reglas de delegación y gasto](on-chain/lib/mission/), el motor de transacciones, la API REST, el servidor MCP, el [cierre en cascada](off-chain/src/api/close-cascade.ts) con recuperación tras reinicios y el portal del cliente. También escribió las pruebas del protocolo, incluido el [recorrido completo en Yaci](off-chain/tests/e2e/mission-yaci.test.ts).
+
+| Componente preexistente | Uso en Agent-Leash |
+|---|---|
+| [`cardano-init`](https://github.com/input-output-hk/cardano-init) | Generó la estructura inicial del proyecto, las recetas de `just` y el [ejemplo GiftCard](on-chain/validators/giftcard.ak) con su [código TypeScript](off-chain/src/contract.ts) y sus pruebas. |
+| [Aiken y su biblioteca estándar](on-chain/aiken.toml) | Compilación y pruebas de los validadores, generación del blueprint CIP-57. |
+| [ContractsLibrary](https://github.com/input-output-hk/contracts-library-aiken) v0.2.0 (Apache-2.0) | La [política de misión](on-chain/lib/mission/policy.ak) usa `is_authorized` para comprobar la autorización de las firmas. |
+| [MeshJS](https://meshjs.dev) y [Demeter](https://demeter.run) | MeshJS permite construir y firmar transacciones. Demeter proporciona acceso a preprod mediante una API compatible con Blockfrost. |
+| [Yaci DevKit](https://devkit.yaci.xyz) | Red local descartable para las pruebas de integración. |
+| [SDK de MCP, TypeScript, Express, Zod y better-sqlite3](off-chain/package.json) | Conexión con agentes, API HTTP, validación de solicitudes y persistencia en SQLite. |
+| [React, Vite, Vitest y Testing Library](off-chain/frontend/package.json) | Interfaz web, compilación y pruebas del portal. |
+
+Consultá las versiones y licencias de los paquetes de npm en los archivos de bloqueo del [backend](off-chain/package-lock.json) y del [portal](off-chain/frontend/package-lock.json).
 
 ## Compilación y pruebas
 

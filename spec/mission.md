@@ -13,8 +13,8 @@ allowlist, expiry), may split it into stricter **child missions**, and only the
 owner may close it and recover the remainder. A **sponsor** pays network fees
 and collateral so neither the agent nor the mission budget pays them.
 
-Under the custodial model ([ADR-001](../docs/adr/ADR-001-modelo-custodio.md),
-[ADR-002](../docs/adr/ADR-002-tokens-por-mision.md))
+Under the custodial model (ADR-001,
+ADR-002)
 `owner_pkh` / `owner_return_address` denote the per-client Treasury key held by
 Agent-Leash, and `agent_pkh` is a per-mission key derived automatically for each
 mission token (`TOKEN_MISSION`); the validator does not change with those
@@ -109,7 +109,7 @@ Any other script purpose fails.
 
 ## Close, self-close, and the destination of the funds
 
-[ADR-003](../docs/adr/ADR-003-autocierre-de-mision.md) makes agent self-close a
+ADR-003 makes agent self-close a
 deliberate product decision. Because that lets the agent choose *when* a mission
 ends, the question that matters is whether it can also choose *where the money
 goes*. It cannot, and the barrier is the validator — not only the API.
@@ -127,8 +127,8 @@ Consequence for ADR-003 §2.3: the guarantee that makes self-close safe is
 the transaction itself. The API's `strict` schema rejecting destination fields is
 a second, independent layer, not the only one.
 
-[ADR-003 §2.2](../docs/adr/ADR-003-autocierre-de-mision.md) requires the service
-to close a branch automatically, descendants first. This takes multiple transactions.
+The [closure coordinator](../off-chain/src/api/close-cascade.ts) closes a branch
+automatically, descendants first (ADR-003 §2.2). This takes multiple transactions.
 Each can succeed or fail independently. The durable coordinator verifies each child before closing its parent. A direct ledger transaction still affects only one mission.
 
 ## On-chain guarantees vs. backend policies

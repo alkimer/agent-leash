@@ -1,6 +1,6 @@
 # Agent-Leash — Protocolo de asignación de capital para organizaciones de agentes autónomos
 
-> **Nota del 12/12 sobre el cierre.** Las reglas históricas de cierre de este diseño quedan sustituidas por [ADR-003](../../agent-leash/docs/adr/ADR-003-autocierre-de-mision.md). El agente puede pedir su propio cierre. El servicio debe cerrar toda la rama, con una transacción por misión. Restauración pendiente en `94a9a9b` (AL-10).
+> **Nota del 12/12 sobre el cierre.** La [especificación vigente de autocierre](../../spec/mission.md#close-self-close-and-the-destination-of-the-funds) sustituye las reglas de cierre de este diseño. El agente puede solicitar el cierre de su misión. El servicio cierra primero las descendientes, con una transacción por misión.
 
 > **Give agents missions, not wallets.**
 >

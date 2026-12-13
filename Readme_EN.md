@@ -26,22 +26,45 @@ The [Cardano developer portal](https://developers.cardano.org/x402/#spending-con
 
 Each mission has its own Cardano output. On delegation, the contract requires the retained balance and child allocations to add up to the original balance. It checks recipients, payment cap, expiry and depth. A child can delegate again only when its policy allows it.
 
-Scaffolded with `cardano-init`. The [Aiken policy](on-chain/lib/mission/policy.ak) uses ContractsLibrary’s `is_authorized`. See the [mission specification](spec/mission.md) and [validator](on-chain/validators/mission.ak).
+See the [mission specification](spec/mission.md) and the [spending and delegation rules](on-chain/lib/mission/).
 
 ## Preprod evidence
 
-In the NAVIDAD-2026 trial, seven missions returned 10 tADA each and the root returned 80. The internal review on December 12, 2026 verified **8 closures across several batches, 150 tADA returned and 8 credentials revoked**. Closing fees totaled 4.736568 tADA.
+### Mission contract (RT-09)
 
-| Mission | Preprod block | Transaction prefix |
+The [mission validator](on-chain/validators/mission.ak) controls spending, minting and burning. The same script handles both spending and minting, so its hash is also the policy ID. Compare these values with the [preprod manifest](config/preprod.json).
+
+| Identifier | Cardano preprod value |
+|---|---|
+| Script address | `addr_test1wqxu6arwn46zy6usrqm3t4kmdjd4ld0x3m6cg85qhv2adcge4xw3t` |
+| Script hash and policy ID | `0dcd746e9d74226b90183715d6db6c9b5fb5e68ef5841e80bb15d6e1` |
+
+### Creation, payment and closure (RT-08)
+
+In this run, a mission received 5 tADA, paid 1 tADA to an approved vendor and returned 4 tADA to the Treasury.
+
+| Operation | Block | Transaction on Cardanoscan |
 |---|---:|---|
-| Microondas | 5520797 | `4ca125e158` |
-| Cafetera | 5520798 | `f9d4bbc16a` |
-| Lavarropas | 5520824 | `3aaabbedda` |
-| Televisor | 5520847 | `b7c8731685` |
-| Aire-Acondicionado | 5520848 | `a607e34def` |
-| Heladera | 5521213 | `bc4be66c9f` |
-| Licuadora | 5521216 | `f821e12b27` |
-| NAVIDAD-2026 | 5521217 | `ac32d79a7a` |
+| Create the root and mint its token | 5517022 | [`e0cdb2a504…`](https://preprod.cardanoscan.io/transaction/e0cdb2a5048ee0bf8dd73298ade18c28a85e5754d742ff5becc7aa9b993b1fdf) |
+| Pay the vendor | 5517023 | [`37d9fd787c…`](https://preprod.cardanoscan.io/transaction/37d9fd787cf8c487aca8ec8efe315d82f8c65a308e02fd27ffd9927eb74eda8f) |
+| Close the mission and burn its token | 5517024 | [`e70433b158…`](https://preprod.cardanoscan.io/transaction/e70433b158f110514991778c4532cf7e911ef087369848e089b332f4b3605345) |
+
+### NAVIDAD-2026 delegation and closure
+
+In a separate run, the root delegated 10 tADA per child in two transactions. The first created four children ([`c892b0ff02…`](https://preprod.cardanoscan.io/transaction/c892b0ff02059df54f50c7a93257b008a80e4d0f56e88e966824d258f9e97995)) and the second created three more ([`34246653f6…`](https://preprod.cardanoscan.io/transaction/34246653f6a948f0fbf6dbabad8540a160e4e73c2a6da9a12e9fdcf0c60eb3e6)). Each child received its own token.
+
+At closure, the seven children returned 10 tADA each and the root returned 80 tADA. The internal review on December 12, 2026 verified **8 closures across several batches, 150 tADA returned and 8 credentials revoked**. Closing fees totaled 4.736568 tADA.
+
+| Mission | Preprod block | Transaction on Cardanoscan |
+|---|---:|---|
+| Microondas | 5520797 | [`4ca125e158…`](https://preprod.cardanoscan.io/transaction/4ca125e15808ba0c0953d1e9ff13ac8f7d6f4724cd5139b564866bb87c2b3b9b) |
+| Cafetera | 5520798 | [`f9d4bbc16a…`](https://preprod.cardanoscan.io/transaction/f9d4bbc16a3fd00e27f2212fd42928f8ed6915bd32255d49660a787a19a8dfdc) |
+| Lavarropas | 5520824 | [`3aaabbedda…`](https://preprod.cardanoscan.io/transaction/3aaabbeddac6aee43a2336c04467642b3d0dcb9e7bb0e21a3c90e117cf5ed632) |
+| Televisor | 5520847 | [`b7c8731685…`](https://preprod.cardanoscan.io/transaction/b7c8731685a00299258c571c2715935a7843320bc751ef4e2b290a4402c5c2ad) |
+| Aire-Acondicionado | 5520848 | [`a607e34def…`](https://preprod.cardanoscan.io/transaction/a607e34defb901fccc7ee1e69caf60afa0a3173ae032f76e0cdcaec9b8631411) |
+| Heladera | 5521213 | [`bc4be66c9f…`](https://preprod.cardanoscan.io/transaction/bc4be66c9f2fdd2df2cbf32252250858fd18df18f21654e2d212e3148a36a4b6) |
+| Licuadora | 5521216 | [`f821e12b27…`](https://preprod.cardanoscan.io/transaction/f821e12b27ae07a99ac7dc21dd2cb62366ca66f64842ef0a3fe796d03179b64b) |
+| NAVIDAD-2026 | 5521217 | [`ac32d79a7a…`](https://preprod.cardanoscan.io/transaction/ac32d79a7ae7e2cb7b4a3a707c61a69d1b32c4d6991ae170e82b082e84acd936) |
 
 In a separate Yaci test (T22), the `mission.spend` validator rejected an excessive payment. The transaction builder stopped an attempt to use a child credential against the root. The invoice scenario is illustrative.
 
@@ -121,7 +144,23 @@ Use [the environment template](.env.example) for a fresh setup. Keep provider-ma
 | Yaci DevKit | yaci | devnet | Disposable integration chain |
 | Cardano preprod | preprod | preprod | Public tADA transactions |
 
-Unknown modes fail closed. Mainnet is disabled. The [Aiken validator](on-chain/validators/mission.ak) produces the contract through the build. [MeshJS](../../off-chain/src/chain/) uses the generated module for `blueprint/plutus.json`. Without the blueprint the stack can start in degraded mode and must refuse real signing. The [API](../../off-chain/src/api/) coordinates operations, [SQLite](../../off-chain/src/storage/) persists state and the [React dashboard](../../off-chain/frontend/) manages budgets.
+Unknown modes fail closed. Mainnet is disabled. The [Aiken validator](on-chain/validators/mission.ak) produces the contract through the build. [MeshJS](off-chain/src/chain/) uses the generated module for `blueprint/plutus.json`. Without the blueprint the stack can start in degraded mode and must refuse real signing. The [API](off-chain/src/api/) coordinates operations, [SQLite](off-chain/src/storage/) persists state and the [React dashboard](off-chain/frontend/) manages budgets.
+
+## Team contributions and reused components (RT-15)
+
+During the hackathon, Neurentia built the [mission contract](on-chain/validators/mission.ak), its [delegation and spending rules](on-chain/lib/mission/), the transaction engine, REST API, MCP server, [resumable branch closure](off-chain/src/api/close-cascade.ts) and client portal. The team also wrote the protocol tests, including the [Yaci integration test](off-chain/tests/e2e/mission-yaci.test.ts).
+
+| Pre-existing component | Use in Agent-Leash |
+|---|---|
+| [`cardano-init`](https://github.com/input-output-hk/cardano-init) | Generated the initial layout, `just` recipes and [GiftCard example](on-chain/validators/giftcard.ak), including its [TypeScript bindings](off-chain/src/contract.ts) and tests. |
+| [Aiken and its standard library](on-chain/aiken.toml) | Validator compilation and tests, CIP-57 blueprint generation. |
+| [ContractsLibrary](https://github.com/input-output-hk/contracts-library-aiken) v0.2.0 (Apache-2.0) | The [mission policy](on-chain/lib/mission/policy.ak) calls `is_authorized` to check required signers. |
+| [MeshJS](https://meshjs.dev) and [Demeter](https://demeter.run) | MeshJS builds and signs transactions. Demeter provides a Blockfrost-compatible API for preprod. |
+| [Yaci DevKit](https://devkit.yaci.xyz) | Disposable local network for integration tests. |
+| [MCP SDK, TypeScript, Express, Zod and better-sqlite3](off-chain/package.json) | Agent connections, backend implementation, HTTP API, request validation and SQLite storage. |
+| [React, Vite, Vitest and Testing Library](off-chain/frontend/package.json) | Web interface, builds and portal tests. |
+
+The [backend](off-chain/package-lock.json) and [portal](off-chain/frontend/package-lock.json) lockfiles list npm package versions and licenses.
 
 ## Build and tests
 

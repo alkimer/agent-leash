@@ -1,7 +1,7 @@
 # Clients (organizaciones cliente), credenciales, claves y acceso — ADR-001 + ADR-002
 
-Implementa la gestión del [ADR-001 — Modelo custodio](../docs/adr/ADR-001-modelo-custodio.md) y
-el [ADR-002 — Tokens por misión](../docs/adr/ADR-002-tokens-por-mision.md):
+Implementa la gestión del ADR-001 — Modelo custodio y
+el ADR-002 — Tokens por misión:
 Agent-Leash crea y custodia las wallets de cada cliente y entrega **credenciales de acceso**, nunca claves.
 
 > **Claves.** En `CHAIN_MODE=preprod` las claves de Treasury, Sponsor, claves por misión (`hd-agent-v1`)
@@ -54,7 +54,7 @@ mueven por la API y firma Agent-Leash.
 - **Rotación / Revocación sin tocar la cadena**: `POST /api/missions/:id/token` rota el `TOKEN_MISSION`;
   `POST /api/missions/:id/token/revoke` lo revoca de inmediato.
 - **Cierre** (`POST /api/missions/:id/close`, admin, cliente **o el propio `TOKEN_MISSION` de esa
-  misión — autocierre, [ADR-003](../docs/adr/ADR-003-autocierre-de-mision.md) §2.1**): devuelve los
+  misión — autocierre, ADR-003 §2.1**): devuelve los
   fondos a la Treasury y revoca el `TOKEN_MISSION` de esa misión al confirmarse el cierre.
   - **Alcance de la solicitud** (ADR-003 §2.2). El token solo puede indicar su propia misión.
     El servicio deriva su rama y cierra automáticamente los descendientes pendientes
